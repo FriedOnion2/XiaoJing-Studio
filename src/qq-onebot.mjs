@@ -68,6 +68,8 @@ export function createQqOneBotService({
   configStore,
   personaEngine,
   memoryEngine,
+  memoryLifecycle = null,
+  memoryVault = null,
   llmEngine,
   traceHub,
   webExplorer = null,
@@ -245,13 +247,17 @@ export function createQqOneBotService({
         : { text: '', info: null };
 
       // 3. 组装系统提示词并直连 LLM（支持模型自主 [[SEARCH:...]] 与知识盲区兜底联网，最多 1 轮）
-      const history = recentHistory.get(convKey) || [];
+      const historyKey = 'qq:' + convKey;
+      const history = memoryLifecycle?.getConversationContext(historyKey, { keepRecent: 12 }).messages
+        ?? (recentHistory.get(convKey) || []).slice(-12);
       const userLine = isGroup
         ? `[群友 ${event.sender?.card || event.sender?.nickname || senderId}] ${plainText}`
         : plainText;
 
       const skillCtx = selfSkills?.buildSkillContextForText?.(plainText) || { text: '', matched: [] };
-      const combinedMemoryBlock = [recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
+      const semanticObs = isOwnerPrivate ? memoryVault?.loadSemanticObservations({ maxChars: cfg.memory?.semanticCoreChars ?? 750 }) : null;
+      const crossDigest = isOwnerPrivate ? memoryLifecycle?.buildCrossChannelDigest({ excludeChannel: 'qq_private' }) : '';
+      const combinedMemoryBlock = [semanticObs?.text, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
 
       const { result } = await runChatWithProactiveSearch({
         llmEngine,
@@ -261,9 +267,10 @@ export function createQqOneBotService({
         traceHub,
         channel: 'qq',
         personaChannel: isGroup ? 'qq_group' : 'qq_private',
+        ...(isOwnerPrivate ? { memoryVault, allowArchive: true } : {}),
         memoryBlock: combinedMemoryBlock,
         initialOnline: online,
-        messages: [...history.slice(-10), { role: 'user', content: userLine }],
+        messages: [...history, { role: 'user', content: userLine }],
         userText: plainText,
         stream: false,
         allowProactive: cfg.explore?.enabled !== false,
@@ -318,22 +325,20 @@ export function createQqOneBotService({
         }
       }
 
-      pushHistory(convKey, 'user', userLine);
-      pushHistory(convKey, 'assistant', replyText);
-
-      // 写回独立连续性记忆（按严格 scope）
-      if (cfg.memory?.autoWriteChat !== false) {
-        try {
-          memoryEngine.addMemory({
-            title: isGroup ? `群聊(${groupId})` : 'QQ私聊',
-            text: `对方说：${plainText.slice(0, 220)} | 我回：${replyText.slice(0, 260)}`,
-            visibility: isGroup ? 'group' : 'private',
-            platform: 'qq',
-            scopeKey: isGroup ? groupId : convKey,
-            sourceKind: 'qq_direct_bridge',
-            importance: isOwnerPrivate ? 55 : 35,
-          });
-        } catch {}
+      if (memoryLifecycle) {
+        memoryLifecycle.appendConversationTurn(historyKey, {
+          userContent: userLine, assistantContent: replyText, keepRecent: 12,
+          ...(isOwnerPrivate ? { ownerChannel: 'qq_private' } : {}),
+        });
+        memoryLifecycle.ingestChatTurn({
+          title: isGroup ? `群聊(${groupId})` : 'QQ私聊',
+          userText: plainText, replyText, speakerLabel: isOwnerPrivate ? '老爹' : '对方',
+          visibility: isGroup ? 'group' : 'private', platform: 'qq', scopeKey: isGroup ? groupId : convKey,
+          sourceKind: 'qq_direct_bridge', importanceBoost: isOwnerPrivate ? 10 : 0,
+        });
+      } else {
+        pushHistory(convKey, 'user', userLine);
+        pushHistory(convKey, 'assistant', replyText);
       }
 
       stats.replied += 1;

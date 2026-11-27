@@ -126,19 +126,30 @@ function decodeEventRow(row) {
     source: safeJsonParse(row.source_json, { kind: 'unknown' }),
     confidence: Number(row.confidence ?? 0.7),
     payload: safeJsonParse(row.payload_json, {}),
+    supersedes: safeJsonParse(row.supersedes_json, []),
   };
 }
 
-/** 将事件流投影成当前记忆/观点状态（尊重 archive / forgotten 墓碑语义） */
+/** 将事件流投影成当前记忆/观点状态（尊重 archive / forgotten 墓碑语义与 supersedes 事实替代） */
 export function projectMemoryEvents(events) {
   const byId = new Map();
+  const supersededTargets = new Set();
+  const eventToAgg = new Map();
   for (const e of events) {
     if (!['memory', 'belief', 'goal', 'commitment'].includes(e.aggregateType)) continue;
+    eventToAgg.set(e.eventId, e.aggregateId);
+    if (Array.isArray(e.supersedes)) {
+      for (const sid of e.supersedes) {
+        const clean = String(sid || '').trim();
+        if (clean) supersededTargets.add(clean);
+      }
+    }
     const prev = byId.get(e.aggregateId);
     if (!prev) {
       let status = 'active';
       if (e.type.endsWith('.archived')) status = 'archived';
       else if (e.type.endsWith('.forgotten') || e.type.endsWith('.deleted')) status = 'forgotten';
+      else if (e.type.endsWith('.superseded')) status = 'superseded';
       byId.set(e.aggregateId, {
         id: e.aggregateId,
         type: e.aggregateType,
@@ -149,13 +160,17 @@ export function projectMemoryEvents(events) {
         occurredAt: e.occurredAt,
         updatedAt: e.recordedAt,
         payload: { ...(e.payload || {}) },
+        eventIds: [e.eventId],
       });
       continue;
     }
+    prev.eventIds.push(e.eventId);
     // 墓碑不可复活
     if (prev.status === 'forgotten') continue;
     if (e.type.endsWith('.forgotten') || e.type.endsWith('.deleted')) {
       prev.status = 'forgotten';
+    } else if (e.type.endsWith('.superseded')) {
+      prev.status = 'superseded';
     } else if (e.type.endsWith('.archived')) {
       prev.status = 'archived';
     } else if (e.type.endsWith('.restored') || e.type.endsWith('.recorded') || e.type.endsWith('.accepted')) {
@@ -167,7 +182,32 @@ export function projectMemoryEvents(events) {
     prev.confidence = Number.isFinite(e.confidence) ? e.confidence : prev.confidence;
     prev.updatedAt = e.recordedAt;
   }
+  // 将被后续事件 supersedes_json 显式替代的旧记忆标记为 superseded（保留可追溯，退出默认召回）
+  if (supersededTargets.size > 0) {
+    for (const item of byId.values()) {
+      if (item.status === 'forgotten') continue;
+      if (supersededTargets.has(item.id) || item.eventIds.some((eid) => supersededTargets.has(eid))) {
+        item.status = 'superseded';
+      }
+    }
+  }
   return [...byId.values()];
+}
+
+function recencyFactor(isoStr, nowMs = Date.now()) {
+  const ts = Date.parse(isoStr || '');
+  if (!Number.isFinite(ts) || ts <= 0) return 0.35;
+  const ageDays = Math.max(0, (nowMs - ts) / 86_400_000);
+  // 半衰期约 30 天，最低保底 0.15，避免重要远期记忆彻底归零
+  return 0.15 + 0.85 * Math.exp(-ageDays / 43.3);
+}
+
+function normalizeImportance(payload, confidence = 0.7) {
+  const raw = Number(payload?.importance);
+  if (Number.isFinite(raw)) {
+    return raw > 1 ? Math.max(0, Math.min(1, raw / 100)) : Math.max(0, Math.min(1, raw));
+  }
+  return Math.max(0, Math.min(1, Number(confidence) || 0.5));
 }
 
 function scopeWhereClause(viewer = {}) {
@@ -197,12 +237,49 @@ function scopeWhereClause(viewer = {}) {
 
 function itemText(item) {
   const p = item.payload || {};
-  return [p.title, p.text, p.detail, p.claim, Array.isArray(p.tags) ? p.tags.join(' ') : '']
+  return [p.title, p.text, p.detail, p.claim, p.quote, Array.isArray(p.tags) ? p.tags.join(' ') : '']
     .filter(Boolean)
     .join(' ');
 }
 
+function inferEvidenceLevel(sourceKind, explicit = '') {
+  if (explicit) return String(explicit);
+  const k = String(sourceKind || '').toLowerCase();
+  if (['direct_studio', 'qq_direct_bridge', 'manual', 'user'].includes(k)) return '一手';
+  if (['web', 'explore', 'interest_loop', 'bili'].includes(k)) return '外源';
+  if (['self_reflection', 'consolidation'].includes(k)) return '提炼';
+  return '';
+}
+
 export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch } = {}) {
+  const heatFile = path.join(configStore.dataDir, 'recall-heat.json');
+  let heatCache = null;
+
+  function loadHeat() {
+    if (heatCache) return heatCache;
+    try {
+      const raw = JSON.parse(fs.readFileSync(heatFile, 'utf8'));
+      heatCache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    } catch {
+      heatCache = {};
+    }
+    return heatCache;
+  }
+
+  function recordRecallHeat(pickedIds) {
+    if (!Array.isArray(pickedIds) || !pickedIds.length) return;
+    const heat = loadHeat();
+    const nowIso = new Date().toISOString();
+    for (const id of pickedIds) {
+      const prev = heat[id] || { count: 0, lastAt: '' };
+      heat[id] = { count: Math.min(999, Number(prev.count || 0) + 1), lastAt: nowIso };
+    }
+    try {
+      fs.mkdirSync(path.dirname(heatFile), { recursive: true });
+      fs.writeFileSync(heatFile, `${JSON.stringify(heat)}\n`, { encoding: 'utf8', mode: 0o600 });
+    } catch {}
+  }
+
   function dbPath() {
     return configStore.load().paths?.continuityDb || path.join(configStore.dataDir, 'continuity.sqlite');
   }
@@ -288,10 +365,12 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       let active = 0;
       let archived = 0;
       let forgotten = 0;
+      let superseded = 0;
       for (const item of projected) {
         if (item.status === 'active') active += 1;
         else if (item.status === 'archived') archived += 1;
         else if (item.status === 'forgotten') forgotten += 1;
+        else if (item.status === 'superseded') superseded += 1;
         const vis = item.scope?.visibility || 'unknown';
         byVisibility[vis] = (byVisibility[vis] || 0) + 1;
       }
@@ -304,6 +383,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         active,
         archived,
         forgotten,
+        superseded,
         vectors: vectorCount,
         byVisibility,
       };
@@ -315,16 +395,16 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       const where = scopeWhereClause(viewer);
       const rows = db.prepare(`SELECT * FROM events WHERE ${where.sql} ORDER BY seq ASC`).all(...where.params).map(decodeEventRow);
       const items = projectMemoryEvents(rows)
-        .filter((it) => (status === 'all' ? it.status !== 'forgotten' : it.status === status))
+        .filter((it) => (status === 'all' ? (it.status !== 'forgotten' && it.status !== 'superseded') : it.status === status))
         .sort((a, b) => Date.parse(b.updatedAt || b.occurredAt || 0) - Date.parse(a.updatedAt || a.occurredAt || 0));
       return items.slice(0, Math.max(1, Math.min(300, Number(limit) || 80)));
     }, { readonly: true }) || [];
   }
 
-  async function recall({ query = '', viewer = {}, maxChars = 2200, limit = 8 } = {}) {
+  async function recall({ query = '', viewer = {}, maxChars = 3200, limit = 8, reconsolidate = true } = {}) {
     const cfg = configStore.load();
     if (cfg.memory?.enabled === false) {
-      return { text: '', items: [], mode: 'disabled', chars: 0 };
+      return { text: '', items: [], mode: 'disabled', chars: 0, recoveredArchived: 0 };
     }
     const items = withDb((db) => {
       const where = scopeWhereClause(viewer);
@@ -344,21 +424,25 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     }, { readonly: true });
 
     if (!items || !items.all.length) {
-      return { text: '', items: [], mode: 'empty', chars: 0 };
+      return { text: '', items: [], mode: 'empty', chars: 0, recoveredArchived: 0 };
     }
 
     const q = String(query ?? '').trim();
     const qTerms = tokenize(q);
     const qVec = q.length >= 2 ? await embedQueryBge(q) : null;
     const minSim = Number(cfg.memory?.minVectorSimilarity ?? 0.58);
+    const archiveRecoverSim = Number(cfg.memory?.archiveRecoverSimilarity ?? 0.68);
+    const heat = loadHeat();
+    const nowMs = Date.now();
 
-    // 1. 长期锚点（firstMet / pinned）
+    // 1. 长期锚点（firstMet / pinned / anchor，仅 active）
     const anchors = items.all.filter(
-      (it) => it.status === 'active' && (it.payload?.pinned === true || it.payload?.firstMet === true),
-    ).slice(0, 5);
+      (it) => it.status === 'active' && (it.payload?.pinned === true || it.payload?.firstMet === true || it.payload?.anchor === true),
+    ).sort((a, b) => normalizeImportance(b.payload, b.confidence) - normalizeImportance(a.payload, a.confidence)).slice(0, 6);
 
-    // 2. 词项 + 向量混合打分
-    const scored = [];
+    // 2. 四维 ACT-R 融合打分：相关性(词项+向量) × (重要度 + 时间衰减 + 再巩固热度 + 情绪)
+    const scoredActive = [];
+    const scoredArchived = [];
     for (const it of items.all) {
       const body = itemText(it);
       const docTerms = new Set(tokenize(body));
@@ -373,14 +457,32 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       }
 
       const exactBonus = q.length >= 3 && body.toLowerCase().includes(q.toLowerCase()) ? 0.35 : 0;
-      const totalScore = kwScore * 0.65 + vecScore * 0.85 + exactBonus;
-      if (totalScore > 0.08) {
-        scored.push({ item: it, score: totalScore, kwScore, vecScore });
+      const relevance = kwScore * 0.55 + vecScore * 0.85 + exactBonus;
+      if (relevance <= 0.08) continue;
+
+      const h = heat[it.id];
+      const recallCnt = Number(it.payload?.recallCount || 0) + Number(h?.count || 0);
+      const lastTouch = h?.lastAt || it.payload?.lastSeenAt || it.updatedAt || it.occurredAt;
+      const imp = normalizeImportance(it.payload, it.confidence);
+      const rec = recencyFactor(lastTouch, nowMs);
+      const freqBoost = Math.min(1, Math.log1p(recallCnt) / 3);
+      const emoBoost = it.payload?.emotional ? 0.08 : 0;
+      const totalScore = relevance * (1 + 0.25 * imp + 0.15 * rec + 0.10 * freqBoost + emoBoost);
+
+      if (it.status === 'archived') {
+        // 遗忘库平时不混排；只有高向量相似度或极高词项精确命中时才“偶然唤起”
+        const canRecover = (vecScore >= archiveRecoverSim) || (kwScore >= 0.65 && exactBonus > 0);
+        if (canRecover) {
+          scoredArchived.push({ item: it, score: totalScore, kwScore, vecScore });
+        }
+      } else {
+        scoredActive.push({ item: it, score: totalScore, kwScore, vecScore });
       }
     }
-    scored.sort((a, b) => b.score - a.score);
+    scoredActive.sort((a, b) => b.score - a.score);
+    scoredArchived.sort((a, b) => b.score - a.score);
 
-    // 3. 按字符预算组装上下文（去重，附带来源与日期）
+    // 3. 三区预算组装上下文（去重，附带证据等级、日期与关键原话）
     const seen = new Set();
     const lines = [];
     let used = 0;
@@ -394,11 +496,15 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         if (seen.has(it.id)) continue;
         const p = it.payload || {};
         const title = String(p.title || '').trim().slice(0, 80);
-        const body = String(p.text || p.detail || p.claim || '').replace(/\s+/g, ' ').trim().slice(0, 280);
+        const body = String(p.text || p.detail || p.claim || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+        const quote = String(p.quote || '').replace(/\s+/g, ' ').trim().slice(0, 120);
         if (!title && !body) continue;
         const date = String(it.occurredAt || '').slice(0, 10);
         const src = it.source?.kind || it.scope?.platform || 'memory';
-        const line = `- [${it.id.slice(0, 10)}|${src}${date ? `/${date}` : ''}] ${title ? `${title}：` : ''}${body}`;
+        const ev = inferEvidenceLevel(src, p.evidence);
+        const metaTag = [it.id.slice(0, 10), ev || src, date].filter(Boolean).join('|');
+        const quotePart = quote ? `「原话：${quote}」` : '';
+        const line = `- [${metaTag}] ${title ? `${title}：` : ''}${body}${quotePart}`;
         const addLen = line.length + (sectionAdded ? 1 : sectionTitle.length + 3);
         if (used + addLen > maxChars) continue;
         if (capChars && sectionUsed + addLen > capChars) continue;
@@ -410,33 +516,94 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         used += addLen;
         sectionUsed += addLen;
         seen.add(it.id);
-        pickedItems.push({ id: it.id, score: entry.score ?? 1, title, body, scope: it.scope, status: it.status });
+        pickedItems.push({ id: it.id, score: entry.score ?? 1, title, body, quote, scope: it.scope, status: it.status });
       }
     };
 
-    tryPush('【长期锚点】', anchors, Math.min(600, Math.floor(maxChars * 0.35)));
-    tryPush('【相关记忆召回】', scored.slice(0, limit * 2), maxChars);
+    tryPush('【长期锚点】', anchors, Math.min(800, Math.floor(maxChars * 0.3)));
+    tryPush('【相关记忆召回】', scoredActive.slice(0, limit * 2), Math.floor(maxChars * 0.85));
+    tryPush('【封存记忆唤起】', scoredArchived.slice(0, 2), Math.min(500, Math.floor(maxChars * 0.2)));
+
+    if (reconsolidate && pickedItems.length > 0) {
+      recordRecallHeat(pickedItems.map((p) => p.id));
+    }
 
     const text = lines.join('\n');
     return {
       text,
       items: pickedItems,
-      mode: qVec ? 'hybrid_bge_keyword' : 'keyword',
+      mode: qVec ? 'hybrid_bge_actr' : 'keyword_actr',
       chars: text.length,
+      recoveredArchived: pickedItems.filter((p) => p.status === 'archived').length,
     };
+  }
+
+  async function upsertVector(aggregateId, text) {
+    const clean = String(text ?? '').trim();
+    if (!aggregateId || clean.length < 2) return { ok: false, reason: 'empty' };
+    const cfg = configStore.load();
+    if (cfg.memory?.bgeEnabled === false) return { ok: false, reason: 'disabled' };
+    try {
+      const info = await probeBge();
+      if (!info.ok || !info.model) return { ok: false, reason: 'offline' };
+      const vec = await embedQueryBge(clean);
+      if (!vec) return { ok: false, reason: 'embed_failed' };
+      const hash = crypto.createHash('sha256').update(clean).digest('hex').slice(0, 16);
+      const blob = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
+      const nowIso = new Date().toISOString();
+      withDb((db) => {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          db.prepare(`
+            INSERT OR REPLACE INTO continuity_vectors(aggregate_id, content_hash, model, dimensions, vector, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(String(aggregateId), hash, info.model, vec.length, blob, nowIso);
+          db.exec('COMMIT');
+        } catch (e) {
+          try { db.exec('ROLLBACK'); } catch {}
+          throw e;
+        }
+      });
+      return { ok: true, id: aggregateId, dimensions: vec.length, model: info.model };
+    } catch (err) {
+      return { ok: false, reason: String(err?.message || err).slice(0, 100) };
+    }
+  }
+
+  async function backfillVectors(limit = 12) {
+    const info = await probeBge();
+    if (!info.ok || !info.model) return { ok: false, updated: 0, reason: 'bge_offline' };
+    const missing = withDb((db) => {
+      const rows = db.prepare('SELECT * FROM events ORDER BY seq ASC').all().map(decodeEventRow);
+      const active = projectMemoryEvents(rows).filter((it) => it.status === 'active');
+      const existing = new Set(db.prepare('SELECT aggregate_id FROM continuity_vectors').all().map((r) => String(r.aggregate_id)));
+      return active.filter((it) => !existing.has(it.id)).slice(0, Math.max(1, Math.min(50, Number(limit) || 12)));
+    }, { readonly: true }) || [];
+    let updated = 0;
+    for (const it of missing) {
+      const r = await upsertVector(it.id, itemText(it));
+      if (r.ok) updated += 1;
+    }
+    return { ok: true, checked: missing.length, updated, model: info.model };
   }
 
   function addMemory({
     title = '',
     text = '',
+    quote = '',
+    evidence = '',
     visibility = 'private',
     platform = 'cross',
     scopeKey = 'pet',
     pinned = false,
+    anchor = false,
+    emotional = false,
     importance = 50,
     tags = [],
+    supersedes = [],
     sourceKind = 'manual',
     confidence = 0.85,
+    asyncEmbed = true,
   }) {
     const cleanText = String(text ?? '').trim();
     if (!cleanText) throw new Error('记忆内容不能为空');
@@ -444,16 +611,27 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     const aggregateId = `mem-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
     const eventId = `evt-${crypto.randomUUID()}`;
     const nowIso = new Date().toISOString();
+    const normImp = Number(importance);
+    const scaledImp = Number.isFinite(normImp)
+      ? (normImp > 0 && normImp <= 1 ? Math.round(normImp * 100) : Math.max(0, Math.min(100, Math.round(normImp))))
+      : 50;
     const payload = {
       title: String(title ?? '').trim().slice(0, 120),
       text: cleanText.slice(0, 1500),
+      ...(quote ? { quote: String(quote).trim().slice(0, 200) } : {}),
+      evidence: inferEvidenceLevel(sourceKind, evidence),
       pinned: Boolean(pinned),
-      importance: Math.max(0, Math.min(100, Number(importance) || 50)),
+      ...(anchor ? { anchor: true } : {}),
+      ...(emotional ? { emotional: true } : {}),
+      importance: scaledImp,
       tags: Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 8) : [],
     };
+    const safeSupersedes = Array.isArray(supersedes)
+      ? [...new Set(supersedes.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 12)
+      : [];
     const source = { kind: sourceKind, ref: 'xiaojing-client', attribution: 'studio', occurredAt: nowIso };
 
-    return withDb((db) => {
+    const out = withDb((db) => {
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare(`
@@ -466,19 +644,24 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           eventId, null, aggregateId, 'memory', 'memory.recorded',
           visibility, safePlatform, scopeKey, nowIso, nowIso,
           JSON.stringify(source), Math.max(0, Math.min(1, Number(confidence) || 0.85)),
-          JSON.stringify(payload), '[]', null,
+          JSON.stringify(payload), JSON.stringify(safeSupersedes), null,
         );
         const insertTerm = db.prepare('INSERT OR IGNORE INTO terms(event_id, term) VALUES (?, ?)');
-        for (const term of tokenize(`${payload.title} ${payload.text}`)) {
+        for (const term of tokenize(`${payload.title} ${payload.text} ${payload.quote || ''}`)) {
           insertTerm.run(eventId, term);
         }
         db.exec('COMMIT');
-        return { ok: true, id: aggregateId, eventId, recordedAt: nowIso };
+        return { ok: true, id: aggregateId, eventId, recordedAt: nowIso, superseded: safeSupersedes };
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch {}
         throw err;
       }
     });
+
+    if (asyncEmbed) {
+      void upsertVector(aggregateId, `${payload.title} ${payload.text} ${payload.quote || ''}`).catch(() => {});
+    }
+    return out;
   }
 
   function updateMemoryAction(aggregateId, action) {
@@ -582,6 +765,8 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     recall,
     addMemory,
     updateMemoryAction,
+    upsertVector,
+    backfillVectors,
     probeBge,
     cloneFromDshSource,
   };

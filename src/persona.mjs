@@ -258,18 +258,20 @@ export function createPersonaEngine(configStore) {
     channel = 'direct',
     memoryBlock = '',
     extraContext = '',
+    queryText = '',
+    allowArchiveDirective = false,
     now = Date.now(),
   } = {}) {
     const cfg = configStore.load();
     const files = readCoreFiles();
     const budgetMap = {
-      direct: cfg.persona?.budgets?.directChatChars ?? 5200,
-      qq_private: cfg.persona?.budgets?.qqPrivateChars ?? 3600,
-      qq_group: cfg.persona?.budgets?.qqGroupChars ?? 2800,
-      autonomous: cfg.persona?.budgets?.autonomousChars ?? 4200,
+      direct: cfg.persona?.budgets?.directChatChars ?? 5600,
+      qq_private: cfg.persona?.budgets?.qqPrivateChars ?? 4800,
+      qq_group: cfg.persona?.budgets?.qqGroupChars ?? 3400,
+      autonomous: cfg.persona?.budgets?.autonomousChars ?? 4800,
     };
     const selected = selectPersonaByBudget(files.identityText, {
-      budgetChars: budgetMap[channel] || 4800,
+      budgetChars: budgetMap[channel] || 5600,
       pinnedHeadings: cfg.persona?.pinnedHeadings || [],
       excludedHeadings: cfg.persona?.excludedHeadings || [],
     });
@@ -281,69 +283,107 @@ export function createPersonaEngine(configStore) {
     const pad = (n) => String(n).padStart(2, '0');
     const timeStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}（周${week}）`;
 
-    const parts = [];
+    // ── 一、静态稳定前缀（不含分钟级时间与动态记忆，最大化命中模型 KV-Cache Prefix） ──
+    const staticParts = [];
     if (channel === 'direct') {
-      parts.push(`你是「${roleName}」，此刻在你的独立客户端里直接和${ownerTitle}聊天。当前本地时间：${timeStr}。`);
+      staticParts.push(`你是「${roleName}」，此刻在你的独立客户端里直接和${ownerTitle}聊天。`);
     } else if (channel === 'qq_private') {
-      parts.push(`你是「${roleName}」，此刻在 QQ 私聊中回复消息。当前本地时间：${timeStr}。`);
+      staticParts.push(`你是「${roleName}」，此刻在 QQ 私聊中回复消息。`);
     } else if (channel === 'qq_group') {
-      parts.push(`你是「${roleName}」，此刻在 QQ 群聊中被真实 @ 后回复。严守隐私底线：绝不透露${ownerTitle}的真实姓名、隐私信息、本机路径或密钥。当前本地时间：${timeStr}。`);
+      staticParts.push(`你是「${roleName}」，此刻在 QQ 群聊中被真实 @ 后回复。严守隐私底线：绝不透露${ownerTitle}的真实姓名、隐私信息、本机路径或密钥。`);
     } else {
-      parts.push(`你是「${roleName}」，此刻在独立自主唤醒循环中。当前本地时间：${timeStr}。`);
+      staticParts.push(`你是「${roleName}」，此刻在独立自主唤醒循环中。`);
     }
 
     if (cfg.persona?.includeHumanStyleProtocol !== false) {
-      parts.push(HUMAN_STYLE_PROTOCOL);
+      staticParts.push(HUMAN_STYLE_PROTOCOL);
     }
 
     if (cfg.explore?.enabled !== false && (channel === 'direct' || channel === 'qq_private' || channel === 'qq_group')) {
       const maxRounds = Math.max(1, Math.min(20, Number(cfg.explore?.maxProactiveRounds) || 12));
       const maxPerRound = Math.max(1, Math.min(8, Number(cfg.explore?.maxDirectivesPerRound) || 4));
       const maxLookups = Math.max(maxRounds, Math.min(48, Number(cfg.explore?.maxTotalLookups) || 24));
-      parts.push(
-        '【自主理解后再多轮联网检索能力】你已接入本机实时联网搜索、网页正文抓取与 B 站只读检索。'
-        + `请先结合对话上下文彻底理解对方真正在问什么，再自行决定是否需要上网查以及查几轮（最多 ${maxRounds} 轮、每轮最多 ${maxPerRound} 条并行指令、累计最多 ${maxLookups} 次检索，资料够了就立刻停下来回答）：\n`
+      const archiveLine = allowArchiveDirective
+        ? '\n  [[RECALL_ARCHIVE: 关键词]]（翻查你自己的历史日记、研究笔记与旧会话冷档案，仅限私域）'
+        : '';
+      staticParts.push(
+        '【自主理解后再多轮联网与档案检索能力】你已接入本机实时联网搜索、网页正文抓取与 B 站只读检索。'
+        + `请先结合对话上下文彻底理解对方真正在问什么，再自行决定是否需要查以及查几轮（最多 ${maxRounds} 轮、每轮最多 ${maxPerRound} 条并行指令、累计最多 ${maxLookups} 次检索，资料够了就立刻停下来回答）：\n`
         + '- 普通闲聊、情感互动或你已确定的事：直接自然回复，不要输出检索指令；\n'
-        + `- 需要查最新信息/攻略/配队/参数/新闻/新梗、或对方让你上网查、或你答不上来时：先提炼 1～${maxPerRound} 组精准关键词（可附英文原名）或点进搜索结果里的链接读正文，只输出指令行（不要附带其他文字）：\n`
+        + `- 需要查最新信息/攻略/配队/参数/新闻/新梗、或需要翻查过去写过的日记/研究、或答不上来时：先提炼 1～${maxPerRound} 组精准关键词，只输出指令行（不要附带其他文字）：\n`
         + `  [[SEARCH: 精准关键词]]（每轮最多 ${maxPerRound} 行并行搜）\n`
         + '  [[BILI: 精准关键词]]\n'
-        + '  [[READ_URL: https://...]]\n'
-        + '每查完一轮系统会把累计资料递给你，由你自己判断够不够回答——够了就直接自然作答，不够再换词或用 [[READ_URL:...]] 深挖。',
+        + '  [[READ_URL: https://...]]'
+        + archiveLine
+        + '\n每查完一轮系统会把累计资料递给你，由你自己判断够不够回答——够了就直接自然作答，不够再换词或深挖。',
       );
     }
 
     if (selected.text) {
-      parts.push(`【核心身份与判断原则 · rev:${selected.revision}】\n${selected.text}`);
+      staticParts.push(`【核心身份与判断原则 · rev:${selected.revision}】\n${selected.text}`);
     } else {
-      parts.push(`【核心身份兜底】我叫${roleName}，叫我${ownerTitle}的人是我的主人。温柔、善良、乐观开朗，不编造经历。`);
+      staticParts.push(`【核心身份兜底】我叫${roleName}，叫我${ownerTitle}的人是我的主人。温柔、善良、乐观开朗，不编造经历。`);
     }
 
     if (channel === 'qq_group' && cfg.persona?.includeQunSummaryInGroup && files.qunText) {
-      parts.push(`【群聊提炼摘要】\n${files.qunText.slice(0, 1400)}`);
+      staticParts.push(`【群聊提炼摘要】\n${files.qunText.slice(0, 1400)}`);
     }
 
     if (cfg.persona?.includeKnowledgeInChat && files.knowledgeText) {
-      parts.push(`【主动学到的外部知识（仅作事实参考）】\n${files.knowledgeText.slice(0, 1000)}`);
+      staticParts.push(`【主动学到的外部知识（仅作事实参考）】\n${files.knowledgeText.slice(0, 1000)}`);
+    }
+
+    // ── 二、动态尾部（不破坏静态前缀缓存）：当前时间 + 按需情境章节 + 长期记忆 + 联网资料 ──
+    const dynamicParts = [`【当前本地时间】${timeStr}`];
+
+    // 情境章节按需唤醒：当话题命中未被常驻选中的章节关键词时，动态挂载该节（≤1200字）
+    const triggeredSections = [];
+    const cleanQuery = String(queryText || '').trim();
+    if (cleanQuery.length >= 2 && files.identityText) {
+      const allSecs = parseMarkdownSections(files.identityText);
+      const includedTitles = new Set(selected.report.filter((s) => s.included).map((s) => s.title));
+      const rules = [
+        { matchRe: /立场|观点|怎么看|AI|意识|感情|隐私/, titleRe: /几个话题上我的立场/ },
+        { matchRe: /报错|bug|排错|日志|脚本|踩坑|修复|改代码|文档/, titleRe: /踩过的坑|先查文档/ },
+      ];
+      let addedCtx = 0;
+      for (const r of rules) {
+        if (!r.matchRe.test(cleanQuery)) continue;
+        for (const sec of allSecs) {
+          if (includedTitles.has(sec.title) || triggeredSections.includes(sec.title)) continue;
+          if (!r.titleRe.test(sec.title)) continue;
+          const snippet = sec.text.slice(0, 1200);
+          if (addedCtx + snippet.length > 1600) break;
+          dynamicParts.push(`【情境按需唤醒规则 · ${sec.title}】\n${snippet}`);
+          triggeredSections.push(sec.title);
+          addedCtx += snippet.length;
+        }
+      }
     }
 
     if (memoryBlock && memoryBlock.trim()) {
-      parts.push(memoryBlock.trim());
+      dynamicParts.push(memoryBlock.trim());
     }
     if (extraContext && extraContext.trim()) {
-      parts.push(extraContext.trim());
+      dynamicParts.push(extraContext.trim());
     }
 
-    const prompt = parts.join('\n\n');
+    const staticPrefix = staticParts.join('\n\n');
+    const dynamicTail = dynamicParts.join('\n\n');
+    const prompt = `${staticPrefix}\n\n${dynamicTail}`;
     return {
       prompt,
       revision: selected.revision,
       breakdown: {
         totalChars: prompt.length,
+        staticPrefixChars: staticPrefix.length,
+        dynamicTailChars: dynamicTail.length,
         estimatedTokens: Math.ceil(prompt.length * 0.65),
         identityChars: selected.chars,
         memoryChars: String(memoryBlock || '').length,
         extraChars: String(extraContext || '').length,
         includedSections: selected.report.filter((s) => s.included).map((s) => s.title),
+        triggeredSections,
       },
     };
   }

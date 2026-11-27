@@ -35,7 +35,7 @@ function readHeadOrTail(filePath, maxChars = 6000, tail = true) {
   }
 }
 
-export function createAutonomousLoop({ configStore, personaEngine, memoryEngine, llmEngine, interestLoop = null, traceHub }) {
+export function createAutonomousLoop({ configStore, personaEngine, memoryEngine, memoryLifecycle = null, memoryVault = null, llmEngine, interestLoop = null, traceHub }) {
   let timer = null;
   let running = false;
   let lastWakeAt = null;
@@ -65,7 +65,7 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
     return { autoDir, wakeCard, nowTail, dailyBrowse, today };
   }
 
-  async function runWakeOnce({ withLlm = null, withBrowse = null, fromTimer = false } = {}) {
+  async function runWakeOnce({ withLlm = null, withBrowse = null, fromTimer = false, consolidate = false } = {}) {
     const cfg = configStore.load();
     const corrId = traceHub.newCorrelationId('auto');
     const local = inspectLocalState();
@@ -108,6 +108,14 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
       }
     }
 
+    async function finishWake(result) {
+      if (memoryLifecycle && (fromTimer || consolidate || memoryLifecycle.status().stagingCount > 0)) {
+        result.consolidation = await memoryLifecycle.consolidateStaging({ useLlm: false });
+      }
+      lastResult = result;
+      return result;
+    }
+
     if (!useLlm) {
       if (browseResult?.ok) {
         const box = readOutbox();
@@ -120,15 +128,14 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
         });
         writeOutbox(box);
       }
-      lastResult = {
+      return finishWake({
         at: lastWakeAt,
         mode: browseResult?.ok ? 'autonomous_browse' : 'local_snapshot_only',
         wakeCardChars: local.wakeCard.length,
         nowTailChars: local.nowTail.length,
         browse: browseResult?.ok ? { topic: browseResult.topic, title: browseResult.picked?.title, url: browseResult.picked?.url } : null,
         note: browseResult?.ok ? '已完成自主上网探索并写入知识卡片与共享记忆（未额外消耗对话模型额度）' : '仅做只读唤醒快照（未消耗模型额度）',
-      };
-      return lastResult;
+      });
     }
 
     const recalled = await memoryEngine.recall({
@@ -167,8 +174,7 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
     const box = readOutbox();
     box.push(entry);
     writeOutbox(box);
-    lastResult = { at: lastWakeAt, mode: 'llm_wake', entry };
-    return lastResult;
+    return finishWake({ at: lastWakeAt, mode: 'llm_wake', entry });
   }
 
   function start() {

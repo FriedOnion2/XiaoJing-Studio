@@ -115,9 +115,12 @@ export function createSelfEvolutionEngine({
       try {
         memorySaved = memoryEngine.addMemory({
           title: '小鲸自我复盘沉淀',
-          content: parsed.learnings.join('；').slice(0, 500),
+          text: parsed.learnings.join('；').slice(0, 500),
           scopeKey: 'pet',
-          importance: 0.72,
+          importance: 72,
+          evidence: '提炼',
+          sourceKind: 'self_reflection',
+          visibility: 'private',
           tags: ['self-evolution', 'reflection'],
         });
       } catch {}

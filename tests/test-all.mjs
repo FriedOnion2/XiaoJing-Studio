@@ -5,6 +5,10 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { createMemoryLifecycle } from '../src/memory-lifecycle.mjs';
+import { createMemoryVaultBridge } from '../src/memory-vault.mjs';
+import { createQqOneBotService } from '../src/qq-onebot.mjs';
 import path from 'node:path';
 import { createConfigStore } from '../src/config.mjs';
 import { createPersonaEngine, selectPersonaByBudget } from '../src/persona.mjs';
@@ -45,6 +49,20 @@ async function test(name, fn) {
     results.push({ name, ok: false, error: err });
     console.error(`  ✗ ${name}\n    ${err?.stack || err}`);
   }
+}
+
+function isolateStore(store, dir) {
+  store.save({ paths: {
+    continuityDb: path.join(dir, 'continuity.sqlite'), vaultDb: path.join(dir, 'vault.db'),
+    dshSourceContinuityDb: path.join(dir, 'source.sqlite'), homeDir: dir, coreDir: dir,
+    autonomousDir: dir, identityFile: path.join(dir, 'IDENTITY.md'), qunFile: path.join(dir, 'QUN.md'),
+    loopFile: path.join(dir, 'LOOP.md'), knowledgeFile: path.join(dir, 'KNOWLEDGE.md'),
+  }, qq: { enabled: false }, autonomous: { enabled: false } });
+  return store;
+}
+
+function testConfig(dir) {
+  return isolateStore(createConfigStore({ dataDir: dir }), dir);
 }
 
 function makeTempDir(prefix = 'xj-test-') {
@@ -90,7 +108,7 @@ await test('persona: 预算筛选保留置顶章节且支持排除，核心独�
 
   const tmp = makeTempDir();
   try {
-    const cfgStore = createConfigStore({ dataDir: tmp });
+    const cfgStore = testConfig(tmp);
     const persona = createPersonaEngine(cfgStore);
     const info = persona.inspect('direct');
     assert.ok(info.revision && info.revision.length === 12);
@@ -104,7 +122,7 @@ await test('memory: SQLite WAL 写入、私域/群聊严格隔离、墓碑不可
   const tmp = makeTempDir();
   const tmp2 = makeTempDir('xj-clone-');
   try {
-    const cfgStore = createConfigStore({ dataDir: tmp });
+    const cfgStore = testConfig(tmp);
     // 测试强制隔离到临时库，绝不写入真实共享记忆库
     cfgStore.save({ paths: { continuityDb: path.join(tmp, 'continuity.sqlite') } });
     const mem = createMemoryEngine(cfgStore, { fetchImpl: async () => { throw new Error('offline'); } });
@@ -124,7 +142,7 @@ await test('memory: SQLite WAL 写入、私域/群聊严格隔离、墓碑不可
     assert.ok(!privAfterForget.text.includes('秘密暗号'), '墓碑删除后不可被召回');
 
     // 测试只读克隆副本
-    const cfgStore2 = createConfigStore({ dataDir: tmp2 });
+    const cfgStore2 = testConfig(tmp2);
     cfgStore2.save({ paths: { continuityDb: path.join(tmp2, 'continuity.sqlite') } });
     const mem2 = createMemoryEngine(cfgStore2);
     const cloned = await mem2.cloneFromDshSource(mem.dbPath());
@@ -139,7 +157,7 @@ await test('memory: SQLite WAL 写入、私域/群聊严格隔离、墓碑不可
 await test('config & llm: 密钥脱敏、单一真相源每日额度闸、上游 400 完整诊断', async () => {
   const tmp = makeTempDir();
   try {
-    const cfgStore = createConfigStore({ dataDir: tmp });
+    const cfgStore = testConfig(tmp);
     cfgStore.setSecret('provider:default-openai', 'sk-supersecret1234567890');
     const summary = cfgStore.getMaskedSecretsSummary();
     assert.equal(summary.providers['default-openai'].configured, true);
@@ -202,7 +220,7 @@ function createMockAgySpawn() {
 await test('agy-cli: 默认通道为 gemini-4-hydrogen-low，支持流式输出与 agy models 探测', async () => {
   const tmp = makeTempDir();
   try {
-    const cfgStore = createConfigStore({ dataDir: tmp });
+    const cfgStore = testConfig(tmp);
     const cfg = cfgStore.load();
     assert.equal(cfg.llm.activeProviderId, 'antigravity-hydrogen-low');
     assert.equal(cfg.llm.providers[0].model, 'gemini-4-hydrogen-low');
@@ -255,7 +273,7 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
   const { spawnImpl } = createMockAgySpawn();
   const app = createXiaoJingApp({ dataDir: tmp, fetchImpl: mockFetch, spawnImpl });
   // 测试强制使用临时 SQLite，绝不触碰真实共享库
-  app.configStore.save({ paths: { continuityDb: path.join(tmp, 'continuity.sqlite') } });
+  isolateStore(app.configStore, tmp);
   app.configStore.setSecret('provider:default-openai', 'sk-test-token-999999');
   const { url, token } = await app.listen(0, '127.0.0.1');
 
@@ -278,6 +296,16 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
     assert.equal(ov.ok, true);
     assert.ok(ov.independence && ov.persona && ov.memory);
 
+    assert.deepEqual(ov.memoryLifecycle, app.memoryLifecycle.status());
+    assert.equal(ov.memoryVault.path, path.join(tmp, 'vault.db'));
+    for (const [route, method] of [['lifecycle', 'GET'], ['consolidate', 'POST'], ['archive-search', 'POST']]) {
+      const endpoint = url + '/api/memory/' + route;
+      assert.equal((await fetch(endpoint, { method })).status, 401);
+      const response = await fetch(endpoint, { method, headers: { 'x-xj-token': token },
+        ...(method === 'POST' ? { body: JSON.stringify({ query: '测试' }) } : {}) });
+      assert.equal((await response.json()).ok, true);
+    }
+
     // 1) 默认通道走 agy-cli (gemini-4-hydrogen-low)
     const agyChatRes = await fetch(`${url}/api/chat/send`, {
       method: 'POST',
@@ -293,7 +321,7 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
     const chatRes = await fetch(`${url}/api/chat/send`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-xj-token': token },
-      body: JSON.stringify({ text: '小鲸在吗？', providerId: 'default-openai', remember: true, withVoice: false }),
+      body: JSON.stringify({ text: '记住以后周六固定见面，这是我们的重要约定。', providerId: 'default-openai', remember: true, withVoice: false }),
     });
     assert.equal(chatRes.status, 200);
     const sseText = await chatRes.text();
@@ -302,14 +330,21 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
     assert.ok(sseText.includes('我已经独立运行啦！'));
     assert.ok(sseText.includes('event: done'));
 
+    assert.equal(app.memoryLifecycle.getConversationContext('direct').messages.length, 4);
+    assert.equal(app.memoryLifecycle.status().stagingCount, 0, '短寒暄经门控不写长期记忆');
     const wakeRes = await fetch(`${url}/api/autonomous/wake-once`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-xj-token': token },
-      body: JSON.stringify({ withLlm: false }),
+      body: JSON.stringify({ withLlm: false, consolidate: true }),
     });
     const wakeJson = await wakeRes.json();
     assert.equal(wakeJson.ok, true);
     assert.equal(wakeJson.result.mode, 'local_snapshot_only');
+    assert.equal(wakeJson.result.consolidation.ok, true);
+    const cleared = await fetch(url + '/api/chat/clear', { method: 'POST', headers: { 'x-xj-token': token } });
+    assert.equal(cleared.status, 200);
+    assert.deepEqual(app.memoryLifecycle.getConversationContext('direct').messages, []);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp, 'direct-chat-history.json'))), []);
   } finally {
     await app.close();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -426,7 +461,7 @@ await test('5大探索进阶能力: Spill落盘、五大权威源、Ego多步+�
       return child;
     };
 
-    const cfgStore = createConfigStore({ dataDir: tmp });
+    const cfgStore = testConfig(tmp);
     cfgStore.save({
       paths: { continuityDb: path.join(tmp, 'continuity.sqlite') },
       llm: { providers: [{ id: 'vis-mock', name: 'VisionMock', transport: 'openai', baseURL: 'http://127.0.0.1:19999/v1', model: 'vlm', supportsVision: true }], activeProviderId: 'vis-mock' },
@@ -670,7 +705,7 @@ await test('self-evolution: 三层自我迭代（自动复盘、技能安全审�
     const targetFile = path.join(fakeApp, 'src', 'demo-helper.mjs');
     fs.writeFileSync(targetFile, 'export const VER = 1;\n', 'utf8');
 
-    const cfgStore = createConfigStore({ dataDir: tmp });
+    const cfgStore = testConfig(tmp);
     cfgStore.save({ paths: { continuityDb: path.join(tmp, 'continuity.sqlite') } });
     const mem = createMemoryEngine(cfgStore, { fetchImpl: async () => { throw new Error('offline'); } });
     const persona = createPersonaEngine(cfgStore);
@@ -687,6 +722,10 @@ await test('self-evolution: 三层自我迭代（自动复盘、技能安全审�
 
     const ref = await evo.runCognitiveReflection({ useLlm: false });
     assert.equal(ref.ok, true);
+    assert.ok(mem.stats().active >= 1);
+    const reflection = mem.listItems({}).find((it) => it.source.kind === 'self_reflection');
+    assert.equal(reflection.payload.evidence, '提炼');
+    assert.equal(reflection.payload.importance, 72);
     assert.ok(ref.learningsAdded >= 1 && evo.readRecentLearnings().includes('自我复盘沉淀'));
 
     const prop = await evo.proposeCodeUpgrade({
@@ -708,6 +747,161 @@ await test('self-evolution: 三层自我迭代（自动复盘、技能安全审�
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+await test('persona: 跨分钟静态前缀逐字节稳定，排错章节仅在命中时唤醒', () => {
+  const tmp = makeTempDir();
+  try {
+    const cfg = testConfig(tmp);
+    cfg.save({ persona: { budgets: { directChatChars: 400 }, pinnedHeadings: ['常驻'] } });
+    fs.writeFileSync(cfg.load().paths.identityFile, '## 常驻\n' + '常'.repeat(350) + '\n## 踩过的坑\n' + '调试'.repeat(80));
+    const persona = createPersonaEngine(cfg);
+    const now = Date.UTC(2025, 0, 1);
+    const a = persona.buildSystemPrompt({ now, queryText: '聊天' });
+    const b = persona.buildSystemPrompt({ now: now + 60000, queryText: '排错遇到踩坑' });
+    const prefix = (pack) => Buffer.from(pack.prompt.split('【当前本地时间】')[0]);
+    assert.deepEqual(prefix(a), prefix(b));
+    assert.ok(prefix(a).length > 0 && !a.prompt.includes('踩过的坑'));
+    assert.notEqual(a.prompt.match(/【当前本地时间】[^\n]+/)[0], b.prompt.match(/【当前本地时间】[^\n]+/)[0]);
+    assert.match(b.prompt, /【情境按需唤醒规则 · 踩过的坑】/);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+await test('memory: ACT-R 四因子、向量异步写入/补算、封存阈值和双时间线替代', async () => {
+  const tmp = makeTempDir();
+  try {
+    const cfg = testConfig(tmp);
+    const bge = async (url, options) => {
+      if (url.endsWith('/v1/models')) return Response.json({ data: [{ id: 'BGE-M3' }] });
+      assert.ok(url.endsWith('/v1/embeddings'));
+      const [input] = JSON.parse(options.body).input;
+      const embedding = input === 'weak' ? [0.6, 0.8] : [1, 0];
+      return Response.json({ data: [{ embedding }] });
+    };
+    const mem = createMemoryEngine(cfg, { fetchImpl: bge });
+    const add = (fields) => mem.addMemory({ text: 'alpha', importance: 40, asyncEmbed: false, ...fields });
+    const recall = (query, reconsolidate = false) => mem.recall({ query, viewer: { privateKeys: ['pet'] }, reconsolidate });
+    const base = add({ asyncEmbed: true });
+    for (let i = 0; !mem.stats().vectors && i < 50; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(mem.stats().vectors, 1, 'addMemory 应在后台生成向量');
+    const older = add({}), important = add({ importance: 90 }), emo = add({ emotional: true });
+    const db = new DatabaseSync(mem.dbPath());
+    try { db.prepare('UPDATE events SET recorded_at=?, occurred_at=? WHERE aggregate_id=?').run('2020-01-01', '2020-01-01', older.id); }
+    finally { db.close(); }
+    assert.equal((await mem.backfillVectors()).updated, 3);
+    assert.equal((await mem.backfillVectors()).updated, 0);
+    const first = await recall('alpha', true);
+    const score = (r, id) => r.items.find((item) => item.id === id).score;
+    assert.equal(first.mode, 'hybrid_bge_actr');
+    assert.ok(score(first, important.id) > score(first, base.id));
+    assert.ok(score(first, emo.id) > score(first, base.id));
+    assert.ok(score(first, older.id) < score(first, base.id));
+    assert.ok(score(await recall('alpha'), base.id) > score(first, base.id));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, 'recall-heat.json')))[base.id].count, 1);
+    mem.updateMemoryAction(base.id, 'archive');
+    assert.equal((await recall('weak')).recoveredArchived, 0);
+    assert.equal((await recall('alpha')).recoveredArchived, 1);
+    const old = add({ text: '旧班次 alpha' });
+    const replacement = add({ text: '新班次 alpha', quote: '明早八点', evidence: '一手', supersedes: [old.eventId] });
+    const current = await recall('alpha');
+    assert.ok(current.items.some((x) => x.id === replacement.id) && !current.text.includes('旧班次'));
+    assert.match(current.text, /原话：明早八点/);
+    assert.equal(mem.stats().superseded, 1);
+    assert.ok(mem.listItems({ status: 'superseded' }).some((x) => x.id === old.id));
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+await test('lifecycle: 48h 暂存淘汰、按域整合、摘要与主人便签跨重启', async () => {
+  const tmp = makeTempDir();
+  try {
+    const configStore = testConfig(tmp);
+    configStore.save({ memory: { bgeEnabled: false } });
+    const memoryEngine = createMemoryEngine(configStore);
+    const restart = () => createMemoryLifecycle({ configStore, memoryEngine });
+    const life = restart();
+    const ingest = (userText, extra = {}) => life.ingestChatTurn({ userText, replyText: '收到信息', ...extra });
+    assert.equal(ingest('你好').action, 'dropped');
+    assert.equal(ingest('记住以后周六见面').action, 'immediate');
+    assert.equal(ingest('今天路过书店').action, 'staged');
+    const staging = path.join(tmp, 'memory-staging.json');
+    const staged = JSON.parse(fs.readFileSync(staging));
+    staged.items[0].at = new Date(Date.now() - 49 * 3600000).toISOString();
+    fs.writeFileSync(staging, JSON.stringify(staged));
+    assert.equal(ingest('路过私域花园').action, 'staged');
+    assert.equal(ingest('组队去参观', { visibility: 'group', scopeKey: '777', platform: 'qq' }).action, 'staged');
+    const counts = await restart().consolidateStaging();
+    assert.deepEqual([counts.expired, counts.promoted, counts.remaining], [1, 2, 0]);
+    const group = await memoryEngine.recall({ query: '组队', viewer: { groupId: '777', includeGlobal: false } });
+    assert.match(group.text, /组队去参观/);
+    assert.doesNotMatch(group.text, /私域花园|书店/);
+    for (let i = 0; i < 5; i++) life.appendConversationTurn('direct', {
+      userContent: '主人计划' + i, assistantContent: '确认计划' + i, keepRecent: 6, ownerChannel: 'direct',
+    });
+    const persisted = restart().getConversationContext('direct');
+    assert.match(persisted.messages[0].content, /滚动摘要.*主人计划0/);
+    assert.equal(persisted.recent.length, 6);
+    assert.match(restart().buildCrossChannelDigest({ excludeChannel: 'qq_private' }), /主人计划4/);
+    assert.equal(restart().buildCrossChannelDigest({ excludeChannel: 'direct' }), '');
+    const shortFile = path.join(tmp, 'short-term-memory.json');
+    const state = JSON.parse(fs.readFileSync(shortFile));
+    for (const item of state.crossChannelDigest) item.at = new Date(Date.now() - 25 * 3600000).toISOString();
+    fs.writeFileSync(shortFile, JSON.stringify(state));
+    assert.equal(restart().buildCrossChannelDigest(), '');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+await test('vault: 临时 SQLite 只读画像、FTS/LIKE、逐字流式指令与群聊硬禁', async () => {
+  const tmp = makeTempDir();
+  try {
+    const cfg = testConfig(tmp);
+    const file = cfg.load().paths.vaultDb;
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`CREATE TABLE docs(id INTEGER PRIMARY KEY, kind, ref, ts, title, body);
+        CREATE VIRTUAL TABLE docs_fts USING fts5(content);
+        INSERT INTO docs VALUES(1,'diary','x','2025','花园','紫色花盆');
+        INSERT INTO docs_fts(rowid,content) VALUES(1,'garden');
+        CREATE TABLE observations(id,kind,subject,claim,confidence,updated_at,status);
+        INSERT INTO observations VALUES(1,'profile','老爹','主人画像标记',1,'2025','active');`);
+    } finally { db.close(); }
+    const before = fs.readFileSync(file);
+    const vault = createMemoryVaultBridge(cfg);
+    assert.equal(vault.stats().activeObservations, 1);
+    assert.match(vault.loadSemanticObservations({}).text, /主人画像标记/);
+    assert.equal(vault.searchArchive({ query: 'garden' }).count, 1);
+    assert.equal(vault.searchArchive({ query: '花盆' }).count, 1);
+    assert.equal(vault.searchArchive({ query: '花盆', kind: 'other' }).count, 0);
+    let hits = 0;
+    const memoryVault = { searchArchive: (args) => { hits++; return vault.searchArchive(args); } };
+    const directive = '[[   RECALL_ARCHIVE： garden]]';
+    assert.deepEqual(parseProactiveDirective(directive), { kind: 'archive_search', query: 'garden' });
+    for (const [personaChannel, allowArchive, allowProactive, permitted] of [
+      ['direct', true, true, true], ['qq_group', true, true, false], ['qq_private', false, true, false], ['direct', false, false, false],
+    ]) {
+      let streamed = '', rounds = 0, notified = 0;
+      const startHits = hits;
+      const out = await runChatWithProactiveSearch({
+        memoryVault, allowArchive, personaChannel, allowProactive, maxRounds: 1,
+        stream: true, userText: '找花盆', onDelta: (s) => { streamed += s; }, onProactiveSearch: () => { notified++; },
+        personaEngine: { buildSystemPrompt: (args) => {
+          assert.equal(args.queryText, '找花盆');
+          assert.equal(args.allowArchiveDirective, permitted);
+          return { prompt: args.extraContext };
+        } },
+        llmEngine: { chat: async ({ onDelta, system }) => {
+          if (++rounds === 2) assert.match(system, /紫色花盆/);
+          const text = rounds === 2 ? '紫色花盆' + directive : directive;
+          for (const c of text) onDelta(c);
+          return { text };
+        } },
+      });
+      assert.equal(hits - startHits, Number(permitted));
+      assert.equal(notified, Number(permitted));
+      assert.equal(streamed, permitted ? '紫色花盆' : '');
+      assert.equal(out.result.text, streamed);
+    }
+    assert.deepEqual(fs.readFileSync(file), before);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 const failed = results.filter((r) => !r.ok);

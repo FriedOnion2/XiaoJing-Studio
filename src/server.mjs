@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { APP_ROOT, atomicWriteFile, createConfigStore } from './config.mjs';
 import { createTraceHub } from './trace.mjs';
 import { createPersonaEngine } from './persona.mjs';
+import { createMemoryVaultBridge } from './memory-vault.mjs';
+import { createMemoryLifecycle } from './memory-lifecycle.mjs';
 import { createMemoryEngine } from './memory.mjs';
 import { createBudgetLedger, createLlmEngine, isAgyCliProvider } from './llm.mjs';
 import { AGY_INSTALL_CMD, resolveAgyBinary } from './agy-cli.mjs';
@@ -93,6 +95,8 @@ export function createXiaoJingApp({
   const memoryEngine = createMemoryEngine(configStore, { fetchImpl });
   const budgetLedger = createBudgetLedger(configStore);
   const llmEngine = createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl, spawnImpl });
+  const memoryVault = createMemoryVaultBridge(configStore);
+  const memoryLifecycle = createMemoryLifecycle({ configStore, memoryEngine, llmEngine, traceHub });
   const webExplorer = createWebExplorer(configStore, traceHub, {
     fetchImpl,
     ...(lookupImpl ? { lookupImpl } : {}),
@@ -101,7 +105,7 @@ export function createXiaoJingApp({
   const biliExplorer = createBiliExplorer(traceHub, { fetchImpl });
   const selfSkills = createSelfSkillsStore({ dataDir, traceHub });
   const qqService = createQqOneBotService({
-    configStore, personaEngine, memoryEngine, llmEngine, traceHub, webExplorer, biliExplorer, selfSkills, fetchImpl, WebSocketImpl,
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub, webExplorer, biliExplorer, selfSkills, fetchImpl, WebSocketImpl,
   });
   const ttsClient = createTtsClient(configStore, { fetchImpl });
   const exploreCache = createExploreCache(dataDir);
@@ -126,7 +130,7 @@ export function createXiaoJingApp({
     traceHub,
   });
   const autonomousLoop = createAutonomousLoop({
-    configStore, personaEngine, memoryEngine, llmEngine, interestLoop, traceHub,
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, traceHub,
   });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,
@@ -296,6 +300,8 @@ export function createXiaoJingApp({
           secrets: configStore.getMaskedSecretsSummary(cfg),
           persona,
           memory,
+          memoryLifecycle: memoryLifecycle.status(),
+          memoryVault: memoryVault.stats(),
           budget,
           qq,
           autonomous,
@@ -382,6 +388,23 @@ export function createXiaoJingApp({
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/memory/lifecycle') {
+        sendJson(res, 200, { ok: true, lifecycle: memoryLifecycle.status(), vault: memoryVault.stats(), memory: memoryEngine.stats() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/memory/consolidate') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, { ok: true, result: await memoryLifecycle.consolidateStaging({ useLlm: Boolean(body.useLlm), forceAll: Boolean(body.forceAll) }) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/memory/archive-search') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, memoryVault.searchArchive({ query: body.query || '', limit: body.limit || 5, kind: body.kind || '' }));
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/memory/recall') {
         const body = await readJsonBody(req);
         const channel = body.channel || 'direct';
@@ -442,6 +465,7 @@ export function createXiaoJingApp({
 
       if (req.method === 'POST' && pathname === '/api/chat/clear') {
         saveDirectHistory([]);
+        memoryLifecycle.clearConversation('direct');
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -476,15 +500,21 @@ export function createXiaoJingApp({
         const webContext = online.text;
         const webSearchInfo = online.info;
         const skillCtx = selfSkills.buildSkillContextForText(userText);
-        const combinedMemory = [recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
+        const semanticObs = memoryVault.loadSemanticObservations({ maxChars: cfg.memory?.semanticCoreChars ?? 750 });
+        const crossDigest = memoryLifecycle.buildCrossChannelDigest({ excludeChannel: 'direct' });
+        const combinedMemory = [semanticObs.text, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
         const promptPack = personaEngine.buildSystemPrompt({
           channel: 'direct',
           memoryBlock: combinedMemory,
           extraContext: webContext,
+          queryText: userText,
+          allowArchiveDirective: true,
         });
 
         const history = readDirectHistory();
-        const recent = history.slice(-(cfg.llm?.historyTurns || 16)).map((m) => ({ role: m.role, content: m.content }));
+        const keepRecent = cfg.llm?.historyTurns || 16;
+        const { messages } = memoryLifecycle.getConversationContext('direct', { keepRecent });
+        const recent = messages.length ? messages : history.slice(-keepRecent).map((m) => ({ role: m.role, content: m.content }));
 
         // 使用 SSE 流式输出给前端
         res.writeHead(200, {
@@ -508,6 +538,8 @@ export function createXiaoJingApp({
           const chatOut = await runChatWithProactiveSearch({
             llmEngine,
             personaEngine,
+            memoryVault,
+            allowArchive: true,
             webExplorer,
             biliExplorer,
             traceHub,
@@ -547,19 +579,10 @@ export function createXiaoJingApp({
             revision: promptPack.revision,
           });
           saveDirectHistory(history);
+          memoryLifecycle.appendConversationTurn('direct', { userContent: userText, assistantContent: cleanReply, keepRecent, ownerChannel: 'direct' });
 
-          if (cfg.memory?.autoWriteChat && body.remember !== false) {
-            try {
-              memoryEngine.addMemory({
-                title: '独立舱对话',
-                text: `老爹说：${userText.slice(0, 220)} | 我回：${cleanReply.slice(0, 260)}`,
-                visibility: 'private',
-                platform: 'cross',
-                scopeKey: 'pet',
-                sourceKind: 'direct_studio',
-                importance: 45,
-              });
-            } catch {}
+          if (body.remember !== false) {
+            memoryLifecycle.ingestChatTurn({ title: '独立舱对话', userText, replyText: cleanReply });
           }
 
           let audio = null;
@@ -626,7 +649,7 @@ export function createXiaoJingApp({
       }
       if (req.method === 'POST' && pathname === '/api/autonomous/wake-once') {
         const body = await readJsonBody(req);
-        const result = await autonomousLoop.runWakeOnce({ withLlm: body.withLlm });
+        const result = await autonomousLoop.runWakeOnce({ withLlm: body.withLlm, consolidate: Boolean(body.consolidate) });
         sendJson(res, 200, { ok: true, result, autonomous: autonomousLoop.status() });
         return;
       }
@@ -884,6 +907,8 @@ export function createXiaoJingApp({
     traceHub,
     personaEngine,
     memoryEngine,
+    memoryLifecycle,
+    memoryVault,
     budgetLedger,
     llmEngine,
     qqService,

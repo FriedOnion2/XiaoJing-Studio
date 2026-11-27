@@ -88,11 +88,12 @@ export function createDefaultConfig(dataDir) {
       continuityDb: detected.detectedDshContinuityDb || localDb,
       localContinuityDb: localDb,
       dshSourceContinuityDb: detected.detectedDshContinuityDb,
+      vaultDb: detected.vaultDb,
     },
     persona: {
       roleName: '小鲸',
       ownerTitle: '老爹',
-      // 默认优先纳入核心身份、说话方式、反说教、隐私底线、立场与“我不绑定任何模型”（父节自动带入全部子节）
+      // 默认常驻核心核（约 3,500–5,600 字，避免静态规则过长稀释注意力；长篇话题/排错章节按当前对话关键词动态唤醒）
       pinnedHeadings: [
         '我是谁',
         '模型更换不改变我是谁',
@@ -104,18 +105,17 @@ export function createDefaultConfig(dataDir) {
         '别把自己管得太死',
         '我绝对不能做的事',
         '我不绑定任何模型',
-        '几个话题上我的立场',
       ],
-      // 默认在日常聊天中跳过纯工程排错纪律章节（约省 1,700 字，不删原文件，可随时恢复）
+      // 默认在日常聊天中跳过纯工程排错纪律章节（若对话明确提到排错/文档再按需动态唤醒）
       excludedHeadings: [
         '五、我踩过的坑',
         '六·七、改任何东西之前，先查文档',
       ],
       budgets: {
-        directChatChars: 14000,
-        qqPrivateChars: 11500,
-        qqGroupChars: 7000,
-        autonomousChars: 10000,
+        directChatChars: 5600,
+        qqPrivateChars: 4800,
+        qqGroupChars: 3400,
+        autonomousChars: 4800,
       },
       includeHumanStyleProtocol: true,
       includeQunSummaryInGroup: true,
@@ -123,13 +123,18 @@ export function createDefaultConfig(dataDir) {
     },
     memory: {
       enabled: true,
-      maxCharsPrivate: 2200,
-      maxCharsGroup: 1600,
-      recallLimit: 8,
+      maxCharsPrivate: 3200,
+      maxCharsGroup: 2000,
+      semanticCoreChars: 750,
+      recallLimit: 10,
       autoWriteChat: true,
+      useStagingGate: true,
+      stagingTtlHours: 48,
+      vaultObservationsEnabled: true,
       bgeEnabled: true,
       bgeBaseUrl: 'http://127.0.0.1:8098',
       minVectorSimilarity: 0.58,
+      archiveRecoverSimilarity: 0.68,
     },
     llm: {
       activeProviderId: 'antigravity-hydrogen-low',

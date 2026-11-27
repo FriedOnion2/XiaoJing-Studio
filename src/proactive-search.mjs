@@ -7,8 +7,8 @@
  */
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 
-const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|READ_URL)\s*[:：]\s*([^\]]+?)\s*\]\]/gi;
-const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|READ_URL)\s*[:：][^\]]*\]\]/gi;
+const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|READ_URL|RECALL_ARCHIVE)\s*[:：]\s*([^\]]+?)\s*\]\]/gi;
+const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|READ_URL|RECALL_ARCHIVE)\s*[:：][^\]]*(?:\]\]|\]?$)/gi;
 
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
@@ -23,6 +23,7 @@ export function parseProactiveDirectives(text, maxCount = 2) {
     if (!payload) continue;
     let item;
     if (kindRaw === 'BILI') item = { kind: 'bili_search', keyword: payload };
+    else if (kindRaw === 'RECALL_ARCHIVE') item = { kind: 'archive_search', query: payload };
     else if (kindRaw === 'READ_URL' && /^https?:\/\//i.test(payload)) item = { kind: 'web_url', url: payload };
     else item = { kind: 'web_search', query: payload };
     const key = `${item.kind}:${item.query || item.keyword || item.url}`;
@@ -61,11 +62,19 @@ export async function executeProactiveLookup({
   directive,
   webExplorer = null,
   biliExplorer = null,
+  memoryVault = null,
+  allowArchive = false,
+  queryText = '',
   traceHub = null,
   channel = 'qq',
   correlationId = '',
 }) {
   if (!directive) return { text: '', info: null };
+  if (directive.kind === 'archive_search') {
+    if (!allowArchive || !memoryVault || channel === 'qq_group') return { text: '', info: null };
+    const { text, count } = await memoryVault.searchArchive({ query: directive.query });
+    return { text, info: { engine: 'archive', count } };
+  }
   const fakeText = directive.kind === 'bili_search'
     ? `B站 ${directive.keyword}`
     : directive.kind === 'web_url'
@@ -92,40 +101,22 @@ export async function executeProactiveLookup({
 
 function createStreamDirectiveGuard(onDelta) {
   let buffered = '';
-  let released = false;
+  // 普通文字立即发出；从可能的指令起点开始留到回合结束，再统一剥离。
+  let holding = false;
   return {
     onDelta(delta) {
-      if (released) {
-        onDelta?.(delta);
-        return;
-      }
       buffered += delta;
-      const trimmed = buffered.trimStart();
-      if (!trimmed) return;
-      if (!trimmed.startsWith('[')) {
-        released = true;
-        onDelta?.(buffered);
-        buffered = '';
-        return;
-      }
-      if (trimmed.length >= 2 && !trimmed.startsWith('[[')) {
-        released = true;
-        onDelta?.(buffered);
-        buffered = '';
-        return;
-      }
-      if (trimmed.length >= 14 && !/^\[\[\s*(?:SEARCH|BILI|READ_URL)\s*[:：]/i.test(trimmed)) {
-        released = true;
-        onDelta?.(buffered);
-        buffered = '';
-      }
+      if (holding) return;
+      const start = buffered.indexOf('[[');
+      const safeEnd = start >= 0 ? start : buffered.length - Number(buffered.endsWith('['));
+      if (safeEnd) onDelta?.(buffered.slice(0, safeEnd));
+      buffered = buffered.slice(safeEnd);
+      holding = start >= 0;
     },
     flushIfUnreleased() {
-      if (!released && buffered) {
-        released = true;
-        onDelta?.(buffered);
-        buffered = '';
-      }
+      const safe = buffered.replace(DIRECTIVE_STRIP_RE, '');
+      if (safe) onDelta?.(safe);
+      buffered = '';
     },
   };
 }
@@ -152,6 +143,9 @@ export async function runChatWithProactiveSearch({
   personaEngine,
   webExplorer = null,
   biliExplorer = null,
+  memoryVault = null,
+  allowArchive = false,
+  queryText = '',
   traceHub = null,
   channel = 'direct',
   personaChannel = 'direct',
@@ -169,7 +163,8 @@ export async function runChatWithProactiveSearch({
   onDelta = null,
   onProactiveSearch = null,
 }) {
-  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer));
+  const archiveEnabled = Boolean(allowArchive && memoryVault && personaChannel !== 'qq_group' && channel !== 'qq_group');
+  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled));
   const roundLimit = Math.max(1, Math.min(20, Number(maxRounds) || 12));
   const perRoundLimit = Math.max(1, Math.min(8, Number(maxDirectivesPerRound) || 4));
   const totalLookupLimit = Math.max(roundLimit, Math.min(48, Number(maxTotalLookups) || 24));
@@ -190,9 +185,11 @@ export async function runChatWithProactiveSearch({
       channel: personaChannel,
       memoryBlock,
       extraContext: currentExtra,
+      queryText: queryText || userText,
+      allowArchiveDirective: archiveEnabled,
     });
     const canAskMore = canDirectiveProbe && roundsUsed < roundLimit && allDirectives.length < totalLookupLimit;
-    const guard = stream && canAskMore ? createStreamDirectiveGuard(onDelta) : null;
+    const guard = stream ? createStreamDirectiveGuard(onDelta) : null;
 
     const reply = await llmEngine.chat({
       channel,
@@ -210,6 +207,7 @@ export async function runChatWithProactiveSearch({
       if (fb) directives = [fb];
     }
 
+    if (!archiveEnabled) directives = directives.filter((d) => d.kind !== 'archive_search');
     const remainingLookups = Math.max(0, totalLookupLimit - allDirectives.length);
     const fresh = directives.filter((d) => !seenKeys.has(directiveKey(d))).slice(0, remainingLookups);
     if (!fresh.length) {
@@ -252,6 +250,9 @@ export async function runChatWithProactiveSearch({
 
     const lookups = await Promise.all(fresh.map((d) => executeProactiveLookup({
       directive: d,
+      memoryVault,
+      allowArchive: archiveEnabled,
+      queryText: queryText || userText,
       webExplorer,
       biliExplorer,
       traceHub,

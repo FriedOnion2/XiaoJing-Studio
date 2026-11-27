@@ -1,0 +1,337 @@
+/**
+ * 记忆生命周期管理层：
+ *   1. 持久化短期工作记忆 + 滚动摘要（Rolling Summary），解决长对话断片与 QQ 重启失忆；
+ *   2. 跨通道主人近况便签（仅 direct / owner QQ 私聊互通，绝不泄露给群聊）；
+ *   3. 写入重要性门控 + 48 小时暂存区（Staging），杜绝寒暄废话污染长期库；
+ *   4. 睡眠期整合（Sleep-time Compute）：清理过期暂存、合并提炼、检测事实替代并补算向量。
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { atomicWriteFile } from './config.mjs';
+
+const LOW_SIGNAL_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|呵+|嗯+|哦+|好呀|好的|行|ok|收到|谢谢|拜拜|摸摸|抱抱|晚安呀|辛苦了|加油)[！!。.~～?？\s]*$/i;
+const HIGH_SIGNAL_RE = /记住|别忘|不要忘|记得|以后|约定|答应|答应你|答应我|提醒我|我喜欢|我讨厌|我不喜欢|我不吃|我爱吃|习惯|生日|目标|计划|决定|重要|一定|改成|换成|已经结束|不再/;
+const EMOTIONAL_RE = /开心|难过|委屈|生气|担心|焦虑|崩溃|感动|想你|抱歉|对不起|吓死了|太好了|好累|失眠|烦死了/;
+
+function readJsonSafe(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+export function evaluateChatImportance(userText, replyText = '') {
+  const u = String(userText ?? '').trim();
+  const r = String(replyText ?? '').trim();
+  if (!u) return { score: 0, tier: 'drop', emotional: false, quote: '', reason: 'empty' };
+  const stripped = u.replace(/@\S+/g, '').replace(/\s+/g, ' ').trim();
+  if (stripped.length <= 2 || LOW_SIGNAL_RE.test(stripped)) {
+    return { score: 15, tier: 'drop', emotional: false, quote: '', reason: 'low_signal_greeting' };
+  }
+  let score = 38;
+  const reasons = [];
+  if (stripped.length >= 25) { score += 10; reasons.push('substantial'); }
+  if (stripped.length >= 80) { score += 10; reasons.push('detailed'); }
+  if (HIGH_SIGNAL_RE.test(stripped)) { score += 28; reasons.push('explicit_fact_or_commitment'); }
+  const emotional = EMOTIONAL_RE.test(stripped);
+  if (emotional) { score += 16; reasons.push('emotional'); }
+  if (/[？?]/.test(stripped) && stripped.length < 18 && !HIGH_SIGNAL_RE.test(stripped) && !emotional) {
+    score -= 10;
+    reasons.push('short_question');
+  }
+  score = Math.max(0, Math.min(100, score));
+  const tier = score >= 65 ? 'immediate' : score >= 35 ? 'staging' : 'drop';
+  const quote = (tier !== 'drop' && stripped.length >= 6) ? stripped.slice(0, 120) : '';
+  return { score, tier, emotional, quote, reason: reasons.join(',') || 'normal' };
+}
+
+function compactToSummary(prevSummary, evictedMessages, maxChars = 520) {
+  const snippets = [];
+  if (prevSummary) snippets.push(String(prevSummary).trim());
+  for (const m of evictedMessages) {
+    const who = m.role === 'assistant' ? '小鲸' : '对方';
+    const text = String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+    if (!text || LOW_SIGNAL_RE.test(text)) continue;
+    snippets.push(`${who}:${text}`);
+  }
+  const merged = snippets.join('；');
+  if (merged.length <= maxChars) return merged;
+  return `…${merged.slice(-(maxChars - 1))}`;
+}
+
+export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = null, traceHub = null }) {
+  const dataDir = configStore.dataDir;
+  const shortTermFile = path.join(dataDir, 'short-term-memory.json');
+  const stagingFile = path.join(dataDir, 'memory-staging.json');
+
+  function loadShortTerm() {
+    const raw = readJsonSafe(shortTermFile, { version: 1, conversations: {}, crossChannelDigest: [] });
+    if (!raw.conversations || typeof raw.conversations !== 'object') raw.conversations = {};
+    if (!Array.isArray(raw.crossChannelDigest)) raw.crossChannelDigest = [];
+    return raw;
+  }
+
+  function saveShortTerm(state) {
+    atomicWriteFile(shortTermFile, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  function loadStaging() {
+    const raw = readJsonSafe(stagingFile, { version: 1, items: [], lastConsolidatedAt: null });
+    if (!Array.isArray(raw.items)) raw.items = [];
+    return raw;
+  }
+
+  function saveStaging(state) {
+    atomicWriteFile(stagingFile, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  function getConversationContext(convKey, { keepRecent = 16 } = {}) {
+    const state = loadShortTerm();
+    const conv = state.conversations[convKey] || { summary: '', messages: [], updatedAt: null };
+    const recent = (Array.isArray(conv.messages) ? conv.messages : []).slice(-keepRecent);
+    const messages = [];
+    if (conv.summary && conv.summary.trim()) {
+      messages.push({ role: 'assistant', content: `【更早对话滚动摘要】${conv.summary.trim()}` });
+    }
+    for (const m of recent) {
+      messages.push({ role: m.role, content: m.content });
+    }
+    return { summary: conv.summary || '', recent, messages, totalStored: (conv.messages || []).length };
+  }
+
+  function appendConversationTurn(convKey, { userContent, assistantContent, keepRecent = 16, ownerChannel = '' } = {}) {
+    const state = loadShortTerm();
+    const conv = state.conversations[convKey] || { summary: '', messages: [], updatedAt: null };
+    if (!Array.isArray(conv.messages)) conv.messages = [];
+    const nowIso = new Date().toISOString();
+    if (userContent) conv.messages.push({ role: 'user', content: String(userContent), at: nowIso });
+    if (assistantContent) conv.messages.push({ role: 'assistant', content: String(assistantContent), at: nowIso });
+
+    const limit = Math.max(6, Math.min(40, Number(keepRecent) || 16));
+    if (conv.messages.length > limit) {
+      const overflow = conv.messages.splice(0, conv.messages.length - limit);
+      conv.summary = compactToSummary(conv.summary, overflow, 520);
+    }
+    conv.updatedAt = nowIso;
+    state.conversations[convKey] = conv;
+
+    // 仅主人私域通道（direct / qq_owner_private）更新跨通道近况便签，严禁群聊混入
+    if (ownerChannel && userContent && !LOW_SIGNAL_RE.test(String(userContent).trim())) {
+      state.crossChannelDigest.push({
+        channel: ownerChannel,
+        at: nowIso,
+        note: `老爹(${ownerChannel}): ${String(userContent).replace(/\s+/g, ' ').slice(0, 70)}`,
+      });
+      if (state.crossChannelDigest.length > 6) {
+        state.crossChannelDigest = state.crossChannelDigest.slice(-6);
+      }
+    }
+    saveShortTerm(state);
+    return { summary: conv.summary, count: conv.messages.length };
+  }
+
+  function clearConversation(convKey) {
+    const state = loadShortTerm();
+    delete state.conversations[convKey];
+    saveShortTerm(state);
+  }
+
+  function buildCrossChannelDigest({ excludeChannel = '', maxChars = 280 } = {}) {
+    const state = loadShortTerm();
+    const nowMs = Date.now();
+    const items = (state.crossChannelDigest || []).filter((it) => {
+      if (excludeChannel && it.channel === excludeChannel) return false;
+      const ageHrs = (nowMs - Date.parse(it.at || 0)) / 3_600_000;
+      return Number.isFinite(ageHrs) && ageHrs <= 24;
+    });
+    if (!items.length) return '';
+    const lines = ['【跨通道近况便签（仅主人私域24h内）】'];
+    let used = lines[0].length;
+    for (const it of items.slice(-3)) {
+      const line = `- ${it.note}`;
+      if (used + line.length + 1 > maxChars) break;
+      lines.push(line);
+      used += line.length + 1;
+    }
+    return lines.length > 1 ? lines.join('\n') : '';
+  }
+
+  function ingestChatTurn({
+    title = '对话记录',
+    userText = '',
+    replyText = '',
+    speakerLabel = '老爹',
+    visibility = 'private',
+    platform = 'cross',
+    scopeKey = 'pet',
+    sourceKind = 'direct_studio',
+    importanceBoost = 0,
+    forceImmediate = false,
+  }) {
+    const cfg = configStore.load();
+    if (cfg.memory?.autoWriteChat === false) {
+      return { action: 'disabled', score: 0 };
+    }
+    const evalRes = evaluateChatImportance(userText, replyText);
+    const finalScore = Math.max(0, Math.min(100, evalRes.score + Number(importanceBoost || 0)));
+    const useGate = cfg.memory?.useStagingGate !== false;
+
+    if (useGate && !forceImmediate && evalRes.tier === 'drop') {
+      return { action: 'dropped', score: finalScore, reason: evalRes.reason };
+    }
+
+    const summaryText = `${speakerLabel}说：${String(userText).slice(0, 220)} | 我回：${String(replyText).slice(0, 260)}`;
+    if (!useGate || forceImmediate || finalScore >= 65) {
+      const saved = memoryEngine.addMemory({
+        title,
+        text: summaryText,
+        quote: evalRes.quote,
+        evidence: 'firsthand',
+        visibility,
+        platform,
+        scopeKey,
+        emotional: evalRes.emotional,
+        importance: finalScore,
+        sourceKind,
+      });
+      return { action: 'immediate', score: finalScore, reason: evalRes.reason, memory: saved };
+    }
+
+    // 中等信号：进入 48 小时暂存区（Staging），等待空闲/睡眠期批量去重提炼
+    const st = loadStaging();
+    const item = {
+      id: `stg-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+      at: new Date().toISOString(),
+      title,
+      text: summaryText,
+      quote: evalRes.quote,
+      visibility,
+      platform,
+      scopeKey,
+      sourceKind,
+      emotional: evalRes.emotional,
+      score: finalScore,
+      reason: evalRes.reason,
+    };
+    st.items.push(item);
+    if (st.items.length > 200) st.items = st.items.slice(-200);
+    saveStaging(st);
+    return { action: 'staged', score: finalScore, reason: evalRes.reason, stagingId: item.id };
+  }
+
+  async function consolidateStaging({ useLlm = false, forceAll = false, backfillLimit = 12 } = {}) {
+    const cfg = configStore.load();
+    const ttlHours = Math.max(1, Number(cfg.memory?.stagingTtlHours ?? 48));
+    const st = loadStaging();
+    const nowMs = Date.now();
+    let expired = 0;
+    let promoted = 0;
+    const kept = [];
+    const ready = [];
+
+    for (const it of st.items) {
+      const ageHours = (nowMs - Date.parse(it.at || 0)) / 3_600_000;
+      if (!forceAll && Number.isFinite(ageHours) && ageHours > ttlHours && Number(it.score || 0) < 48) {
+        expired += 1;
+        continue;
+      }
+      // 超过 15 分钟空闲、或达到 3 条批量、或强制整合时转正
+      if (forceAll || (Number.isFinite(ageHours) && ageHours >= 0.25) || st.items.length >= 3) {
+        ready.push(it);
+      } else {
+        kept.push(it);
+      }
+    }
+
+    // 按 scope 分组去重合并（严守群聊与私域隔离，绝不跨 scope 合并！）
+    const byScope = new Map();
+    for (const it of ready) {
+      const key = `${it.visibility}|${it.platform}|${it.scopeKey}`;
+      if (!byScope.has(key)) byScope.set(key, []);
+      byScope.get(key).push(it);
+    }
+
+    for (const group of byScope.values()) {
+      const sample = group[0];
+      let consolidatedText = group.map((g) => g.text).join('\n').slice(0, 1200);
+      let consolidatedQuote = group.find((g) => g.quote)?.quote || '';
+      let maxScore = Math.max(...group.map((g) => Number(g.score || 45)));
+      const anyEmotional = group.some((g) => g.emotional);
+
+      if (useLlm && llmEngine && group.length >= 1) {
+        try {
+          const prompt = [
+            '把下面同一聊天作用域的暂存对话压缩为 1~3 句简洁准确的长期记忆摘要（保留具体事实、偏好、约定，去掉寒暄，不编造）：',
+            group.map((g, idx) => `${idx + 1}. ${g.text}`).join('\n'),
+          ].join('\n');
+          const res = await llmEngine.chat({
+            channel: 'autonomous',
+            system: '你是严谨的记忆整合器，只输出精炼中文事实摘要，不加标题和多余说明。',
+            messages: [{ role: 'user', content: prompt }],
+            stream: false,
+          });
+          if (res?.text && res.text.trim().length >= 8) {
+            consolidatedText = res.text.trim().slice(0, 800);
+          }
+        } catch {}
+      }
+
+      memoryEngine.addMemory({
+        title: group.length > 1 ? `${sample.title}（整合${group.length}轮）` : sample.title,
+        text: consolidatedText,
+        quote: consolidatedQuote,
+        evidence: useLlm ? '提炼' : '一手',
+        visibility: sample.visibility,
+        platform: sample.platform,
+        scopeKey: sample.scopeKey,
+        emotional: anyEmotional,
+        importance: Math.min(85, maxScore + (group.length > 1 ? 8 : 0)),
+        sourceKind: 'consolidation',
+      });
+      promoted += group.length;
+    }
+
+    st.items = kept;
+    st.lastConsolidatedAt = new Date().toISOString();
+    saveStaging(st);
+
+    const vecRes = await memoryEngine.backfillVectors(backfillLimit).catch(() => ({ ok: false, updated: 0 }));
+    traceHub?.record({
+      channel: 'system',
+      stage: 'info',
+      summary: `睡眠期记忆整合完成：转正 ${promoted} 条、过期淘汰 ${expired} 条、补算向量 ${vecRes.updated || 0} 条`,
+    });
+    return {
+      ok: true,
+      promoted,
+      expired,
+      remaining: kept.length,
+      vectorsUpdated: vecRes.updated || 0,
+      at: st.lastConsolidatedAt,
+    };
+  }
+
+  function status() {
+    const st = loadStaging();
+    const stm = loadShortTerm();
+    return {
+      stagingCount: st.items.length,
+      lastConsolidatedAt: st.lastConsolidatedAt,
+      conversationsTracked: Object.keys(stm.conversations || {}).length,
+      crossChannelDigestCount: (stm.crossChannelDigest || []).length,
+    };
+  }
+
+  return {
+    getConversationContext,
+    appendConversationTurn,
+    clearConversation,
+    buildCrossChannelDigest,
+    ingestChatTurn,
+    consolidateStaging,
+    status,
+  };
+}
