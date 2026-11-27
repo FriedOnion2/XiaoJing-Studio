@@ -1,0 +1,1238 @@
+(() => {
+  'use strict';
+
+  const TOKEN = window.__XJ_TOKEN__ || '';
+  const $ = (id) => document.getElementById(id);
+
+  const TAB_TITLES = {
+    chat: '对话舱',
+    persona: '人格调校',
+    memory: '记忆连续性',
+    models: '模型与额度',
+    channels: 'QQ 与自主通道',
+    explore: '自由探索与 B 站',
+    evolution: '自我迭代',
+    diagnostics: '链路诊断 · 去DSH',
+  };
+
+  const state = {
+    overview: null,
+    activeTab: 'chat',
+    chatSending: false,
+    sse: null,
+    traces: [],
+    toastTimer: null,
+    lastExplore: null,
+  };
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function showToast(msg, isError = false) {
+    const el = $('toast');
+    if (!el) return;
+    el.textContent = String(msg || '');
+    el.className = isError ? 'toast error' : 'toast';
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => el.classList.add('hidden'), isError ? 4500 : 2800);
+  }
+
+  function authUrl(url) {
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}token=${encodeURIComponent(TOKEN)}`;
+  }
+
+  async function api(url, options = {}) {
+    const headers = { 'x-xj-token': TOKEN, ...(options.headers || {}) };
+    if (options.body && typeof options.body === 'object' && !(options.body instanceof FormData)) {
+      headers['content-type'] = 'application/json';
+      options = { ...options, body: JSON.stringify(options.body) };
+    }
+    const res = await fetch(url, { ...options, headers });
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `请求失败 (${res.status})`);
+    }
+    return data;
+  }
+
+  function splitCsv(val) {
+    return String(val ?? '')
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function switchTab(tab) {
+    if (!TAB_TITLES[tab]) return;
+    state.activeTab = tab;
+    $('pageTitle').textContent = TAB_TITLES[tab];
+    document.querySelectorAll('#navTabs .nav-item').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === tab);
+    });
+    document.querySelectorAll('.tab-panel').forEach((sec) => {
+      sec.classList.toggle('active', sec.id === `tab-${tab}`);
+    });
+    if (tab === 'persona') void loadPersonaInspect();
+    if (tab === 'memory') void loadMemoryList();
+    if (tab === 'diagnostics') void loadTraces();
+  }
+
+  function renderSidebarAndTopbar(ov) {
+    const cfg = ov.config || {};
+    const persona = ov.persona || {};
+    const ind = ov.independence || {};
+    const usage = ov.budget?.usage?.total || { costCNY: 0 };
+    const dailyCap = ov.budget?.limits?.dailyMaxCNY || 0;
+    const qq = ov.qq || {};
+
+    $('sbRev').textContent = persona.revision || '--';
+    const detachEl = $('sbDetach');
+    detachEl.textContent = `${ind.detachedScore ?? 0}/${ind.totalCore ?? 0}`;
+    detachEl.className = `pill ${(ind.detachedScore >= ind.totalCore && ind.totalCore > 0) ? 'pill-ok' : 'pill-warn'}`;
+
+    $('sbCost').textContent = `¥${Number(usage.costCNY || 0).toFixed(3)}`;
+    const qqEl = $('sbQq');
+    qqEl.textContent = qq.running ? (qq.connected ? '在线' : '重连中') : '待机';
+    qqEl.className = `pill ${qq.connected ? 'pill-ok' : qq.running ? 'pill-warn' : 'pill-muted'}`;
+
+    const providers = cfg.llm?.providers || [];
+    const activeProv = providers.find((p) => p.id === cfg.llm?.activeProviderId) || providers[0];
+    $('topModelBadge').textContent = activeProv ? `模型：${activeProv.model}` : '模型：未配置';
+    $('topBudgetBadge').textContent = dailyCap > 0
+      ? `额度：¥${Number(usage.costCNY || 0).toFixed(2)} / ¥${dailyCap}`
+      : `额度：¥${Number(usage.costCNY || 0).toFixed(2)}（不限）`;
+  }
+
+  function renderTraceRow(e) {
+    const cls = e.level === 'error' ? 'trace-item error' : e.level === 'warn' ? 'trace-item warn' : 'trace-item';
+    const pill = e.level === 'error' ? 'pill-err' : e.level === 'warn' ? 'pill-warn' : 'pill-ok';
+    const metaStr = e.meta && Object.keys(e.meta).length ? JSON.stringify(e.meta) : '';
+    return `<div class="${cls}">
+      <div class="row between wrap gap-8">
+        <div class="row gap-8">
+          <span class="pill ${pill}">${esc(e.stage)}</span>
+          <code>${esc(e.channel)}</code>
+          <strong>${esc(e.summary)}</strong>
+        </div>
+        <span class="muted">${esc(String(e.at || '').replace('T', ' ').slice(0, 19))} · ${esc(e.correlationId || '')}</span>
+      </div>
+      ${metaStr ? `<div class="muted mt-8"><code>${esc(metaStr)}</code></div>` : ''}
+    </div>`;
+  }
+
+  function connectTraceSse() {
+    if (state.sse) { try { state.sse.close(); } catch {} }
+    const pill = $('sseStatusPill');
+    const es = new EventSource(authUrl('/api/traces/stream'));
+    state.sse = es;
+    es.onopen = () => {
+      if (pill) { pill.textContent = 'SSE 实时在线'; pill.className = 'pill pill-ok'; }
+    };
+    es.onerror = () => {
+      if (pill) { pill.textContent = 'SSE 重连中'; pill.className = 'pill pill-warn'; }
+    };
+    es.onmessage = (evt) => {
+      try {
+        const entry = JSON.parse(evt.data);
+        state.traces.unshift(entry);
+        if (state.traces.length > 200) state.traces.length = 200;
+        if (state.activeTab === 'diagnostics') renderTraceList();
+      } catch {}
+    };
+  }
+
+  // ── Tab 1: 对话舱 ──
+  function appendChatBubble(role, text, metaText = '') {
+    const box = $('chatMessages');
+    const hint = box.querySelector('.empty-hint');
+    if (hint) hint.remove();
+    const div = document.createElement('div');
+    div.className = `msg ${role}`;
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'msg-body';
+    bodyEl.textContent = text;
+    div.appendChild(bodyEl);
+    const metaEl = document.createElement('div');
+    metaEl.className = 'msg-meta';
+    metaEl.textContent = metaText;
+    if (!metaText) metaEl.classList.add('hidden');
+    div.appendChild(metaEl);
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+    return { div, bodyEl, metaEl };
+  }
+
+  async function loadChatHistory() {
+    const data = await api('/api/chat/history');
+    const box = $('chatMessages');
+    box.innerHTML = '';
+    if (!data.messages || !data.messages.length) {
+      box.innerHTML = '<div class="empty-hint">这里直接加载 <code>IDENTITY.md</code> 与独立记忆库，直连你配置的模型通道，不经过 DSH。</div>';
+      return;
+    }
+    for (const m of data.messages) {
+      const meta = m.role === 'assistant'
+        ? [m.model, m.latencyMs ? `${m.latencyMs}ms` : '', m.usage?.costCNY != null ? `¥${Number(m.usage.costCNY).toFixed(4)}` : '', m.revision ? `rev:${m.revision}` : ''].filter(Boolean).join(' · ')
+        : String(m.at || '').replace('T', ' ').slice(0, 19);
+      appendChatBubble(m.role === 'user' ? 'user' : 'assistant', m.content || '', meta);
+    }
+  }
+
+  async function sendChatMessage() {
+    if (state.chatSending) return;
+    const input = $('chatInput');
+    const text = input.value.trim();
+    if (!text) return;
+
+    state.chatSending = true;
+    input.value = '';
+    $('btnSendChat').disabled = true;
+    $('chatHint').textContent = '小鲸正在思考并流式回复…';
+
+    appendChatBubble('user', text, new Date().toLocaleTimeString());
+    const assistantBubble = appendChatBubble('assistant', '…', '');
+    let fullText = '';
+
+    try {
+      const res = await fetch('/api/chat/send', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-xj-token': TOKEN },
+        body: JSON.stringify({
+          text,
+          providerId: $('chatProviderSelect').value || '',
+          remember: $('chkChatRemember').checked,
+          withWebSearch: Boolean($('chkChatWebSearch')?.checked),
+          withVoice: $('chkChatVoice').checked,
+        }),
+      });
+      if (!res.ok || !res.body) {
+        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        throw new Error(err.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      let evName = 'message';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const rawLine of lines) {
+          const line = rawLine.trimEnd();
+          if (line.startsWith('event:')) {
+            evName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            const payload = JSON.parse(line.slice(5).trim() || '{}');
+            if (evName === 'meta') {
+              const bd = payload.breakdown || {};
+              $('inspectorMeta').textContent = [
+                `链路ID：${payload.correlationId || '--'}`,
+                `身份版本：rev:${payload.revision || '--'}`,
+                `系统提示：${bd.totalChars || 0} 字（≈${bd.estimatedTokens || 0} tok）`,
+                `召回记忆：${payload.recalledCount ?? 0} 条（${payload.recallMode || 'none'}）`,
+                payload.webSearch ? `联网检索：${payload.webSearch.engine}（${payload.webSearch.count} 条）` : '',
+                `命中章节：${(bd.includedSections || []).join('、') || '--'}`,
+              ].filter(Boolean).join('\n');
+            } else if (evName === 'delta') {
+              fullText += payload.delta || '';
+              assistantBubble.bodyEl.textContent = fullText;
+              $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
+            } else if (evName === 'done') {
+              assistantBubble.bodyEl.textContent = payload.text || fullText || '(空回复)';
+              const u = payload.usage || {};
+              assistantBubble.metaEl.textContent = `${payload.model || ''} · ${payload.latencyMs || 0}ms · ${u.totalTokens || 0} tok · ¥${Number(u.costCNY || 0).toFixed(4)} · rev:${payload.revision || '--'}`;
+              assistantBubble.metaEl.classList.remove('hidden');
+              if (payload.audio?.audioUrl) {
+                const src = authUrl(payload.audio.audioUrl);
+                $('chatAudioBox').innerHTML = `<audio controls autoplay src="${esc(src)}" style="width:100%"></audio>`;
+              }
+              void loadOverview();
+            } else if (evName === 'error') {
+              throw new Error(payload.message || '上游模型调用失败');
+            }
+          }
+        }
+      }
+      $('chatHint').textContent = '就绪 · 本地回环加密通道';
+    } catch (err) {
+      assistantBubble.div.className = 'msg error';
+      assistantBubble.bodyEl.textContent = `调用失败：${err.message}`;
+      $('chatHint').textContent = '本轮失败（详细诊断已记入链路账本）';
+      showToast(err.message, true);
+    } finally {
+      state.chatSending = false;
+      $('btnSendChat').disabled = false;
+      input.focus();
+    }
+  }
+
+  // ── Tab 2: 人格调校 ──
+  function fillPersonaConfigForm(cfg) {
+    const p = cfg.persona || {};
+    const b = p.budgets || {};
+    $('budgetDirect').value = b.directChatChars ?? 5200;
+    $('budgetQqPrivate').value = b.qqPrivateChars ?? 3600;
+    $('budgetQqGroup').value = b.qqGroupChars ?? 2800;
+    $('budgetAutonomous').value = b.autonomousChars ?? 4200;
+    $('chkHumanStyle').checked = p.includeHumanStyleProtocol !== false;
+    $('chkQunSummary').checked = Boolean(p.includeQunSummaryInGroup);
+    $('chkKnowledge').checked = Boolean(p.includeKnowledgeInChat);
+  }
+
+  async function loadPersonaInspect() {
+    const channel = $('personaChannel').value || 'direct';
+    const query = $('personaSampleQuery').value.trim();
+    const qs = new URLSearchParams({ channel });
+    if (query) qs.set('query', query);
+    const data = await api(`/api/persona/inspect?${qs.toString()}`);
+    const info = data.inspect || {};
+    const assembled = data.assembled || {};
+    const audit = info.audit || { checks: [] };
+
+    $('personaRevTag').textContent = `rev:${info.revision || '--'}`;
+    $('personaBudgetStat').textContent = `已注入 ${info.injectedChars || 0} / 预算 ${info.budgetChars || 0} 字（原文共 ${info.totalSourceChars || 0} 字）`;
+    const badge = $('personaAuditBadge');
+    badge.textContent = `${audit.passed || 0}/${audit.total || 0} ${audit.ok ? '全部通过' : '需关注'}`;
+    badge.className = `pill ${audit.ok ? 'pill-ok' : 'pill-warn'}`;
+
+    $('personaAuditList').innerHTML = (audit.checks || []).map((c) => `
+      <div class="check-item row between gap-8">
+        <span>${c.ok ? '✅' : '⚠️'} ${esc(c.name)}</span>
+        <span class="muted">${esc(c.detail)}</span>
+      </div>`).join('');
+
+    const cfg = state.overview?.config?.persona || {};
+    const pinned = cfg.pinnedHeadings || [];
+    const excluded = cfg.excludedHeadings || [];
+
+    $('personaSectionsBody').innerHTML = (info.sections || []).map((s) => {
+      const isPin = pinned.some((k) => s.title.includes(k));
+      const isEx = excluded.some((k) => s.title.includes(k));
+      const stPill = s.included ? '<span class="pill pill-ok">已注入</span>'
+        : s.excluded ? '<span class="pill pill-err">已排除</span>'
+        : '<span class="pill pill-muted">超预算</span>';
+      return `<tr>
+        <td>${'· '.repeat(Math.max(0, (s.level || 1) - 1))}${esc(s.title)}</td>
+        <td>${s.chars}</td>
+        <td>${stPill}</td>
+        <td class="muted">${esc(s.reason)}</td>
+        <td>
+          <button class="btn btn-ghost btn-sm" data-sec-act="pin" data-title="${esc(s.title)}">${isPin ? '取消置顶' : '置顶'}</button>
+          <button class="btn btn-danger-ghost btn-sm" data-sec-act="exclude" data-title="${esc(s.title)}">${isEx ? '恢复' : '排除'}</button>
+        </td>
+      </tr>`;
+    }).join('');
+
+    const bd = assembled.breakdown || {};
+    $('promptBreakdownStat').textContent = `总 ${bd.totalChars || 0} 字 · ≈${bd.estimatedTokens || 0} tok（身份 ${bd.identityChars || 0} / 记忆 ${bd.memoryChars || 0}）`;
+    $('personaPromptPreview').textContent = assembled.prompt || '';
+  }
+
+  async function togglePersonaSection(action, title) {
+    const p = state.overview?.config?.persona || {};
+    let pinned = [...(p.pinnedHeadings || [])];
+    let excluded = [...(p.excludedHeadings || [])];
+    if (action === 'pin') {
+      if (pinned.some((k) => title.includes(k))) pinned = pinned.filter((k) => !title.includes(k));
+      else { pinned.push(title); excluded = excluded.filter((k) => !title.includes(k)); }
+    } else if (action === 'exclude') {
+      if (excluded.some((k) => title.includes(k))) excluded = excluded.filter((k) => !title.includes(k));
+      else { excluded.push(title); pinned = pinned.filter((k) => !title.includes(k)); }
+    }
+    await api('/api/config', { method: 'POST', body: { persona: { pinnedHeadings: pinned, excludedHeadings: excluded } } });
+    showToast('章节策略已热生效');
+    await loadOverview();
+    await loadPersonaInspect();
+  }
+
+  // ── Tab 3: 记忆连续性 ──
+  function renderMemoryStats(st, cfg) {
+    const s = st || {};
+    const kb = s.bytes ? `${(s.bytes / 1024).toFixed(1)} KB` : '0 KB';
+    $('memoryStatsGrid').innerHTML = [
+      ['数据库状态', `${s.exists ? '已就绪' : '未初始化'} · ${s.integrity || '--'}`],
+      ['文件体积', kb],
+      ['事件 / 向量', `${s.events || 0} 事件 / ${s.vectors || 0} 向量`],
+      ['活动 / 归档 / 墓碑', `${s.active || 0} / ${s.archived || 0} / ${s.forgotten || 0}`],
+      ['当前库路径', s.path || '--'],
+      ['可见度分布', Object.entries(s.byVisibility || {}).map(([k, v]) => `${k}:${v}`).join(' · ') || '空'],
+    ].map(([k, v]) => `<div class="kv-box"><div class="kv-label">${esc(k)}</div><div class="kv-val">${esc(v)}</div></div>`).join('');
+
+    if (cfg?.paths?.dshSourceContinuityDb && !$('dshSourceInput').value) {
+      $('dshSourceInput').value = cfg.paths.dshSourceContinuityDb;
+    }
+  }
+
+  async function loadMemoryList() {
+    const status = $('memFilterStatus').value || 'active';
+    const scope = $('memFilterScope').value || 'all';
+    const data = await api(`/api/memory/list?status=${encodeURIComponent(status)}&scope=${encodeURIComponent(scope)}&limit=80`);
+    renderMemoryStats(data.stats, state.overview?.config);
+    const items = data.items || [];
+    if (!items.length) {
+      $('memoryList').innerHTML = '<div class="muted">当前筛选下暂无记忆条目。</div>';
+      return;
+    }
+    $('memoryList').innerHTML = items.map((it) => {
+      const p = it.payload || {};
+      const body = p.text || p.detail || p.claim || '';
+      const isPin = Boolean(p.pinned);
+      const isArch = it.status === 'archived';
+      return `<div class="mem-item">
+        <div class="row between wrap gap-8">
+          <div class="row gap-8">
+            <span class="pill ${isPin ? 'pill-ok' : 'pill-muted'}">${isPin ? '📌 锚点' : esc(it.status)}</span>
+            <code>${esc(it.scope?.visibility)}:${esc(it.scope?.key)}</code>
+            <strong>${esc(p.title || '(无标题)')}</strong>
+          </div>
+          <div class="row gap-8">
+            <button class="btn btn-ghost btn-sm" data-mem-id="${esc(it.id)}" data-mem-act="${isPin ? 'unpin' : 'pin'}">${isPin ? '取消置顶' : '置顶'}</button>
+            <button class="btn btn-ghost btn-sm" data-mem-id="${esc(it.id)}" data-mem-act="${isArch ? 'restore' : 'archive'}">${isArch ? '恢复' : '归档'}</button>
+            <button class="btn btn-danger-ghost btn-sm" data-mem-id="${esc(it.id)}" data-mem-act="forget">墓碑删除</button>
+          </div>
+        </div>
+        <p>${esc(body)}</p>
+        <div class="muted mt-8">ID: ${esc(it.id)} · 来源: ${esc(it.source?.kind || '--')} · 更新: ${esc(String(it.updatedAt || '').slice(0, 19).replace('T', ' '))}</div>
+      </div>`;
+    }).join('');
+  }
+
+  // ── Tab 4: 模型与额度 ──
+  function renderModelsAndBudget(ov) {
+    const cfg = ov.config || {};
+    const b = cfg.budget || {};
+    const usage = ov.budget?.usage?.total || { costCNY: 0, totalTokens: 0, calls: 0 };
+    const maxCNY = Number(b.dailyMaxCNY || 0);
+    const pct = maxCNY > 0 ? Math.min(100, Math.round((usage.costCNY / maxCNY) * 100)) : 0;
+
+    $('budgetBarLabel').textContent = maxCNY > 0
+      ? `今日花费 ¥${Number(usage.costCNY || 0).toFixed(4)} / ¥${maxCNY}（${usage.calls || 0} 次 · ${usage.totalTokens || 0} tok）`
+      : `今日花费 ¥${Number(usage.costCNY || 0).toFixed(4)}（不限 · ${usage.calls || 0} 次）`;
+    $('budgetBarPct').textContent = maxCNY > 0 ? `${pct}%` : '不限';
+    $('budgetBarFill').style.width = `${pct}%`;
+
+    $('cfgDailyMaxCNY').value = b.dailyMaxCNY ?? 20;
+    $('cfgDailyMaxTokens').value = b.dailyMaxTokens ?? 0;
+    $('cfgCapDirect').value = b.perChannelCNY?.direct ?? 0;
+    $('cfgCapQq').value = b.perChannelCNY?.qq ?? 20;
+    $('cfgCapAuto').value = b.perChannelCNY?.autonomous ?? 5;
+    $('cfgAlertRatio').value = b.alertRatio ?? 0.8;
+
+    const llm = cfg.llm || {};
+    $('cfgTemp').value = llm.temperature ?? 0.85;
+    $('cfgMaxTokens').value = llm.maxTokens ?? 1600;
+    $('cfgTimeoutMs').value = llm.timeoutMs ?? 60000;
+    $('cfgHistoryTurns').value = llm.historyTurns ?? 16;
+
+    const providers = llm.providers || [];
+    const secrets = ov.secrets?.providers || {};
+
+    // 更新对话舱下拉框
+    const sel = $('chatProviderSelect');
+    const prevSel = sel.value;
+    sel.innerHTML = providers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.model)})</option>`).join('');
+    sel.value = prevSel && providers.some((p) => p.id === prevSel) ? prevSel : (llm.activeProviderId || providers[0]?.id || '');
+
+    $('providersList').innerHTML = providers.map((p) => {
+      const sec = secrets[p.id] || { configured: false, masked: '', source: 'none' };
+      const isActive = p.id === llm.activeProviderId;
+      const isAgy = p.transport === 'agy-cli' || /^agy-cli:/i.test(p.baseURL || '');
+      const statusBadge = isAgy
+        ? '<span class="pill pill-ok">官方 CLI 模式（无需 API Key）</span>'
+        : `<span class="pill ${sec.configured ? 'pill-ok' : 'pill-warn'}">${sec.configured ? `密钥:${esc(sec.masked)} (${esc(sec.source)})` : '未设密钥'}</span>`;
+      const extraField = isAgy
+        ? `<label>agy.exe 路径（留空自动探测）<input type="text" data-field="cliPath" value="${esc(p.cliPath || '')}" placeholder="留空自动查 PATH / LocalAppData\\agy\\bin" /></label>`
+        : '<label>更新 API Key（留空不变）<input type="password" data-field="apiKey" placeholder="输入新 Key 后点击保存" /></label>';
+      return `<div class="provider-card" data-prov-id="${esc(p.id)}">
+        <div class="row between wrap gap-8">
+          <div class="row gap-8">
+            <strong>${esc(p.name)}</strong>
+            <code>${esc(p.id)}</code>
+            ${isActive ? '<span class="pill pill-ok">当前默认</span>' : ''}
+            ${statusBadge}
+          </div>
+          <div class="row gap-8">
+            ${isActive ? '' : `<button class="btn btn-ghost btn-sm" data-prov-act="activate" data-id="${esc(p.id)}">设为默认</button>`}
+            <button class="btn btn-ghost btn-sm" data-prov-act="test" data-id="${esc(p.id)}">${isAgy ? '测连通 (agy models)' : '测连通 (/models)'}</button>
+            <button class="btn btn-primary btn-sm" data-prov-act="save" data-id="${esc(p.id)}">保存</button>
+            ${providers.length > 1 ? `<button class="btn btn-danger-ghost btn-sm" data-prov-act="delete" data-id="${esc(p.id)}">删除</button>` : ''}
+          </div>
+        </div>
+        <div class="form-grid mt-8">
+          <label>Base URL<input type="text" data-field="baseURL" value="${esc(p.baseURL || '')}" /></label>
+          <label>模型名<input type="text" data-field="model" value="${esc(p.model || '')}" /></label>
+          <label>输入/输出单价 (¥/1M tok)
+            <div class="row gap-8">
+              <input class="flex-1" type="number" step="0.1" data-field="inPrice" value="${p.inputPricePer1MCNY ?? 0}" />
+              <input class="flex-1" type="number" step="0.1" data-field="outPrice" value="${p.outputPricePer1MCNY ?? 0}" />
+            </div>
+          </label>
+          ${extraField}
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  // ── Tab 5: QQ / 自主 / 语音 ──
+  function renderChannels(ov) {
+    const cfg = ov.config || {};
+    const qq = ov.qq || {};
+    const qqCfg = cfg.qq || {};
+    const secQq = ov.secrets?.qq || {};
+
+    const pill = $('qqRunPill');
+    pill.textContent = qq.running ? (qq.connected ? '已连接 OneBot' : '连接中/重试') : '待机（未启动）';
+    pill.className = `pill ${qq.connected ? 'pill-ok' : qq.running ? 'pill-warn' : 'pill-muted'}`;
+    $('qqConflictBanner').classList.toggle('hidden', !qq.ports?.surfcore3100Conflict);
+
+    const st = qq.stats || {};
+    $('qqStatusGrid').innerHTML = [
+      ['SnowLuma 端口', `HTTP 3000:${qq.ports?.snowlumaHttp3000 ? '开' : '关'} · WS 3001:${qq.ports?.snowlumaWs3001 ? '开' : '关'}`],
+      ['旧桥冲突 (3100)', qq.ports?.surfcore3100Conflict ? '⚠️ 运行中' : '无冲突'],
+      ['账号信息', qq.selfInfo ? `${qq.selfInfo.nickname} (${qq.selfInfo.userId})` : '--'],
+      ['消息统计', `收 ${st.received || 0} / 过滤 ${st.filtered || 0} / 发 ${st.replied || 0} / 拦 ${st.blocked || 0}`],
+    ].map(([k, v]) => `<div class="kv-box"><div class="kv-label">${esc(k)}</div><div class="kv-val">${esc(v)}</div></div>`).join('');
+
+    $('qqWsUrl').value = qqCfg.wsUrl || '';
+    $('qqHttpUrl').value = qqCfg.httpUrl || '';
+    $('qqSnowlumaHome').value = qqCfg.snowlumaHomeDir || '';
+    $('qqOwner').value = qqCfg.ownerQQ || '';
+    $('qqAllowedGroups').value = (qqCfg.allowedGroups || []).join(', ');
+    $('qqAllowedPrivates').value = (qqCfg.allowedPrivates || []).join(', ');
+    $('qqProtectedNames').value = (qqCfg.protectedNames || []).join(', ');
+    $('qqProtectedIds').value = (qqCfg.protectedIds || []).join(', ');
+    $('chkGroupMention').checked = qqCfg.groupRequireMention !== false;
+    $('chkSplitLong').checked = qqCfg.splitLongReplies !== false;
+    $('qqWsTokenMask').textContent = secQq.wsToken?.configured ? `(${secQq.wsToken.masked})` : '(自动探测)';
+    $('qqHttpTokenMask').textContent = secQq.httpToken?.configured ? `(${secQq.httpToken.masked})` : '(自动探测)';
+
+    // Autonomous
+    const auto = ov.autonomous || {};
+    const autoCfg = cfg.autonomous || {};
+    const autoPill = $('autoRunPill');
+    autoPill.textContent = auto.running ? '定时运行中' : '待机';
+    autoPill.className = `pill ${auto.running ? 'pill-ok' : 'pill-muted'}`;
+    $('autoInterval').value = autoCfg.intervalMinutes ?? 75;
+    $('autoStartH').value = autoCfg.activeHoursStart ?? 13;
+    $('autoEndH').value = autoCfg.activeHoursEnd ?? 23;
+    $('chkAutoUseLlm').checked = Boolean(autoCfg.useLlmOnWake);
+
+    const outbox = auto.outbox || [];
+    $('autoOutboxList').innerHTML = outbox.length
+      ? outbox.map((x) => `<div class="outbox-item">
+          <div class="row between"><span class="muted">${esc(String(x.at || '').replace('T', ' ').slice(0, 19))}</span><code>${esc(x.model || 'local')}</code></div>
+          <p>${esc(x.text || '')}</p>
+        </div>`).join('')
+      : '<div class="muted">暂无主动消息，可点击「只读快照」或「立即思考唤醒」测试。</div>';
+
+    // TTS
+    const ttsCfg = cfg.tts || {};
+    $('ttsBaseUrl').value = ttsCfg.baseUrl || 'http://127.0.0.1:8765';
+    $('ttsCharacter').value = ttsCfg.character || '';
+    $('ttsMaxChars').value = ttsCfg.maxChars ?? 140;
+    $('chkTtsEnabled').checked = Boolean(ttsCfg.enabled);
+  }
+
+  // ── Tab 6: 链路诊断 & 去DSH ──
+  function renderDiagnostics(ov) {
+    const ind = ov.independence || { items: [] };
+    $('diagDetachScore').textContent = `${ind.detachedScore ?? 0} / ${ind.totalCore ?? 0} 核心独立`;
+    $('diagDetachScore').className = `pill ${(ind.detachedScore >= ind.totalCore && ind.totalCore > 0) ? 'pill-ok' : 'pill-warn'}`;
+    $('independenceList').innerHTML = (ind.items || []).map((it) => `
+      <div class="check-item row between wrap gap-8">
+        <div><strong>${it.independent ? '✅' : '⏳'} ${esc(it.title)}</strong></div>
+        <span class="muted">${esc(it.detail)}</span>
+      </div>`).join('');
+  }
+
+  function renderTraceList() {
+    const ch = $('traceFilterChannel').value;
+    const st = $('traceFilterStage').value;
+    const filtered = state.traces.filter((e) => (!ch || e.channel === ch) && (!st || e.stage === st));
+    $('traceList').innerHTML = filtered.length
+      ? filtered.slice(0, 120).map(renderTraceRow).join('')
+      : '<div class="muted">暂无匹配的追踪事件。</div>';
+  }
+
+  async function loadTraces() {
+    const ch = $('traceFilterChannel').value;
+    const st = $('traceFilterStage').value;
+    const qs = new URLSearchParams();
+    if (ch) qs.set('channel', ch);
+    if (st) qs.set('stage', st);
+    const data = await api(`/api/traces?${qs.toString()}`);
+    state.traces = data.events || [];
+    renderTraceList();
+  }
+
+  // ── Tab 6: 自由探索与 B 站 ──
+  function renderExploreMeta(ov) {
+    const exp = ov.explore || {};
+    const hb = $('headlessBadge');
+    if (hb) {
+      if (exp.hasEgoBrowser) {
+        hb.textContent = 'Ego Lite AI 浏览器：已就绪';
+        hb.className = 'pill pill-ok';
+      } else if (exp.hasHeadlessBrowser) {
+        hb.textContent = 'Chrome/Edge 无头渲染：就绪';
+        hb.className = 'pill pill-ok';
+      } else {
+        hb.textContent = 'JS 渲染：未检测到浏览器';
+        hb.className = 'pill pill-muted';
+      }
+    }
+    const bp = $('biliStatusPill');
+    if (bp) {
+      const b = exp.bili || {};
+      bp.textContent = b.hasCredentials ? `只读已认证${b.accountName ? ` · ${b.accountName}` : ''}` : '只读游客模式（热门/详情可用）';
+      bp.className = `pill ${b.hasCredentials ? 'pill-ok' : 'pill-warn'}`;
+    }
+    const feeds = ov.config?.explore?.rssFeeds || [];
+    const bar = $('rssPresetBar');
+    if (bar) {
+      bar.innerHTML = feeds.map((f) => `<button class="btn btn-ghost btn-sm" data-rss-url="${esc(f.url)}">📡 ${esc(f.name)}</button>`).join('');
+    }
+    renderInterestGraph(exp.interestGraph);
+  }
+
+  function renderInterestGraph(graph) {
+    const box = $('interestTopicList');
+    if (!box) return;
+    const topics = graph?.topics || [];
+    if (!topics.length) {
+      box.innerHTML = '<div class="muted">兴趣队列为空，给小鲸加一个主题吧。</div>';
+      return;
+    }
+    box.innerHTML = topics.slice(0, 8).map((t) => `
+      <div class="mem-item">
+        <div class="row between wrap gap-8">
+          <div class="row gap-8">
+            <span class="pill ${t.status === 'done' ? 'pill-ok' : 'pill-warn'}">${t.status === 'done' ? '已探索' : '待探索'}</span>
+            <code>${esc(t.sourceHint || 'auto')}</code>
+            <strong>${esc(t.topic)}</strong>
+          </div>
+          <div class="row gap-8">
+            <button class="btn btn-ghost btn-sm" data-int-run="${esc(t.topic)}" data-int-src="${esc(t.sourceHint || 'auto')}">立即探索</button>
+            <button class="btn btn-danger-ghost btn-sm" data-int-del="${esc(t.id)}">删</button>
+          </div>
+        </div>
+        ${t.cardSummary ? `<p class="muted">${esc(t.cardSummary)}</p>` : ''}
+      </div>`).join('');
+  }
+
+  function showExploreDigest(digest, headerNote = '') {
+    if (!digest) return;
+    const shotFile = digest.screenshotUrl ? digest.screenshotUrl.split('/').pop() : '';
+    state.lastExplore = { title: digest.title, url: digest.url, text: digest.compactText, screenshotFilename: shotFile };
+    const sb = $('spillBadge');
+    if (sb) {
+      sb.textContent = `落盘省Token：${digest.savedPct}% (${digest.rawChars}→${digest.digestChars}字)`;
+      sb.className = 'pill pill-ok';
+    }
+    const shotBox = $('exploreShotPreview');
+    const vBtn = $('btnVisionAnalyze');
+    if (digest.screenshotUrl && shotBox) {
+      shotBox.innerHTML = `<img src="${esc(authUrl(digest.screenshotUrl))}" alt="网页截图" style="max-width:100%;max-height:240px;border-radius:8px;border:1px solid var(--border);" />`;
+      shotBox.classList.remove('hidden');
+      vBtn?.classList.remove('hidden');
+    } else {
+      shotBox?.classList.add('hidden');
+      vBtn?.classList.add('hidden');
+    }
+    $('webReaderOutput').textContent = `${headerNote ? `${headerNote}\n\n` : ''}${digest.compactText}`;
+  }
+
+  function renderBiliCards(items) {
+    if (!items || !items.length) {
+      $('biliResults').innerHTML = '<div class="muted">没有找到相关 B 站内容。</div>';
+      return;
+    }
+    $('biliResults').innerHTML = items.map((v) => `
+      <div class="mem-item">
+        <div class="row between wrap gap-8">
+          <div><strong>${esc(v.title)}</strong> <code>${esc(v.bvid)}</code></div>
+          <div class="row gap-8">
+            <button class="btn btn-ghost btn-sm" data-bili-detail="${esc(v.bvid)}">详情</button>
+            <button class="btn btn-primary btn-sm" data-bili-chat="${esc(`我们聊聊这个 B 站视频吧：《${v.title}》（UP：${v.author}，${v.bvid}）\n简介：${v.desc || '无'}`)}">带入聊</button>
+          </div>
+        </div>
+        <div class="muted mt-8">UP：${esc(v.author || '--')} · 播放：${v.play || 0} · 弹幕：${v.danmaku || 0}${v.tname ? ` · ${esc(v.tname)}` : ''}</div>
+        ${v.desc ? `<p class="muted">${esc(v.desc)}</p>` : ''}
+      </div>`).join('');
+  }
+
+  async function loadOverview() {
+    const ov = await api('/api/overview');
+    state.overview = ov;
+    renderSidebarAndTopbar(ov);
+    fillPersonaConfigForm(ov.config || {});
+    renderMemoryStats(ov.memory, ov.config);
+    renderModelsAndBudget(ov);
+    renderChannels(ov);
+    renderExploreMeta(ov);
+    renderDiagnostics(ov);
+  }
+
+  // ── 统一错误包装与事件绑定 ──
+  const on = (id, ev, fn) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener(ev, async (e) => {
+      try { await fn(e); } catch (err) { showToast(err.message || String(err), true); }
+    });
+  };
+
+  function bindEvents() {
+    $('navTabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.nav-item');
+      if (btn?.dataset.tab) switchTab(btn.dataset.tab);
+    });
+    on('btnRefreshOverview', 'click', async () => { await loadOverview(); showToast('全局状态已刷新'); });
+    on('btnRestartBackend', 'click', async () => {
+      if (window.chrome?.webview?.postMessage) {
+        showToast('正在重启本地服务并重载窗口…');
+        window.chrome.webview.postMessage('restart-server');
+      } else {
+        showToast('请关闭窗口后重新双击桌面「小鲸独立舱」重启服务');
+      }
+    });
+
+    // Chat
+    on('btnSendChat', 'click', () => sendChatMessage());
+    $('chatInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendChatMessage(); }
+    });
+    on('btnToggleInspector', 'click', () => $('chatInspector').classList.toggle('hidden'));
+    on('btnClearChat', 'click', async () => {
+      if (!confirm('确认清空独立客户端的本地对话历史？（不影响记忆库与 DSH）')) return;
+      await api('/api/chat/clear', { method: 'POST' });
+      await loadChatHistory();
+      showToast('对话历史已清空');
+    });
+
+    // Persona
+    on('personaChannel', 'change', () => loadPersonaInspect());
+    on('btnInspectPersona', 'click', () => loadPersonaInspect());
+    on('btnSavePersonaCfg', 'click', async () => {
+      await api('/api/config', {
+        method: 'POST',
+        body: {
+          persona: {
+            budgets: {
+              directChatChars: Number($('budgetDirect').value) || 5200,
+              qqPrivateChars: Number($('budgetQqPrivate').value) || 3600,
+              qqGroupChars: Number($('budgetQqGroup').value) || 2800,
+              autonomousChars: Number($('budgetAutonomous').value) || 4200,
+            },
+            includeHumanStyleProtocol: $('chkHumanStyle').checked,
+            includeQunSummaryInGroup: $('chkQunSummary').checked,
+            includeKnowledgeInChat: $('chkKnowledge').checked,
+          },
+        },
+      });
+      await loadOverview();
+      await loadPersonaInspect();
+      showToast('人格预算与通道参数已保存');
+    });
+    $('personaSectionsBody').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-sec-act]');
+      if (!btn) return;
+      try { await togglePersonaSection(btn.dataset.secAct, btn.dataset.title); }
+      catch (err) { showToast(err.message, true); }
+    });
+    on('btnLoadIdentityRaw', 'click', async () => {
+      const data = await api('/api/persona/raw');
+      $('identityRawEditor').value = data.content || '';
+      showToast(`已载入 IDENTITY.md (rev:${data.revision})`);
+    });
+    on('btnSaveIdentityRaw', 'click', async () => {
+      const content = $('identityRawEditor').value;
+      if (!confirm('保存前会自动备份原 IDENTITY.md，确认写入修改？')) return;
+      const res = await api('/api/persona/raw', { method: 'POST', body: { content } });
+      showToast(`已保存 (rev:${res.saved?.revision})，体检 ${res.audit?.passed}/${res.audit?.total}`);
+      await loadOverview();
+      await loadPersonaInspect();
+    });
+
+    // Memory
+    on('btnCloneDsh', 'click', async () => {
+      const sourcePath = $('dshSourceInput').value.trim();
+      const res = await api('/api/memory/clone-dsh', { method: 'POST', body: { sourcePath } });
+      showToast(`只读克隆成功：${res.cloned?.events || 0} 条事件`);
+      await loadOverview();
+      await loadMemoryList();
+    });
+    on('btnRunRecall', 'click', async () => {
+      const data = await api('/api/memory/recall', {
+        method: 'POST',
+        body: {
+          query: $('recallQuery').value.trim(),
+          channel: $('recallChannel').value,
+          groupId: $('recallGroupId').value.trim(),
+        },
+      });
+      const r = data.result || {};
+      $('recallResultBox').textContent = `模式: ${r.mode || '--'} · 命中 ${r.items?.length || 0} 条 · ${r.chars || 0} 字\n\n${r.text || '(未召回到匹配记忆)'}`;
+    });
+    on('btnAddMemory', 'click', async () => {
+      const text = $('memText').value.trim();
+      if (!text) return showToast('请填写记忆内容', true);
+      await api('/api/memory/add', {
+        method: 'POST',
+        body: {
+          title: $('memTitle').value.trim(),
+          text,
+          visibility: $('memVisibility').value,
+          scopeKey: $('memScopeKey').value.trim() || 'direct',
+          pinned: $('memPinned').checked,
+        },
+      });
+      $('memTitle').value = '';
+      $('memText').value = '';
+      showToast('已写入独立记忆库');
+      await loadMemoryList();
+    });
+    on('memFilterStatus', 'change', () => loadMemoryList());
+    on('memFilterScope', 'change', () => loadMemoryList());
+    on('btnRefreshMemory', 'click', () => loadMemoryList());
+    $('memoryList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-mem-act]');
+      if (!btn) return;
+      const { memId, memAct } = btn.dataset;
+      if (memAct === 'forget' && !confirm('墓碑删除不可恢复，确认永久屏蔽此记忆？')) return;
+      try {
+        await api('/api/memory/action', { method: 'POST', body: { id: memId, action: memAct } });
+        showToast(`记忆操作完成 (${memAct})`);
+        await loadMemoryList();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    // Models & Budget
+    on('btnSaveBudget', 'click', async () => {
+      await api('/api/config', {
+        method: 'POST',
+        body: {
+          budget: {
+            dailyMaxCNY: Number($('cfgDailyMaxCNY').value) || 0,
+            dailyMaxTokens: Number($('cfgDailyMaxTokens').value) || 0,
+            alertRatio: Number($('cfgAlertRatio').value) || 0.8,
+            perChannelCNY: {
+              direct: Number($('cfgCapDirect').value) || 0,
+              qq: Number($('cfgCapQq').value) || 0,
+              autonomous: Number($('cfgCapAuto').value) || 0,
+            },
+          },
+        },
+      });
+      await loadOverview();
+      showToast('统一每日额度已保存');
+    });
+    on('btnSaveLlmParams', 'click', async () => {
+      await api('/api/config', {
+        method: 'POST',
+        body: {
+          llm: {
+            temperature: Number($('cfgTemp').value),
+            maxTokens: Number($('cfgMaxTokens').value) || 1600,
+            timeoutMs: Number($('cfgTimeoutMs').value) || 60000,
+            historyTurns: Number($('cfgHistoryTurns').value) || 16,
+          },
+        },
+      });
+      await loadOverview();
+      showToast('推理参数已保存');
+    });
+    on('btnAddProvider', 'click', async () => {
+      const id = $('newProvId').value.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      const name = $('newProvName').value.trim() || id;
+      const baseURL = $('newProvUrl').value.trim();
+      const model = $('newProvModel').value.trim();
+      if (!id || !baseURL || !model) return showToast('请填写通道 ID、Base URL 和模型名', true);
+      const list = [...(state.overview?.config?.llm?.providers || [])];
+      if (list.some((p) => p.id === id)) return showToast(`通道 ID 已存在：${id}`, true);
+      list.push({ id, name, baseURL, model, apiKeyEnv: '', supportsVision: false, inputPricePer1MCNY: 0, outputPricePer1MCNY: 0 });
+      await api('/api/config', { method: 'POST', body: { llm: { providers: list } } });
+      $('newProvId').value = $('newProvName').value = $('newProvUrl').value = $('newProvModel').value = '';
+      await loadOverview();
+      showToast(`已添加模型通道：${name}`);
+    });
+    $('providersList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-prov-act]');
+      if (!btn) return;
+      const act = btn.dataset.provAct;
+      const id = btn.dataset.id;
+      const card = btn.closest('.provider-card');
+      const list = [...(state.overview?.config?.llm?.providers || [])];
+      try {
+        if (act === 'activate') {
+          await api('/api/config', { method: 'POST', body: { llm: { activeProviderId: id } } });
+          showToast(`已切换默认模型通道：${id}`);
+        } else if (act === 'test') {
+          showToast('正在只读探测 /models（不消耗生成额度）…');
+          const res = await api('/api/llm/test', { method: 'POST', body: { providerId: id } });
+          const p = res.probe || {};
+          if (p.ok) showToast(`连通正常 (${p.latencyMs}ms · ${p.modelCount}模型 · 目标${p.configuredModelFound ? '命中' : '未列出'})`);
+          else showToast(`连通失败 (${p.httpStatus || 'ERR'}): ${p.errorMessage || '未知错误'}`, true);
+          return;
+        } else if (act === 'save' && card) {
+          const cliPathEl = card.querySelector('[data-field="cliPath"]');
+          const updated = list.map((p) => p.id !== id ? p : {
+            ...p,
+            baseURL: card.querySelector('[data-field="baseURL"]').value.trim(),
+            model: card.querySelector('[data-field="model"]').value.trim(),
+            ...(cliPathEl ? { cliPath: cliPathEl.value.trim() } : {}),
+            inputPricePer1MCNY: Number(card.querySelector('[data-field="inPrice"]').value) || 0,
+            outputPricePer1MCNY: Number(card.querySelector('[data-field="outPrice"]').value) || 0,
+          });
+          await api('/api/config', { method: 'POST', body: { llm: { providers: updated } } });
+          const keyEl = card.querySelector('[data-field="apiKey"]');
+          const keyVal = keyEl ? keyEl.value.trim() : '';
+          if (keyVal) {
+            await api('/api/secrets', { method: 'POST', body: { key: `provider:${id}`, value: keyVal } });
+          }
+          showToast('通道配置与密钥已保存');
+        } else if (act === 'delete') {
+          if (!confirm(`确认删除通道 ${id}？`)) return;
+          const next = list.filter((p) => p.id !== id);
+          const nextActive = state.overview?.config?.llm?.activeProviderId === id ? (next[0]?.id || '') : state.overview?.config?.llm?.activeProviderId;
+          await api('/api/config', { method: 'POST', body: { llm: { providers: next, activeProviderId: nextActive } } });
+          showToast(`已删除通道 ${id}`);
+        }
+        await loadOverview();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    // Channels: QQ / Autonomous / TTS
+    on('btnLaunchSnowluma', 'click', async () => {
+      showToast('正在拉起本机 SnowLuma，请稍候…');
+      const res = await api('/api/qq/launch-snowluma', { method: 'POST' });
+      await loadOverview();
+      showToast(res.result?.http3000 || res.result?.ws3001 ? 'SnowLuma OneBot 已在线！' : (res.result?.note || 'SnowLuma 已拉起'));
+    });
+    on('btnQqSendTest', 'click', async () => {
+      const res = await api('/api/qq/send-test', { method: 'POST', body: {} });
+      showToast(`私聊测试消息已发出 (msgId=${res.messageId ?? '--'})`);
+    });
+    on('btnQqStart', 'click', async () => { await api('/api/qq/start', { method: 'POST', body: { force: false } }); await loadOverview(); showToast('独立 QQ 桥已启动'); });
+    on('btnQqForceStart', 'click', async () => {
+      if (!confirm('检测到旧桥冲突时强制启动可能导致重复回复，确认继续？')) return;
+      await api('/api/qq/start', { method: 'POST', body: { force: true } });
+      await loadOverview();
+      showToast('独立 QQ 桥已强制启动');
+    });
+    on('btnQqStop', 'click', async () => { await api('/api/qq/stop', { method: 'POST' }); await loadOverview(); showToast('独立 QQ 桥已停止'); });
+    on('btnSaveQqCfg', 'click', async () => {
+      await api('/api/config', {
+        method: 'POST',
+        body: {
+          qq: {
+            wsUrl: $('qqWsUrl').value.trim(),
+            httpUrl: $('qqHttpUrl').value.trim(),
+            snowlumaHomeDir: $('qqSnowlumaHome').value.trim(),
+            ownerQQ: $('qqOwner').value.trim(),
+            allowedGroups: splitCsv($('qqAllowedGroups').value),
+            allowedPrivates: splitCsv($('qqAllowedPrivates').value),
+            protectedNames: splitCsv($('qqProtectedNames').value),
+            protectedIds: splitCsv($('qqProtectedIds').value),
+            groupRequireMention: $('chkGroupMention').checked,
+            splitLongReplies: $('chkSplitLong').checked,
+          },
+        },
+      });
+      const wsTok = $('qqWsTokenInput').value.trim();
+      const httpTok = $('qqHttpTokenInput').value.trim();
+      if (wsTok) { await api('/api/secrets', { method: 'POST', body: { key: 'qq:wsToken', value: wsTok } }); $('qqWsTokenInput').value = ''; }
+      if (httpTok) { await api('/api/secrets', { method: 'POST', body: { key: 'qq:httpToken', value: httpTok } }); $('qqHttpTokenInput').value = ''; }
+      await loadOverview();
+      showToast('QQ 独立通道配置已保存');
+    });
+
+    on('btnSaveAutoCfg', 'click', async () => {
+      await api('/api/config', {
+        method: 'POST',
+        body: {
+          autonomous: {
+            intervalMinutes: Number($('autoInterval').value) || 75,
+            activeHoursStart: Number($('autoStartH').value) || 13,
+            activeHoursEnd: Number($('autoEndH').value) || 23,
+            useLlmOnWake: $('chkAutoUseLlm').checked,
+          },
+        },
+      });
+      await loadOverview();
+      showToast('自主循环参数已保存');
+    });
+    on('btnAutoStart', 'click', async () => { await api('/api/autonomous/start', { method: 'POST' }); await loadOverview(); showToast('自主定时循环已启动'); });
+    on('btnAutoStop', 'click', async () => { await api('/api/autonomous/stop', { method: 'POST' }); await loadOverview(); showToast('自主定时循环已停止'); });
+    on('btnWakeSnapshot', 'click', async () => { await api('/api/autonomous/wake-once', { method: 'POST', body: { withLlm: false } }); await loadOverview(); showToast('已完成一次免费本地状态快照'); });
+    on('btnWakeLlm', 'click', async () => {
+      showToast('正在执行一次自主思考唤醒…');
+      await api('/api/autonomous/wake-once', { method: 'POST', body: { withLlm: true } });
+      await loadOverview();
+      showToast('自主思考唤醒已写入收件箱');
+    });
+
+    on('btnSaveTtsCfg', 'click', async () => {
+      await api('/api/config', {
+        method: 'POST',
+        body: {
+          tts: {
+            baseUrl: $('ttsBaseUrl').value.trim() || 'http://127.0.0.1:8765',
+            character: $('ttsCharacter').value.trim(),
+            maxChars: Number($('ttsMaxChars').value) || 140,
+            enabled: $('chkTtsEnabled').checked,
+          },
+        },
+      });
+      await loadOverview();
+      showToast('语音配置已保存');
+    });
+    on('btnTestTts', 'click', async () => {
+      showToast('正在请求本地 voxd 合成试听…');
+      const res = await api('/api/tts/speak', { method: 'POST', body: { text: '老爹，我是小鲸，独立舱的语音已经接通啦。' } });
+      if (res.audioUrl) {
+        $('ttsTestAudio').innerHTML = `<audio controls autoplay src="${esc(authUrl(res.audioUrl))}" style="width:100%"></audio>`;
+        showToast(res.cached ? '命中语音缓存' : '语音合成成功');
+      }
+    });
+
+    // Explore & Bilibili
+    const doReadWeb = async (url, renderJs = $('chkRenderJs').checked) => {
+      $('webReadUrl').value = url;
+      $('webReaderOutput').textContent = renderJs ? '正在渲染网页正文…' : '正在抓取网页正文…';
+      const data = await api('/api/explore/read', { method: 'POST', body: { url, renderJs } });
+      if (data.digest) {
+        const spaTip = data.looksEmptySpa ? '[提示：疑似 SPA 动态页，建议点「Ego多步+截图」重读]' : '';
+        showExploreDigest(data.digest, `模式：${data.mode}${spaTip ? ` · ${spaTip}` : ''}`);
+      } else {
+        state.lastExplore = { title: data.title, url: data.url, text: data.text };
+        $('webReaderOutput').textContent = `标题：${data.title}\n\n${data.text}`;
+      }
+    };
+    on('btnEgoInteractive', 'click', async () => {
+      const url = $('webReadUrl').value.trim();
+      if (!url) return showToast('请输入 https:// 网址', true);
+      $('webReaderOutput').textContent = 'Ego Lite 正在多步滚屏、展开内容并截取画面…';
+      const data = await api('/api/explore/interactive', {
+        method: 'POST',
+        body: {
+          url,
+          scrollSteps: 2,
+          followOneLink: Boolean($('chkFollowLink')?.checked),
+          captureScreenshot: Boolean($('chkCaptureShot')?.checked),
+        },
+      });
+      if (data.needsHuman) {
+        $('webReaderOutput').textContent = `⚠️ ${data.reason}`;
+        return showToast(data.reason, true);
+      }
+      const note = data.followed ? `Ego 多步完成（已顺链延伸阅读：${data.followed.title}）` : 'Ego 多步交互探索完成';
+      showExploreDigest(data.digest, note);
+      showToast('Ego 多步探索与落盘完成');
+    });
+    on('btnVisionAnalyze', 'click', async () => {
+      const file = state.lastExplore?.screenshotFilename;
+      if (!file) return showToast('请先用 Ego 截取页面图', true);
+      showToast('正在请视觉模型读图…');
+      const data = await api('/api/explore/vision', { method: 'POST', body: { screenshotFilename: file } });
+      if (!data.ok) return showToast(data.error || '视觉读图不可用', true);
+      $('webReaderOutput').textContent = `👁️ 视觉读图 (${data.mode} · ${data.model})：\n${data.analysis}\n\n---\n${state.lastExplore.text}`;
+      state.lastExplore.text = `视觉读图：${data.analysis}\n${state.lastExplore.text}`;
+      showToast('视觉读图完成');
+    });
+    on('btnAuthSearch', 'click', async () => {
+      const source = $('authSourceSelect').value;
+      const query = $('authQueryInput').value.trim();
+      if (!query) return showToast('请输入查询词', true);
+      $('authResults').innerHTML = '<div class="muted">正在查询权威数据源…</div>';
+      const data = await api('/api/explore/authority', { method: 'POST', body: { source, query, limit: 6 } });
+      $('authResults').innerHTML = (data.items || []).map((it) => `
+        <div class="mem-item">
+          <div class="row between wrap gap-8">
+            <div><code>${esc(it.source)}</code> <strong>${esc(it.title)}</strong></div>
+            <div class="row gap-8">
+              ${it.url ? `<button class="btn btn-ghost btn-sm" data-auth-read="${esc(it.url)}">精读</button>` : ''}
+              <button class="btn btn-primary btn-sm" data-auth-chat="${esc(`小鲸，查到权威资料《${it.title}》（${it.url}）：\n${it.snippet}\n\n你对这个怎么看？`)}">带入聊</button>
+            </div>
+          </div>
+          <p class="muted">${esc(it.snippet)}</p>
+        </div>`).join('') || '<div class="muted">无匹配条目。</div>';
+      showToast(`权威源 [${source}] 命中 ${data.count} 条`);
+    });
+    $('authResults')?.addEventListener('click', async (e) => {
+      const bRead = e.target.closest('button[data-auth-read]');
+      const bChat = e.target.closest('button[data-auth-chat]');
+      try {
+        if (bRead) await doReadWeb(bRead.dataset.authRead, false);
+        else if (bChat) { $('chatInput').value = bChat.dataset.authChat; switchTab('chat'); $('chatInput').focus(); }
+      } catch (err) { showToast(err.message, true); }
+    });
+    const runCuriosity = async ({ topic = '', sourceHint = '', useLlm = false } = {}) => {
+      $('curiosityOutput').textContent = '正在执行「搜 3 条过滤 → 精读落盘 → 生成卡片 → 记入共享记忆」闭环…';
+      const res = await api('/api/interest/run', { method: 'POST', body: { topic, sourceHint, useLlm, saveToMemory: true } });
+      renderInterestGraph(res.graph);
+      $('curiosityOutput').textContent = `✅ 主题：${res.topic}\n通道：${res.channel} · 可信度：${res.confidence} · 落盘省 Token：${res.digest?.savedPct || 0}%\n\n【知识卡片】\n${res.cardText}\n\n来源：${res.digest?.url || '--'}\n原文缓存：${res.digest?.cacheFile || '--'}\n共享记忆 ID：${res.memorySaved?.id || '--'}`;
+      showToast('自主探索闭环完成并已写入共享记忆');
+    };
+    on('btnAddInterest', 'click', async () => {
+      const topic = $('interestTopicInput').value.trim();
+      if (!topic) return showToast('请输入探索主题', true);
+      const res = await api('/api/interest/topic', { method: 'POST', body: { topic, sourceHint: $('interestSourceSelect').value } });
+      $('interestTopicInput').value = '';
+      renderInterestGraph(res.graph);
+      showToast('已加入小鲸兴趣探索队列');
+    });
+    on('btnRunCuriosityFree', 'click', () => runCuriosity({ useLlm: false }));
+    on('btnRunCuriosityLlm', 'click', () => runCuriosity({ useLlm: true }));
+    $('interestTopicList')?.addEventListener('click', async (e) => {
+      const bRun = e.target.closest('button[data-int-run]');
+      const bDel = e.target.closest('button[data-int-del]');
+      try {
+        if (bRun) await runCuriosity({ topic: bRun.dataset.intRun, sourceHint: bRun.dataset.intSrc, useLlm: false });
+        else if (bDel) {
+          const res = await api('/api/interest/remove', { method: 'POST', body: { id: bDel.dataset.intDel } });
+          renderInterestGraph(res.graph);
+          showToast('已移除主题');
+        }
+      } catch (err) { showToast(err.message, true); }
+    });
+    const doReadRss = async (url) => {
+      $('webReadUrl').value = url;
+      $('webReaderOutput').textContent = '正在拉取 RSS/Atom 订阅…';
+      const data = await api('/api/explore/rss', { method: 'POST', body: { url, limit: 10 } });
+      const summary = (data.items || []).map((it, i) => `${i + 1}. ${it.title}\n   ${it.url}\n   ${it.snippet}`).join('\n\n');
+      state.lastExplore = { title: `RSS 订阅 (${url})`, url, text: summary.slice(0, 1200) };
+      $('webReaderOutput').textContent = `命中 ${data.count} 条更新：\n\n${summary || '(空)'}`;
+    };
+    on('btnWebSearch', 'click', async () => {
+      const query = $('webSearchQuery').value.trim();
+      if (!query) return showToast('请输入搜索词', true);
+      $('webSearchResults').innerHTML = '<div class="muted">正在联网检索…</div>';
+      const data = await api('/api/explore/search', { method: 'POST', body: { query, preferred: $('webSearchEngine').value } });
+      $('webSearchResults').innerHTML = (data.results || []).map((r) => `
+        <div class="mem-item">
+          <div class="row between wrap gap-8">
+            <strong>${esc(r.title)}</strong>
+            <div class="row gap-8">
+              <button class="btn btn-ghost btn-sm" data-read-url="${esc(r.url)}">读正文</button>
+              <button class="btn btn-ghost btn-sm" data-read-js-url="${esc(r.url)}">JS渲染</button>
+            </div>
+          </div>
+          <div class="muted">${esc(r.url)}</div>
+          <p class="muted">${esc(r.snippet)}</p>
+        </div>`).join('') || '<div class="muted">无搜索结果。</div>';
+      showToast(`命中 ${data.results?.length || 0} 条 (${data.engine})`);
+    });
+    $('webSearchResults').addEventListener('click', async (e) => {
+      const b1 = e.target.closest('button[data-read-url]');
+      const b2 = e.target.closest('button[data-read-js-url]');
+      try {
+        if (b1) await doReadWeb(b1.dataset.readUrl, false);
+        else if (b2) await doReadWeb(b2.dataset.readJsUrl, true);
+      } catch (err) { showToast(err.message, true); }
+    });
+    on('btnReadPage', 'click', () => doReadWeb($('webReadUrl').value.trim()));
+    on('btnReadRss', 'click', () => doReadRss($('webReadUrl').value.trim()));
+    $('rssPresetBar').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-rss-url]');
+      if (!btn) return;
+      try { await doReadRss(btn.dataset.rssUrl); } catch (err) { showToast(err.message, true); }
+    });
+    on('btnSendExploreToChat', 'click', () => {
+      if (!state.lastExplore) return showToast('请先阅读一个网页或 RSS', true);
+      $('chatInput').value = `小鲸，刚看到一篇内容《${state.lastExplore.title}》（${state.lastExplore.url}），摘录如下：\n${state.lastExplore.text.slice(0, 600)}\n\n你怎么看？`;
+      switchTab('chat');
+      $('chatInput').focus();
+    });
+    on('btnSaveExploreToMem', 'click', async () => {
+      if (!state.lastExplore) return showToast('请先阅读一个网页或 RSS', true);
+      await api('/api/memory/add', {
+        method: 'POST',
+        body: {
+          title: `探索笔记：${state.lastExplore.title.slice(0, 60)}`,
+          text: `来源：${state.lastExplore.url}\n${state.lastExplore.text.slice(0, 600)}`,
+          visibility: 'private',
+          scopeKey: 'pet',
+          sourceKind: 'web_explore',
+        },
+      });
+      showToast('已记入共享记忆库');
+    });
+
+    on('btnBiliPopular', 'click', async () => {
+      $('biliResults').innerHTML = '<div class="muted">正在拉取 B 站热门…</div>';
+      const data = await api('/api/bili/popular?pn=1&ps=10');
+      renderBiliCards(data.items);
+      showToast(`已拉取 B 站热门 ${data.count} 条`);
+    });
+    on('btnBiliSearch', 'click', async () => {
+      const kw = $('biliSearchInput').value.trim();
+      if (!kw) return showToast('请输入 B 站搜索词', true);
+      $('biliResults').innerHTML = '<div class="muted">正在检索 B 站视频…</div>';
+      const data = await api('/api/bili/search', { method: 'POST', body: { keyword: kw } });
+      renderBiliCards(data.items);
+      showToast(`B 站检索命中 ${data.count} 条`);
+    });
+    on('btnBiliVideo', 'click', async () => {
+      const raw = $('biliSearchInput').value.trim();
+      const data = await api('/api/bili/video', { method: 'POST', body: { bvid: raw } });
+      renderBiliCards(data.video ? [data.video] : []);
+      showToast(`已读取 ${data.video?.bvid}`);
+    });
+    on('btnBiliDynamics', 'click', async () => {
+      const data = await api('/api/bili/dynamics');
+      if (!data.ok) return showToast(data.error || '无法读取动态', true);
+      $('biliResults').innerHTML = (data.items || []).map((d) => `
+        <div class="mem-item">
+          <div class="row between"><strong>${esc(d.title || '动态')}</strong><span class="muted">${esc(d.pubText)}</span></div>
+          <p>${esc(d.text)}</p>
+          <div class="muted">${esc(d.url)}</div>
+        </div>`).join('') || '<div class="muted">暂无空间动态。</div>';
+    });
+    $('biliResults').addEventListener('click', async (e) => {
+      const bDet = e.target.closest('button[data-bili-detail]');
+      const bChat = e.target.closest('button[data-bili-chat]');
+      try {
+        if (bDet) {
+          const data = await api('/api/bili/video', { method: 'POST', body: { bvid: bDet.dataset.biliDetail } });
+          const v = data.video;
+          state.lastExplore = { title: v.title, url: v.url, text: `UP:${v.author} | 播放:${v.play} | 简介:${v.desc}` };
+          $('webReaderOutput').textContent = `B站视频详情：${v.title} (${v.bvid})\nUP：${v.author}\n播放：${v.play} · 弹幕：${v.danmaku} · 收藏：${v.favorite} · 投币：${v.coin}\n\n${v.desc}`;
+          showToast(`详情已显示在上方阅读器 (${v.bvid})`);
+        } else if (bChat) {
+          $('chatInput').value = bChat.dataset.biliChat;
+          switchTab('chat');
+          $('chatInput').focus();
+        }
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    // Diagnostics
+    on('traceFilterChannel', 'change', () => loadTraces());
+    on('traceFilterStage', 'change', () => loadTraces());
+    on('btnRefreshTraces', 'click', () => loadTraces());
+  }
+
+  async function boot() {
+    bindEvents();
+    connectTraceSse();
+    try {
+      await loadOverview();
+      await loadChatHistory();
+    } catch (err) {
+      showToast(`初始化失败：${err.message}`, true);
+    }
+  }
+
+  boot();
+})();

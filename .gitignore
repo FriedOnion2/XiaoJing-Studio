@@ -1,0 +1,22 @@
+# 运行时数据、本地配置、密钥、日志、缓存与个人记忆库（严禁提交）
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+*.bak
+
+# 编译产物、原生可执行文件、WebView2 二进制与本机启动脚本
+*.exe
+*.dll
+*.pdb
+*.lnk
+启动小鲸独立舱.bat
+
+# 系统与编辑器临时文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+node_modules/

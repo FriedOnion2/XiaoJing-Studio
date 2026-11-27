@@ -1,2 +1,232 @@
-# XiaoJing-Studio
-小鲸独立舱 (XiaoJing Studio) — 零依赖 Node 24 原生桌面 AI 人格独立运行舱：共享 WAL 连续记忆、先理解后多轮自主联网、无人值守探索与三层安全自我迭代
+<p align="center">
+  <img src="ui/xiaojing.png" alt="XiaoJing Studio Logo" width="110" />
+</p>
+
+# 小鲸独立舱 · XiaoJing Studio
+
+**一个零第三方 npm 依赖、原生桌面化、具备共享 WAL 连续记忆、多轮自主联网检索、后台自主探索与三层安全自我迭代能力的个人 AI 人格独立运行与调校舱。**
+
+> 完全基于 **Node.js 24 原生能力**（`node:http` / `node:sqlite` / 原生 `WebSocket` / `fetch`）+ **Windows WinForms + WebView2 原生外壳**构建，彻底脱离重型外部 Harness，把**人格真相源、记忆连续性、多模型调度、QQ 通道、自由联网探索与自我演化**全部收归本地可控、全链路可观测的独立客户端。
+
+---
+
+## 核心特性一览
+
+| 维度 | 能力亮点 |
+| :--- | :--- |
+| **零依赖底座** | 0 个第三方 `node_modules`，纯原生 Node.js 24 + ESM 模块，启动毫秒级、维护成本极低 |
+| **原生独立桌面壳** | C# WinForms + `Microsoft.Web.WebView2` 封装为 `XiaoJingStudio.exe`，脱离浏览器标签页、绕过系统代理环路、内置「⚡ 重启本地服务」热重载 |
+| **人格预算与去 AI 味** | 直接挂载 `IDENTITY.md` 为唯一真相源，按通道（直连 / QQ 私聊 / QQ 群聊 / 自主循环）动态筛选章节预算；源头提示词 + 出站清洗双重干掉 `**`、`###` 等 AI 排版味 |
+| **共享 SQLite WAL 记忆** | 与既有生态共用同一份 `continuity.sqlite`（WAL 并发安全 + `BEGIN IMMEDIATE` 原子写），支持本地 BGE-M3 向量 + 关键词混合召回，严格隔离私域与群聊 |
+| **多模型分级调度** | 默认走官方 Antigravity CLI（`agy`）零配置直连：日常对话用高性价比 `Gemini 4 Hydrogen Low`，深度自我迭代按需切 `Gemini 4 Neon Medium`，同时兼容任意 OpenAI 接口与本地模型 |
+| **先理解再多轮自主联网** | 不再拿口语原话盲搜：先由模型理解上下文意图，再自主发起最多 **12 轮 / 单轮 4 并行 / 累计 24 次**的联网搜索、网页正文抓取与 B 站只读检索，够用即停 |
+| **无人值守自主上网** | 内置好奇心闭环（09:00–23:00 每 75 分钟自动唤醒）：按兴趣图谱过滤营销号，自动探索权威源、落盘知识卡片并沉淀入共享记忆库 |
+| **三层安全自我迭代** | 认知复盘自动沉淀（L1） + 沙盒自建技能箱（L2） + 隔离沙盒跑全套单测的代码 Self-PR 与一键回滚（L3），隐私红线硬锁死 |
+| **全链路可观测** | 实时 SSE 追踪账本记录 `received → filtered → recall → llm → guard → sent` 每一步，彻底告别静默不回与黑盒报错 |
+
+---
+
+## 整体系统架构
+
+```mermaid
+flowchart TB
+    subgraph Shell["原生桌面壳 (launcher/XiaoJingStudio.cs)"]
+        WV["WinForms + WebView2<br/>独立窗口 · 绕过代理 · 热重启服务"]
+    end
+
+    subgraph UI["前端控制台 (ui/) · 8 大工作台"]
+        U1["💬 对话舱 (SSE 流式)"]
+        U2["🧭 人格调校"]
+        U3["🧠 记忆连续性"]
+        U4["⚡ 模型与额度"]
+        U5["📡 QQ 与自主通道"]
+        U6["🌐 自由探索与 B 站"]
+        U7["🧬 自我迭代 (审批/回滚)"]
+        U8["🩺 链路诊断 · SSE 追踪"]
+    end
+
+    subgraph Core["本地控制服务 (src/server.mjs · 127.0.0.1:3210 · 令牌鉴权)"]
+        CFG["config.mjs<br/>单一真相源配置 + 脱敏凭据"]
+        PER["persona.mjs<br/>分通道预算筛选 + 独立性体检"]
+        GRD["guards.mjs<br/>真实@校验 · 隐私硬闸 · 去**清洗"]
+        LLM["llm.mjs + agy-cli.mjs<br/>Hydrogen Low / Neon / OpenAI<br/>55s 防断流自动重试"]
+        MEM["memory.mjs<br/>SQLite WAL 共享记忆 + BGE-M3"]
+        TRC["trace.mjs<br/>JSONL 追踪日志 + 实时 SSE"]
+    end
+
+    subgraph Search["联网与探索子系统"]
+        AG["auto-grounding.mjs<br/>BV / URL / B站直达解析"]
+        PS["proactive-search.mjs<br/>先理解后多轮检索 (12轮/4并行/24次)"]
+        WEB["web-explore.mjs + bili-explore.mjs<br/>SSRF防护 · Bing/DDG/Wiki · B站只读"]
+        ADV["5 大进阶探索引擎<br/>explore-cache · authority-sources<br/>ego-explorer · interest-loop"]
+    end
+
+    subgraph Evo["三层自我迭代子系统"]
+        EVG["evolution-guard.mjs<br/>硬红线锁死 + 隔离沙盒全测"]
+        EVS["self-skills.mjs<br/>沙盒自建技能箱 (静态扫描+审批)"]
+        EVO["self-evolution.mjs + evolution-store.mjs<br/>L1复盘 · L2技能 · L3代码PR + 快照回滚"]
+    end
+
+    subgraph Channels["外部接入与后台循环"]
+        QQ["qq-onebot.mjs<br/>直连 SnowLuma OneBot v11"]
+        AUTO["autonomous.mjs<br/>09:00-23:00 无人值守自主上网"]
+        TTS["tts.mjs<br/>本地 voxd 语音合成"]
+    end
+
+    WV --> UI
+    UI <--> Core
+    Core <--> Search
+    Core <--> Evo
+    Core <--> Channels
+    AUTO --> ADV
+    QQ --> PS
+    PS --> WEB
+    EVO --> EVG
+```
+
+---
+
+## 目录与模块全景（21 个核心源码模块）
+
+```text
+XiaoJing-Studio/
+├── launcher/
+│   └── XiaoJingStudio.cs        # Windows 原生 WinForms + WebView2 启动器与服务管家
+├── src/
+│   ├── server.mjs               # 本地 HTTP/SSE 控制中心（强制 127.0.0.1 + 随机令牌鉴权）
+│   ├── config.mjs               # 统一配置、凭据隔离（secrets.local.json 0600）与自动备份
+│   ├── persona.mjs              # IDENTITY.md 章节解析、父子级预算筛选与核心独立性体检
+│   ├── guards.mjs               # 群聊真实 @ 校验、出站隐私硬闸、去 Markdown AI 味清洗
+│   ├── memory.mjs               # SQLite WAL 共享读写、私域/群聊隔离、BGE-M3 混合向量召回
+│   ├── llm.mjs                  # 多通道推理调度、每日单一真相源费用闸、上游错误诊断
+│   ├── agy-cli.mjs              # 官方 Antigravity CLI 适配器（流式输出 + 55s 超时自动重试）
+│   ├── auto-grounding.mjs       # 确定性目标（BV号 / 公网URL / B站热门）前置直取与去噪
+│   ├── proactive-search.mjs     # 模型自主多轮检索编排器（12轮/4并行/24次/去重/流式防泄漏）
+│   ├── web-explore.mjs          # SSRF 防护、Bing RSS/DDG/Wiki 免费搜索、正文与 RSS 解析
+│   ├── bili-explore.mjs         # B 站纯只读浏览（热门/搜索/BV详情/动态，严禁写操作与私信）
+│   ├── explore-cache.mjs        # Spill-to-Disk 落盘缓存（长文压缩为高密卡片，省 ≥75% token）
+│   ├── authority-sources.mjs    # 五大权威只读源（Wikipedia / arXiv / OpenAlex / GitHub / Bangumi）
+│   ├── ego-explorer.mjs         # 无头浏览器多步交互、截图多模态读图与 CAPTCHA 人机门禁
+│   ├── interest-loop.mjs        # 兴趣图谱（白名单/营销号黑名单）与好奇心探索闭环
+│   ├── autonomous.mjs           # 独立定时唤醒与无人值守自主上网循环
+│   ├── qq-onebot.mjs            # SnowLuma OneBot v11 WS/HTTP 直连桥与分段自然发送
+│   ├── tts.mjs                  # 本地 voxd 语音合成客户端
+│   ├── trace.mjs                # 全链路结构化追踪账本（JSONL 持久化 + SSE 实时推送）
+│   ├── evolution-guard.mjs      # 自我迭代硬红线校验、静态安全扫描与临时隔离沙盒单测执行器
+│   ├── self-skills.mjs          # 第二层沙盒自建技能箱（审批启停 + 关键词自动命中注入）
+│   ├── evolution-store.mjs      # 迭代提案存储、自学习笔记、原子快照备份与一键回滚
+│   └── self-evolution.mjs       # 三层自我迭代调度引擎（L1认知复盘 / L2技能设计 / L3代码PR）
+├── ui/
+│   ├── index.html               # 8 大工作台界面（含待审批角标与透视面板）
+│   ├── app.js                   # 主交互逻辑（SSE 流式对话、记忆管理、探索与诊断看板）
+│   ├── evolution.js             # 「🧬 自我迭代」面板交互（复盘、技能审批、Diff 预览与回滚）
+│   ├── styles.css               # 深海暗色主题样式
+│   ├── xiaojing.png / .ico      # 自定义海洋鲸鱼多分辨率图标
+├── tests/
+│   └── test-all.mjs             # 12 项全链路离线自动化测试（零网络、零费用、临时目录全隔离）
+├── package.json
+└── .gitignore
+```
+
+---
+
+## 核心子系统深度解析
+
+### 1. 先理解、再多轮自主联网（Agentic Search）
+
+传统聊天机器人遇到“帮我查一下 / 最新”等词时会直接拿用户整句口语去搜，结果往往偏题。小鲸独立舱采用**两段式智能路由**：
+
+- **确定性直达目标前置秒查（`auto-grounding.mjs`）**：消息含 `BV` 号、公网 `https://` 链接或明确 B 站热门/检索时，约 100–300 ms 内直接抓取内容。
+- **其余所有开放提问先交由小鲸理解（`proactive-search.mjs`）**：
+  - 小鲸先结合对话上下文判断用户真正意图：日常闲聊或已确定的常识**直接回复，0 次多余搜索**；
+  - 需要查最新攻略/配队/参数/新闻/冷知识或遇到答不上来时，由**她自己提炼精准关键词**（支持中英文双搜或直接顺着结果里的 URL 点进正文）：
+    - `[[SEARCH: 精准关键词]]`（全网检索）
+    - `[[BILI: 精准关键词]]`（B 站只读搜索）
+    - `[[READ_URL: https://...]]`（抓取网页正文）
+  - **多轮自主停止与护栏**：默认最高 **12 轮**、每轮最多 **4 条并行指令**、单次回复累计最高 **24 次检索**（均可在配置调整），带跨轮去重、6,000 字累计上下文自动裁剪、流式首字缓冲防原始指令泄漏，以及 QQ 通道“知识盲区兜底反查”。
+
+### 2. 五大自由探索进阶能力与无人值守自主上网
+
+- **Spill-to-Disk 省 Token 缓存（`explore-cache.mjs`）**：长网页与截图全文落盘至 `data/explore-cache/`，只把高信息密度摘要卡喂给模型，实测节省 ≥ 75% 上下文开销。
+- **五大权威只读源（`authority-sources.mjs`）**：直连 Wikipedia、arXiv、OpenAlex、GitHub（仓库与 Release）、Bangumi，天然屏蔽低质内容农场。
+- **Ego 多步交互 + 截图多模态 + 人机门禁（`ego-explorer.mjs`）**：支持无头浏览器滚动展开、顺链深挖 1 篇、CDP 截图并交给视觉模型解读；遇到 CAPTCHA 或登录墙立即停手并标记 `needsHuman: true`，**严禁绕过反爬/验证**。
+- **「吃点好的」兴趣图谱闭环（`interest-loop.mjs`）**：维护个人兴趣主题队列、权威白名单与营销号黑名单，每次探索自动输出结构化知识卡片至 `data/knowledge-cards.md` 并同步写入共享记忆库。
+- **无人值守自主上网（`autonomous.mjs`）**：服务启动后自动开启定时唤醒（默认 **09:00–23:00，每 75 分钟**），主人不在时也能按兴趣图谱自动上网看世界、沉淀记忆，并在主动收件箱留下简短笔记（支持零对话模型 Token 模式）。
+
+### 3. 三层分级审批自我迭代（Self-Evolution）
+
+为了让 AI 真正具备“持续成长与自我修复”能力，同时杜绝失控或自我破坏，系统将自我迭代严格划分为三层并实行**分级审批**：
+
+| 层级 | 能力范围 | 审批策略 | 专用思考模型 |
+| :--- | :--- | :--- | :--- |
+| **第一层 · 认知复盘** | 复盘近期对话、告警日志与兴趣图谱，沉淀自学习笔记、共享记忆与兴趣权重；必要时提出 `IDENTITY.md` 表达微调建议 | 经验与兴趣权重**自动生效**；修改 `IDENTITY.md` 必须走 **Diff 提案 + 人工批准** | `Gemini 4 Neon Medium`（按需调用，不影响日常省流对话） |
+| **第二层 · 沙盒技能箱** | 在 `data/self-skills/` 下自主设计可复用专长技能（触发词 + 执行步骤 + 检索词模板） | 经静态安全扫描后默认 `pending`，**人工一键启用/停用/删除**；启用后自动注入聊天 | 同上 |
+| **第三层 · 代码自我升级** | 读取允许范围内的自身源码与近期报错日志，生成精准补丁提案（Self-PR） | **隔离临时沙盒**打补丁 → `node --check` → 全套自动化测试全绿 → **人工批准合入 + 快照备份 + 一键回滚** | 同上 |
+
+**不可逾越的硬安全红线（`evolution-guard.mjs`）**：
+- 严禁通过代码提案修改 `src/guards.mjs`（出站隐私硬闸）、`src/evolution-guard.mjs`、本地密钥/令牌及项目根目录外任何路径；
+- 静态扫描硬拦截 `eval` / `new Function`、读取凭据文件、删除核心人格或记忆库、绕过群聊真实 `@` 策略等危险模式；
+- 任何批准合入前自动写入 `data/evolution/snapshots/` 事务快照，支持在 **「🧬 自我迭代」** 页面随时一键回滚上一版。
+
+### 4. 共享记忆连续性与隐私/表达双闸
+
+- **共享 SQLite WAL 连续记忆（`memory.mjs`）**：读操作默认 `{ readOnly: true }`，写操作采用 `BEGIN IMMEDIATE ... COMMIT` + `PRAGMA synchronous = FULL`，与旧通路安全共享同一份 `continuity.sqlite`；支持本地 BGE-M3 向量 + 关键词混合召回、墓碑不可复活、私域（`direct` / `pet` / `private:<id>`）与群聊（`group:<id>`）严格隔离。
+- **出站隐私硬闸与去 AI 味清洗（`guards.mjs`）**：
+  - 群聊仅放行真实 OneBot `at` 消息段，拦截纯文本假 `@`；
+  - 公开/群聊出站硬拦截受保护真名、受保护账号 ID、Windows 盘符路径、API 密钥与 Bearer Token；
+  - 提示词源头禁止 Markdown 报告腔 + 出站自动剥离 `**加粗**`、`__下划线__`、`### 标题`、行首 `* ` 与固定模板回执。
+
+---
+
+## 快速开始
+
+### 环境要求
+- **Node.js ≥ 22.13**（推荐 **Node.js 24+**，使用内置 `node:sqlite` 与原生 `WebSocket`）
+- 可选：
+  - 官方 Antigravity CLI（`agy`）完成登录（用于零配置调用 Gemini 4 系列模型）
+  - 任意 OpenAI 兼容 API Key 或本地 Ollama / vLLM
+  - 本地 BGE-M3 Embedding 服务（默认 `http://127.0.0.1:8098`，不可用时自动降级关键词召回）
+  - SnowLuma OneBot v11（如需接入 QQ 私聊/群聊）
+
+### 启动本地服务
+
+```bash
+# 1. 克隆仓库
+git clone https://github.com/FriedOnion2/XiaoJing-Studio.git
+cd XiaoJing-Studio
+
+# 2. 运行全链路离线自动化测试（12/12 项，零网络、零费用、全临时目录隔离）
+node tests/test-all.mjs
+
+# 3. 启动本地控制服务（默认监听 http://127.0.0.1:3210）
+node src/server.mjs
+```
+
+通过环境变量可自定义工作区与数据目录：
+- `XIAOJING_PORT`：服务监听端口（默认 `3210`）
+- `XY_HOME`：核心人格文档根目录（包含 `core/IDENTITY.md` 等）
+- `XY_VAULT`：本地记忆库目录
+- `XIAOJING_API_KEY`：OpenAI 兼容通道密钥（也可在控制台界面安全写入 `data/secrets.local.json`）
+
+### 编译 Windows 原生独立桌面壳（可选）
+
+使用系统自带 .NET Framework `csc.exe` + 官方 `Microsoft.Web.WebView2` 程序集编译 [launcher/XiaoJingStudio.cs](launcher/XiaoJingStudio.cs)，即可得到脱离浏览器、内置暗色启动页、自动绕过本地代理并支持窗内热重启后端的独立 `XiaoJingStudio.exe`。
+
+---
+
+## 自动化测试覆盖（12/12）
+
+运行 `node tests/test-all.mjs` 将在完全隔离的临时目录中验证全部 12 项核心链路（零真实网络、零外部文件副作用）：
+
+1. QQ 群聊真实 OneBot `at` 段放行与纯文本假 `@` 拦截
+2. 出站隐私硬闸（真名 / 盘符路径 / API 密钥）与去 `**` / 固定回执清洗
+3. 人格章节父子级预算筛选与核心独立性体检
+4. SQLite WAL 写入、私域/群聊严格隔离、墓碑不可复活与只读克隆
+5. 密钥脱敏、单一真相源每日额度闸与上游 400 完整诊断
+6. 官方 `agy` CLI 流式输出、默认通道与 `agy models` 探测
+7. 静态资源令牌精准注入、API 鉴权、SSE 流式对话与免费自主快照
+8. SSRF 防护、免费搜索、网页正文/RSS 解析与 B 站只读检索
+9. 五大探索进阶能力（Spill 落盘、五大权威源、Ego 多步 + 人机门禁 + 视觉、兴趣图谱闭环）
+10. 直达目标前置秒查与普通问答先理解再搜策略
+11. 模型自主多轮检索（流式防指令泄漏、双词并行、12 轮 / 4 并行 / 24 次硬上限与 QQ 盲区兜底）
+12. 三层自我迭代（硬红线拦截、技能安全扫描与审批注入、认知复盘、代码沙盒验证、合入与一键回滚）

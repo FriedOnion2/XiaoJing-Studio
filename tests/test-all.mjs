@@ -1,0 +1,715 @@
+/**
+ * 小鲸独立客户端自动化测试（全隔离临时目录 + Mock Fetch，零网络、零外部副作用、零模型费用）。
+ */
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createConfigStore } from '../src/config.mjs';
+import { createPersonaEngine, selectPersonaByBudget } from '../src/persona.mjs';
+import { createMemoryEngine } from '../src/memory.mjs';
+import { createBudgetLedger, createLlmEngine } from '../src/llm.mjs';
+import { createTraceHub } from '../src/trace.mjs';
+import {
+  evaluateGroupReadPolicy,
+  findOutboundLeaks,
+  normalizeHumanReply,
+  splitMessageBySentences,
+} from '../src/guards.mjs';
+import { createXiaoJingApp } from '../src/server.mjs';
+import { assertSafePublicUrl, createWebExplorer } from '../src/web-explore.mjs';
+import { createBiliExplorer } from '../src/bili-explore.mjs';
+import { createExploreCache } from '../src/explore-cache.mjs';
+import { createAuthorityExplorer } from '../src/authority-sources.mjs';
+import { createEgoExplorer } from '../src/ego-explorer.mjs';
+import { createInterestLoop, scoreAndFilterCandidates } from '../src/interest-loop.mjs';
+import { detectOnlineIntent } from '../src/auto-grounding.mjs';
+import {
+  detectKnowledgeGapFallback,
+  parseProactiveDirective,
+  runChatWithProactiveSearch,
+  stripProactiveDirectives,
+} from '../src/proactive-search.mjs';
+import { assertAllowedCodeTarget, scanCodeSafety } from '../src/evolution-guard.mjs';
+import { createSelfSkillsStore } from '../src/self-skills.mjs';
+import { createSelfEvolutionEngine } from '../src/self-evolution.mjs';
+
+const results = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    results.push({ name, ok: true });
+    console.log(`  ✓ ${name}`);
+  } catch (err) {
+    results.push({ name, ok: false, error: err });
+    console.error(`  ✗ ${name}\n    ${err?.stack || err}`);
+  }
+}
+
+function makeTempDir(prefix = 'xj-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+console.log('\n[小鲸独立舱] 开始执行全链路自动化测试...\n');
+
+await test('guards: QQ 群聊仅放行真实 OneBot at 段，拦截纯文本假 @', () => {
+  const fakeAt = { self_id: 123456, message: [{ type: 'text', data: { text: '@小鲸 你好' } }] };
+  const r1 = evaluateGroupReadPolicy(fakeAt, { requireMention: true });
+  assert.equal(r1.allow, false);
+  assert.equal(r1.reason, 'group_plain_text_at_without_segment');
+
+  const realAt = { self_id: 123456, message: [{ type: 'at', data: { qq: '123456' } }, { type: 'text', data: { text: ' 你好' } }] };
+  const r2 = evaluateGroupReadPolicy(realAt, { requireMention: true });
+  assert.equal(r2.allow, true);
+});
+
+await test('guards: 出站隐私闸拦截真名/盘符路径/API密钥，清洗固定回执', () => {
+  const sample = '我去找秘密名字，路径在 F:\\鱼\\core\\IDENTITY.md，key 是 sk-1234567890abcdef';
+  const privLeaks = findOutboundLeaks(sample, { isPublicOrGroup: false, protectedNames: ['秘密名字'] });
+  assert.equal(privLeaks.length, 1, '私聊仅拦截明显密钥');
+  const groupLeaks = findOutboundLeaks(sample, { isPublicOrGroup: true, protectedNames: ['秘密名字'] });
+  assert.ok(groupLeaks.length >= 3, `群聊预期至少命中 3 类泄漏，实际 ${groupLeaks.length}`);
+  assert.equal(normalizeHumanReply('这句话我已经接住了，我会记着。你好呀'), '你好呀');
+  assert.equal(normalizeHumanReply('我已经接住了。'), '');
+  assert.equal(normalizeHumanReply('### 核心推荐\n**咆哮虎**配**振翼发**\n* 道具带突击背心\n---'), '核心推荐\n咆哮虎配振翼发\n道具带突击背心');
+  const parts = splitMessageBySentences('第一句很短。'.repeat(120), 200);
+  assert.ok(parts.length >= 3 && parts.every((p) => p.length <= 200));
+});
+
+await test('persona: 预算筛选保留置顶章节且支持排除，核心独立性体检可执行', () => {
+  const md = '# 我是谁\n\n## 一、我是谁\n我叫小鲸。\n\n## 二、语境优先、性别对称与反说教\n重要规则。\n\n## 三、很长的附录\n' + '字'.repeat(3000);
+  const sel = selectPersonaByBudget(md, {
+    budgetChars: 500,
+    pinnedHeadings: ['我是谁', '语境优先、性别对称与反说教'],
+    excludedHeadings: ['很长的附录'],
+  });
+  assert.ok(sel.text.includes('我叫小鲸'));
+  assert.ok(sel.text.includes('重要规则'));
+  assert.ok(!sel.text.includes('很长的附录'));
+
+  const tmp = makeTempDir();
+  try {
+    const cfgStore = createConfigStore({ dataDir: tmp });
+    const persona = createPersonaEngine(cfgStore);
+    const info = persona.inspect('direct');
+    assert.ok(info.revision && info.revision.length === 12);
+    assert.ok(info.audit && info.audit.total >= 5);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test('memory: SQLite WAL 写入、私域/群聊严格隔离、墓碑不可复活与只读克隆', async () => {
+  const tmp = makeTempDir();
+  const tmp2 = makeTempDir('xj-clone-');
+  try {
+    const cfgStore = createConfigStore({ dataDir: tmp });
+    // 测试强制隔离到临时库，绝不写入真实共享记忆库
+    cfgStore.save({ paths: { continuityDb: path.join(tmp, 'continuity.sqlite') } });
+    const mem = createMemoryEngine(cfgStore, { fetchImpl: async () => { throw new Error('offline'); } });
+    const priv = mem.addMemory({ title: '秘密约定', text: '这是仅老爹私聊可见的秘密暗号alpha99', visibility: 'private', scopeKey: 'pet', pinned: true });
+    mem.addMemory({ title: '群公告', text: '群里大家都在讨论猫猫alpha99', visibility: 'group', scopeKey: '88888' });
+
+    const listed = mem.listItems({ viewer: { includeGlobal: false, privateKeys: ['pet'] }, status: 'active' });
+    assert.equal(listed[0].scope.platform, 'cross', '写入 platform 必须兼容 SurfCore schema');
+    assert.equal(listed[0].scope.key, 'pet', '写入 scopeKey 应与原通路主人私域别名互通');
+
+    const groupRecall = await mem.recall({ query: 'alpha99', viewer: { includeGlobal: false, groupId: '88888' } });
+    assert.ok(groupRecall.text.includes('猫猫alpha99'));
+    assert.ok(!groupRecall.text.includes('秘密暗号'), '群聊绝不能召回私域记忆');
+
+    mem.updateMemoryAction(priv.id, 'forget');
+    const privAfterForget = await mem.recall({ query: '秘密暗号', viewer: { includeGlobal: true, privateKeys: ['pet'] } });
+    assert.ok(!privAfterForget.text.includes('秘密暗号'), '墓碑删除后不可被召回');
+
+    // 测试只读克隆副本
+    const cfgStore2 = createConfigStore({ dataDir: tmp2 });
+    cfgStore2.save({ paths: { continuityDb: path.join(tmp2, 'continuity.sqlite') } });
+    const mem2 = createMemoryEngine(cfgStore2);
+    const cloned = await mem2.cloneFromDshSource(mem.dbPath());
+    assert.equal(cloned.ok, true);
+    assert.ok(cloned.events >= 2 && cloned.sha256.length === 64);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp2, { recursive: true, force: true });
+  }
+});
+
+await test('config & llm: 密钥脱敏、单一真相源每日额度闸、上游 400 完整诊断', async () => {
+  const tmp = makeTempDir();
+  try {
+    const cfgStore = createConfigStore({ dataDir: tmp });
+    cfgStore.setSecret('provider:default-openai', 'sk-supersecret1234567890');
+    const summary = cfgStore.getMaskedSecretsSummary();
+    assert.equal(summary.providers['default-openai'].configured, true);
+    assert.ok(!summary.providers['default-openai'].masked.includes('supersecret'));
+
+    const traceHub = createTraceHub({ dataDir: tmp });
+    const ledger = createBudgetLedger(cfgStore);
+    cfgStore.save({ budget: { dailyMaxCNY: 1.0 } });
+    ledger.record({ channel: 'direct', promptTokens: 1000, completionTokens: 500, costCNY: 1.2 });
+    const gate = ledger.checkGate('direct');
+    assert.equal(gate.blocked, true);
+
+    cfgStore.save({ budget: { dailyMaxCNY: 20 } });
+    const mockErrFetch = async () => new Response(JSON.stringify({
+      error: { type: 'invalid_request_error', code: 'bad_param', message: 'bad key sk-abcdef1234567890' },
+    }), { status: 400, headers: { 'x-request-id': 'req-diag-400' } });
+
+    const llm = createLlmEngine(cfgStore, traceHub, ledger, { fetchImpl: mockErrFetch });
+    let caught = null;
+    try {
+      await llm.chat({ channel: 'direct', providerId: 'default-openai', system: 'test', messages: [{ role: 'user', content: 'hi' }], stream: false });
+    } catch (e) { caught = e; }
+    assert.ok(caught && caught.diagnostics?.httpStatus === 400);
+    assert.equal(caught.diagnostics.requestId, 'req-diag-400');
+    assert.ok(!caught.diagnostics.errorMessage.includes('abcdef1234567890'), '错误诊断必须脱敏密钥');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function createMockAgySpawn() {
+  const calls = [];
+  const spawnImpl = (bin, args) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    let written = '';
+    child.stdin = {
+      write: (chunk) => { written += String(chunk); },
+      end: () => {},
+    };
+    child.kill = () => {};
+    calls.push({ bin, args, getStdin: () => written });
+
+    setImmediate(() => {
+      if (args[0] === 'models') {
+        child.stdout.emit('data', Buffer.from('gemini-4-hydrogen-low\ngemini-4-neon-low\ngemini-4-neon-high\n'));
+        child.emit('close', 0);
+      } else {
+        child.stdout.emit('data', Buffer.from('老爹，'));
+        child.stdout.emit('data', Buffer.from('我现在走 Hydrogen Low 思考啦！'));
+        child.emit('close', 0);
+      }
+    });
+    return child;
+  };
+  return { spawnImpl, calls };
+}
+
+await test('agy-cli: 默认通道为 gemini-4-hydrogen-low，支持流式输出与 agy models 探测', async () => {
+  const tmp = makeTempDir();
+  try {
+    const cfgStore = createConfigStore({ dataDir: tmp });
+    const cfg = cfgStore.load();
+    assert.equal(cfg.llm.activeProviderId, 'antigravity-hydrogen-low');
+    assert.equal(cfg.llm.providers[0].model, 'gemini-4-hydrogen-low');
+
+    const traceHub = createTraceHub({ dataDir: tmp });
+    const ledger = createBudgetLedger(cfgStore);
+    const { spawnImpl, calls } = createMockAgySpawn();
+    const llm = createLlmEngine(cfgStore, traceHub, ledger, { spawnImpl });
+
+    const probe = await llm.testProviderConnection('antigravity-hydrogen-low');
+    assert.equal(probe.ok, true);
+    assert.equal(probe.configuredModelFound, true);
+
+    const deltas = [];
+    const res = await llm.chat({
+      channel: 'direct',
+      system: '你是小鲸',
+      messages: [{ role: 'user', content: '测试一下' }],
+      stream: true,
+      onDelta: (d) => deltas.push(d),
+    });
+    assert.equal(res.model, 'gemini-4-hydrogen-low');
+    assert.equal(res.text, '老爹，我现在走 Hydrogen Low 思考啦！');
+    assert.equal(deltas.join(''), '老爹，我现在走 Hydrogen Low 思考啦！');
+    const chatCall = calls.find((c) => c.args.includes('-p'));
+    assert.ok(chatCall && chatCall.args.includes('gemini-4-hydrogen-low'));
+    assert.ok(chatCall.args.includes('--disable-slash-commands'));
+    const pIdx = chatCall.args.indexOf('-p');
+    assert.ok(pIdx >= 0 && String(chatCall.args[pIdx + 1] || '').includes('你是小鲸'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与免费自主快照', async () => {
+  const tmp = makeTempDir();
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/chat/completions')) {
+      const sseBody = [
+        'data: {"choices":[{"delta":{"content":"老爹好呀，"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"我已经独立运行啦！"}}],"usage":{"prompt_tokens":120,"completion_tokens":30}}\n\n',
+        'data: [DONE]\n\n',
+      ].join('');
+      return new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream', 'x-request-id': 'req-mock-sse' } });
+    }
+    throw new Error('offline mock');
+  };
+
+  const { spawnImpl } = createMockAgySpawn();
+  const app = createXiaoJingApp({ dataDir: tmp, fetchImpl: mockFetch, spawnImpl });
+  // 测试强制使用临时 SQLite，绝不触碰真实共享库
+  app.configStore.save({ paths: { continuityDb: path.join(tmp, 'continuity.sqlite') } });
+  app.configStore.setSecret('provider:default-openai', 'sk-test-token-999999');
+  const { url, token } = await app.listen(0, '127.0.0.1');
+
+  try {
+    const htmlRes = await fetch(`${url}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes(`window.__XJ_TOKEN__ = "${token}"`), '首页应精确把本机回环令牌注入到 window.__XJ_TOKEN__');
+
+    const jsRes = await fetch(`${url}/app.js`);
+    assert.equal(jsRes.status, 200);
+    assert.ok((await jsRes.text()).includes('connectTraceSse'));
+
+    const unauth = await fetch(`${url}/api/overview`);
+    assert.equal(unauth.status, 401, '无令牌访问 /api/* 必须拒绝');
+
+    const ovRes = await fetch(`${url}/api/overview`, { headers: { 'x-xj-token': token } });
+    assert.equal(ovRes.status, 200);
+    const ov = await ovRes.json();
+    assert.equal(ov.ok, true);
+    assert.ok(ov.independence && ov.persona && ov.memory);
+
+    // 1) 默认通道走 agy-cli (gemini-4-hydrogen-low)
+    const agyChatRes = await fetch(`${url}/api/chat/send`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-xj-token': token },
+      body: JSON.stringify({ text: '小鲸用 Hydrogen Low 回我一下', remember: false, withVoice: false }),
+    });
+    assert.equal(agyChatRes.status, 200);
+    const agySse = await agyChatRes.text();
+    assert.ok(agySse.includes('Hydrogen Low 思考啦'));
+    assert.ok(agySse.includes('gemini-4-hydrogen-low'));
+
+    // 2) 切换回 OpenAI 兼容通道（方案1待定）依然正常
+    const chatRes = await fetch(`${url}/api/chat/send`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-xj-token': token },
+      body: JSON.stringify({ text: '小鲸在吗？', providerId: 'default-openai', remember: true, withVoice: false }),
+    });
+    assert.equal(chatRes.status, 200);
+    const sseText = await chatRes.text();
+    assert.ok(sseText.includes('event: meta'));
+    assert.ok(sseText.includes('event: delta'));
+    assert.ok(sseText.includes('我已经独立运行啦！'));
+    assert.ok(sseText.includes('event: done'));
+
+    const wakeRes = await fetch(`${url}/api/autonomous/wake-once`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-xj-token': token },
+      body: JSON.stringify({ withLlm: false }),
+    });
+    const wakeJson = await wakeRes.json();
+    assert.equal(wakeJson.ok, true);
+    assert.equal(wakeJson.result.mode, 'local_snapshot_only');
+  } finally {
+    await app.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test('explore & bili: SSRF 防护、免费搜索、网页正文/RSS 解析与 B 站只读检索', async () => {
+  // 1) SSRF 必须阻断回环与内网 IP
+  await assert.rejects(() => assertSafePublicUrl('http://127.0.0.1:3100/secret'), /SSRF/);
+  await assert.rejects(() => assertSafePublicUrl('http://192.168.1.1/admin'), /SSRF/);
+  await assert.rejects(() => assertSafePublicUrl('file:///C:/Windows/win.ini'), /http/);
+
+  const mockLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  const mockFetch = async (u) => {
+    const s = String(u);
+    if (s.includes('bing.com/search?format=rss')) {
+      return new Response('<rss><channel><item><title>AI 探索测试</title><link>https://example.com/a</link><description>摘要内容</description></item></channel></rss>', { status: 200 });
+    }
+    if (s.includes('example.com/article')) {
+      return new Response('<html><head><title>测试文章</title></head><body><main><p>这是小鲸看到的真实正文内容，非常清晰。</p></main></body></html>', { status: 200 });
+    }
+    if (s.includes('api.bilibili.com/x/web-interface/popular')) {
+      return new Response(JSON.stringify({ code: 0, data: { list: [{ bvid: 'BV1xx411c7mD', title: '热门科普视频', owner: { name: '测试UP' }, stat: { view: 9999, danmaku: 120 }, desc: '很好看' }] } }), { status: 200 });
+    }
+    if (s.includes('api.bilibili.com/x/web-interface/search/type')) {
+      return new Response(JSON.stringify({ code: 0, data: { result: [{ bvid: 'BV1ab411c7mD', title: '<em class="keyword">鲸鱼</em>纪录片', author: '海洋馆', play: 8888, description: '深海世界' }] } }), { status: 200 });
+    }
+    throw new Error(`unexpected mock url: ${s}`);
+  };
+
+  const web = createWebExplorer(null, null, { fetchImpl: mockFetch, lookupImpl: mockLookup });
+  const sr = await web.search({ query: '人工智能探索' });
+  assert.equal(sr.ok, true);
+  assert.equal(sr.results[0].title, 'AI 探索测试');
+
+  const page = await web.readPage({ url: 'https://example.com/article' });
+  assert.equal(page.title, '测试文章');
+  assert.ok(page.text.includes('真实正文内容'));
+
+  const bili = createBiliExplorer(null, { fetchImpl: mockFetch, home: os.tmpdir() });
+  const pop = await bili.fetchPopular();
+  assert.equal(pop.ok, true);
+  assert.equal(pop.items[0].bvid, 'BV1xx411c7mD');
+
+  const bSearch = await bili.searchVideos({ keyword: '鲸鱼' });
+  assert.equal(bSearch.items[0].title, '鲸鱼纪录片');
+});
+
+await test('5大探索进阶能力: Spill落盘、五大权威源、Ego多步+人机门禁+视觉、兴趣图谱闭环', async () => {
+  const tmp = makeTempDir('xj-adv-');
+  try {
+    // 1) Spill-to-Disk 落盘省 Token + 防路径穿越
+    const cache = createExploreCache(tmp);
+    const bigText = '深海鲸落是鲸鱼沉入海底后形成的独特生态系统，可以维持数十年生命演化。'.repeat(120);
+    const digest = cache.spillAndSummarize({ title: '深海鲸落研究', url: 'https://zh.wikipedia.org/wiki/鲸落', source: 'web', rawText: bigText });
+    assert.ok(fs.existsSync(digest.cacheFile), '原文应落盘');
+    assert.ok(digest.savedPct >= 75, `预期省 Token >=75%，实际 ${digest.savedPct}%`);
+    assert.equal(cache.readScreenshot('../config.json'), null, '必须拦截截图路径穿越');
+
+    // 2) 五大只读权威结构化源
+    const authFetch = async (u) => {
+      const s = String(u);
+      if (s.includes('export.arxiv.org')) {
+        return new Response('<feed><entry><title>Episodic Memory Agents</title><id>http://arxiv.org/abs/2601.00001</id><published>2026-01-10T00:00:00Z</published><author><name>Alice</name></author><summary>Long-term memory benchmark.</summary></entry></feed>', { status: 200 });
+      }
+      if (s.includes('api.openalex.org')) {
+        return new Response(JSON.stringify({ results: [{ display_name: 'Whale Fall Ecology', publication_year: 2025, cited_by_count: 88, open_access: { oa_url: 'https://example.org/oa' }, abstract_inverted_index: { Deep: [0], sea: [1], ecology: [2] } }] }), { status: 200 });
+      }
+      if (s.includes('api.github.com/repos/foo/bar/releases')) {
+        return new Response(JSON.stringify([{ tag_name: 'v2.0.0', html_url: 'https://github.com/foo/bar/releases/tag/v2.0.0', body: 'New features' }]), { status: 200 });
+      }
+      if (s.includes('api.bgm.tv')) {
+        return new Response(JSON.stringify({ list: [{ id: 100, type: 2, name_cn: '吹响！上低音号', air_date: '2015-04-07', rating: { score: 8.4 }, url: 'https://bgm.tv/subject/100' }] }), { status: 200 });
+      }
+      if (s.includes('wikipedia.org')) {
+        return new Response(JSON.stringify({ query: { search: [{ title: '鲸落', snippet: '深海生态系统' }] } }), { status: 200 });
+      }
+      if (s.includes('/chat/completions')) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: '图里是一只发光的小鲸和深海图表。' } }] }), { status: 200 });
+      }
+      throw new Error(`unexpected url: ${s}`);
+    };
+    const auth = createAuthorityExplorer(null, { fetchImpl: authFetch });
+    assert.equal((await auth.query({ source: 'arxiv', query: 'memory' })).items[0].title, 'Episodic Memory Agents');
+    assert.ok((await auth.query({ source: 'openalex', query: 'whale' })).items[0].snippet.includes('Deep sea ecology'));
+    assert.equal((await auth.query({ source: 'github', query: 'foo/bar' })).items[0].source, 'github:release');
+    assert.equal((await auth.query({ source: 'bangumi', query: '上低音号' })).items[0].title, '吹响！上低音号');
+
+    // 3) Ego 多步探索（含顺链+截图+人机校验拦截）+ 视觉读图
+    const mockLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+    let egoMode = 'ok';
+    const mockEgoSpawn = () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      let scriptBuf = '';
+      child.stdin = { write: (c) => { scriptBuf += String(c); }, end: () => {} };
+      child.kill = () => {};
+      setImmediate(() => {
+        if (egoMode === 'captcha') {
+          child.stdout.emit('data', Buffer.from(`__XJ_EGO_INTERACTIVE__${JSON.stringify({ ok: false, needsHuman: true, reason: '遇到验证码' })}\n`));
+        } else {
+          const m = /writeFileSync\("([^"]+\.png)"/.exec(scriptBuf);
+          if (m) fs.writeFileSync(m[1].replace(/\\\\/g, '\\'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+          child.stdout.emit('data', Buffer.from(`__XJ_EGO_INTERACTIVE__${JSON.stringify({
+            ok: true, title: '多步探索页', text: '主页面正文非常详细，包含了完整的实验结论与数据支撑。'.repeat(20),
+            snapshot: '[heading] 实验结论', links: [{ text: '参考原论文', url: 'https://arxiv.org/abs/2601.00001' }],
+            followed: { title: '参考原论文', url: 'https://arxiv.org/abs/2601.00001', text: '原论文摘要内容。' },
+            screenshotSaved: true,
+          })}\n`));
+        }
+        child.emit('close', 0);
+      });
+      return child;
+    };
+
+    const cfgStore = createConfigStore({ dataDir: tmp });
+    cfgStore.save({
+      paths: { continuityDb: path.join(tmp, 'continuity.sqlite') },
+      llm: { providers: [{ id: 'vis-mock', name: 'VisionMock', transport: 'openai', baseURL: 'http://127.0.0.1:19999/v1', model: 'vlm', supportsVision: true }], activeProviderId: 'vis-mock' },
+    });
+    const traceHub = createTraceHub({ dataDir: tmp });
+    const ledger = createBudgetLedger(cfgStore);
+    const llm = createLlmEngine(cfgStore, traceHub, ledger, { fetchImpl: authFetch });
+    const ego = createEgoExplorer({ exploreCache: cache, llmEngine: llm, configStore: cfgStore, traceHub, spawnImpl: mockEgoSpawn, fetchImpl: authFetch, lookupImpl: mockLookup });
+
+    const rEgo = await ego.exploreInteractive({ url: 'https://example.com/post', followOneLink: true, captureScreenshot: true });
+    assert.equal(rEgo.ok, true);
+    assert.ok(rEgo.digest.screenshotUrl && rEgo.followed?.title === '参考原论文');
+
+    const vis = await ego.analyzeScreenshot({ screenshotFilename: rEgo.digest.screenshotUrl.split('/').pop(), providerId: 'vis-mock' });
+    assert.equal(vis.ok, true);
+    assert.ok(vis.analysis.includes('发光的小鲸'));
+
+    egoMode = 'captcha';
+    const rGate = await ego.exploreInteractive({ url: 'https://example.com/gate' });
+    assert.equal(rGate.ok, false);
+    assert.equal(rGate.needsHuman, true);
+
+    // 4) 「吃点好的」过滤低质营销号 + 兴趣图谱自主探索闭环
+    const ranked = scoreAndFilterCandidates(
+      [{ url: 'https://baijiahao.baidu.com/s?id=1', title: '营销号' }, { url: 'https://arxiv.org/abs/1', title: '论文', snippet: 'x'.repeat(60) }],
+      { allowlist: ['arxiv.org'], denylist: ['baijiahao.baidu.com'] },
+    );
+    assert.equal(ranked.length, 1);
+    assert.equal(ranked[0].title, '论文');
+
+    const mem = createMemoryEngine(cfgStore, { fetchImpl: async () => { throw new Error('offline'); } });
+    const loop = createInterestLoop({ configStore: cfgStore, webExplorer: null, authorityExplorer: auth, egoExplorer: ego, exploreCache: cache, memoryEngine: mem, llmEngine: llm, traceHub });
+    const cyc = await loop.runCuriosityCycle({ topic: '鲸落生态', sourceHint: 'wikipedia', useLlm: false, saveToMemory: true });
+    assert.equal(cyc.ok, true);
+    assert.ok(cyc.memorySaved?.ok && fs.existsSync(cyc.cardsFile));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test('auto-grounding: 直达目标(BV/URL/B站)前置秒查，普通问答交由小鲸先理解再搜', () => {
+  assert.equal(detectOnlineIntent('晚安小鲸，早点睡'), null);
+  assert.deepEqual(detectOnlineIntent('看看这个 BV1xx411c7mD'), { kind: 'bili_video', bvid: 'BV1xx411c7mD' });
+  assert.equal(detectOnlineIntent('帮我看 https://example.com/news').kind, 'web_url');
+  assert.equal(detectOnlineIntent('B站今天有什么热门好看').kind, 'bili_popular');
+  // 默认不再用原话盲搜，交给小鲸先判断意图与关键词
+  assert.equal(detectOnlineIntent('@1000012345 帮我查一下人工智能最新进展'), null);
+  // 显式 forceSearch 时仍支持直搜且自动清洗噪音词
+  const q = detectOnlineIntent('@1000012345 帮我查一下人工智能最新进展', { forceSearch: true });
+  assert.equal(q?.kind, 'web_search');
+  assert.ok(q.query.includes('人工智能最新进展') && !q.query.includes('1000012345'));
+});
+
+await test('proactive-search: 模型答不上来主动 [[SEARCH:]] 与盲区兜底联网（无指令泄漏）', async () => {
+  assert.deepEqual(parseProactiveDirective('[[SEARCH: 鲸落生态]]'), { kind: 'web_search', query: '鲸落生态' });
+  assert.deepEqual(parseProactiveDirective('[[BILI：蓝鲸纪录片]]'), { kind: 'bili_search', keyword: '蓝鲸纪录片' });
+  assert.equal(stripProactiveDirectives('先查一下 [[SEARCH: abc]] 好了'), '先查一下  好了');
+  assert.equal(detectKnowledgeGapFallback('我不太清楚呀', '早安'), null);
+  assert.equal(detectKnowledgeGapFallback('这事我不太清楚呀', '深海盲虾是怎么找热液喷口的')?.kind, 'web_search');
+
+  const fakePersona = {
+    buildSystemPrompt: ({ extraContext = '' }) => ({ prompt: `SYS|${extraContext}`, revision: 'r1', breakdown: {} }),
+  };
+  let searchedQueries = [];
+  const fakeWeb = {
+    search: async ({ query }) => {
+      searchedQueries.push(query);
+      return { engine: 'mock', results: [{ title: '深海新发现', url: 'https://example.org/whale', snippet: '鲸落可滋养生态上百年。' }] };
+    },
+  };
+
+  // 1) 流式模式：模型自主输出 [[SEARCH: ...]]，验证流式输出不泄漏指令
+  let round = 0;
+  const fakeLlm1 = {
+    chat: async ({ system, onDelta }) => {
+      round += 1;
+      if (round === 1) {
+        onDelta?.('[[');
+        onDelta?.('SEARCH: 深海鲸落新发现]]');
+        return { text: '[[SEARCH: 深海鲸落新发现]]', model: 'gemini-4-hydrogen-low' };
+      }
+      assert.ok(system.includes('鲸落可滋养生态上百年'));
+      onDelta?.('刚查了一下，鲸落可以滋养深海生态上百年呢！');
+      return { text: '刚查了一下，鲸落可以滋养深海生态上百年呢！', model: 'gemini-4-hydrogen-low' };
+    },
+  };
+  const streamed = [];
+  const out1 = await runChatWithProactiveSearch({
+    llmEngine: fakeLlm1,
+    personaEngine: fakePersona,
+    webExplorer: fakeWeb,
+    stream: true,
+    userText: '深海鲸落能持续多久',
+    messages: [{ role: 'user', content: '深海鲸落能持续多久' }],
+    onDelta: (d) => streamed.push(d),
+  });
+  assert.equal(out1.proactiveTriggered, true);
+  assert.ok(!streamed.join('').includes('[[SEARCH'));
+  assert.ok(out1.result.text.includes('滋养深海生态上百年'));
+  assert.equal(searchedQueries[0], '深海鲸落新发现');
+
+  // 2) 非流式 QQ 模式：模型忘记发指令而说“我不太清楚”，自动触发盲区兜底联网并补答
+  let qqRound = 0;
+  const fakeLlm2 = {
+    chat: async ({ system }) => {
+      qqRound += 1;
+      if (qqRound === 1) return { text: '这个我不太清楚呀', model: 'gemini-4-hydrogen-low' };
+      assert.ok(system.includes('鲸落可滋养生态上百年'));
+      return { text: '刚翻了资料，鲸落能维持生态上百年！', model: 'gemini-4-hydrogen-low' };
+    },
+  };
+  const out2 = await runChatWithProactiveSearch({
+    llmEngine: fakeLlm2,
+    personaEngine: fakePersona,
+    webExplorer: fakeWeb,
+    stream: false,
+    userText: '鲸落生态一般能持续多久',
+    messages: [{ role: 'user', content: '鲸落生态一般能持续多久' }],
+  });
+  assert.equal(out2.proactiveTriggered, true);
+  assert.equal(out2.directive?.fallback, true);
+  assert.ok(out2.result.text.includes('维持生态上百年'));
+
+  // 3) 回归测试：小鲸先理解意图后一次并行提炼 2 组精准关键词（中英双搜），且即使有初搜也不被清空
+  let refineRound = 0;
+  searchedQueries = [];
+  const fakeLlm3 = {
+    chat: async ({ system }) => {
+      refineRound += 1;
+      if (refineRound === 1) {
+        return {
+          text: '[[SEARCH: 宝可梦冠军 64双打 配队]]\n[[SEARCH: Pokemon Champions doubles team]]',
+          model: 'gemini-4-hydrogen-low',
+        };
+      }
+      assert.ok(system.includes('鲸落可滋养生态上百年'));
+      return { text: '老爹，给你整理了一套最新版本双打队伍！', model: 'gemini-4-hydrogen-low' };
+    },
+  };
+  const out3 = await runChatWithProactiveSearch({
+    llmEngine: fakeLlm3,
+    personaEngine: fakePersona,
+    webExplorer: fakeWeb,
+    initialOnline: { text: '【首轮泛搜结果】', info: { engine: 'bing', count: 5 } },
+    stream: false,
+    userText: '帮老爹推荐一套宝可梦冠军64双打的配队 允许上网检索',
+    messages: [{ role: 'user', content: '帮老爹推荐一套宝可梦冠军64双打的配队 允许上网检索' }],
+  });
+  assert.equal(out3.proactiveTriggered, true);
+  assert.equal(searchedQueries.length, 2);
+  assert.deepEqual(searchedQueries, ['宝可梦冠军 64双打 配队', 'Pokemon Champions doubles team']);
+  assert.ok(out3.result.text.includes('最新版本双打队伍'));
+
+  // 4) 多轮自主停止 + 6 轮上限硬保护
+  let multiStep = 0;
+  const fakeWebMulti = {
+    search: async ({ query }) => ({ engine: 'mock', results: [{ title: `结果-${query}`, url: 'https://example.org/guide', snippet: `摘要-${query}` }] }),
+    readPage: async ({ url }) => ({ title: '详细配队攻略', url, text: '核心是咆哮虎+振翼发双打体系。', mode: 'fetch' }),
+  };
+  const fakeLlmMulti = {
+    chat: async ({ system }) => {
+      multiStep += 1;
+      if (multiStep === 1) return { text: '[[SEARCH: 宝可梦冠军 双打]]', model: 'gemini-4-hydrogen-low' };
+      if (multiStep === 2) return { text: '[[READ_URL: https://example.org/guide]]', model: 'gemini-4-hydrogen-low' };
+      assert.ok(system.includes('咆哮虎+振翼发') && system.includes('检索进度 2/6 轮'));
+      return { text: '查完攻略正文啦，推荐咆哮虎+振翼发！', model: 'gemini-4-hydrogen-low' };
+    },
+  };
+  const out4 = await runChatWithProactiveSearch({
+    llmEngine: fakeLlmMulti,
+    personaEngine: fakePersona,
+    webExplorer: fakeWebMulti,
+    stream: false,
+    maxRounds: 6,
+    userText: '帮我查双打队伍',
+    messages: [{ role: 'user', content: '帮我查双打队伍' }],
+  });
+  assert.equal(out4.roundsUsed, 2);
+  assert.ok(out4.result.text.includes('咆哮虎+振翼发'));
+
+  // 硬上限 12 轮 / 每轮 4 条并行 / 累计 24 次检索：超过总次数上限也会自动收口
+  let capCalls = 0;
+  const fakeLlmCap = {
+    chat: async ({ system }) => {
+      capCalls += 1;
+      if (capCalls <= 6) {
+        return {
+          text: [1, 2, 3, 4].map((j) => `[[SEARCH: 轮${capCalls}词${j}]]`).join('\n'),
+          model: 'gemini-4-hydrogen-low',
+        };
+      }
+      assert.ok(system.includes('累计 24/24 次 · 已达上限'));
+      return { text: '已达 24 次累计检索上限，这是汇总答案。', model: 'gemini-4-hydrogen-low' };
+    },
+  };
+  const out5 = await runChatWithProactiveSearch({
+    llmEngine: fakeLlmCap,
+    personaEngine: fakePersona,
+    webExplorer: fakeWebMulti,
+    stream: false,
+    maxRounds: 12,
+    maxDirectivesPerRound: 4,
+    maxTotalLookups: 24,
+    userText: '深度调研',
+    messages: [{ role: 'user', content: '深度调研' }],
+  });
+  assert.equal(out5.roundsUsed, 6);
+  assert.equal(out5.lookupsUsed, 24);
+  assert.equal(capCalls, 7);
+  assert.ok(out5.result.text.includes('汇总答案'));
+});
+
+await test('self-evolution: 三层自我迭代（自动复盘、技能安全审批、代码沙盒+红线+回滚）', async () => {
+  const tmp = makeTempDir();
+  try {
+    // 1) 硬安全红线：严禁修改 guards.mjs / 密钥 / 越界路径
+    assert.throws(() => assertAllowedCodeTarget(tmp, 'src/guards.mjs'), /硬安全红线/);
+    assert.throws(() => assertAllowedCodeTarget(tmp, '../outside.mjs'), /非法路径/);
+    assert.equal(scanCodeSafety('readFile("secrets.local.json")').ok, false);
+    assert.equal(scanCodeSafety('exec("powershell rm -rf")', { isSkill: true }).ok, false);
+
+    // 2) 第二层：自建技能提案 -> 默认 pending -> 批准启用 -> 关键词命中注入
+    const traceHub = createTraceHub({ dataDir: tmp });
+    const skills = createSelfSkillsStore({ dataDir: tmp, traceHub });
+    const sk = skills.proposeSkill({
+      name: '双打配队查证流程',
+      description: '帮老爹查宝可梦双打队伍时的核对规范',
+      triggerKeywords: ['双打', '配队'],
+      instructions: '先查最新规则环境与冠军上位队伍，再核对努力值、性格、道具与太晶属性。',
+      searchTemplate: 'Pokemon VGC doubles team',
+    });
+    assert.equal(sk.status, 'pending');
+    assert.equal(skills.buildSkillContextForText('帮我查双打配队').text, '', '未批准技能不可注入');
+    skills.setSkillStatus(sk.id, 'enabled');
+    const hit = skills.buildSkillContextForText('帮我查双打配队');
+    assert.ok(hit.text.includes('双打配队查证流程') && hit.matched.length === 1);
+
+    // 3) 第一层 & 第三层：隔离临时项目目录验证自动复盘、代码沙盒、合入与一键回滚
+    const fakeApp = path.join(tmp, 'app');
+    fs.mkdirSync(path.join(fakeApp, 'src'), { recursive: true });
+    const targetFile = path.join(fakeApp, 'src', 'demo-helper.mjs');
+    fs.writeFileSync(targetFile, 'export const VER = 1;\n', 'utf8');
+
+    const cfgStore = createConfigStore({ dataDir: tmp });
+    cfgStore.save({ paths: { continuityDb: path.join(tmp, 'continuity.sqlite') } });
+    const mem = createMemoryEngine(cfgStore, { fetchImpl: async () => { throw new Error('offline'); } });
+    const persona = createPersonaEngine(cfgStore);
+    const evo = createSelfEvolutionEngine({
+      appRoot: fakeApp,
+      dataDir: tmp,
+      configStore: cfgStore,
+      personaEngine: persona,
+      memoryEngine: mem,
+      llmEngine: { chat: async () => ({ text: '{}' }) },
+      selfSkills: skills,
+      traceHub,
+    });
+
+    const ref = await evo.runCognitiveReflection({ useLlm: false });
+    assert.equal(ref.ok, true);
+    assert.ok(ref.learningsAdded >= 1 && evo.readRecentLearnings().includes('自我复盘沉淀'));
+
+    const prop = await evo.proposeCodeUpgrade({
+      goal: '升级版本号到 2',
+      runSandboxTests: false,
+      manualEdits: [{ file: 'src/demo-helper.mjs', target: 'export const VER = 1;', replacement: 'export const VER = 2;' }],
+    });
+    assert.equal(prop.ok, true);
+    assert.equal(prop.proposal.status, 'pending');
+    assert.ok(fs.readFileSync(targetFile, 'utf8').includes('VER = 1'), '批准前绝不修改真实源码');
+
+    const applied = evo.approveProposal(prop.proposal.id, { runSandboxTests: false });
+    assert.equal(applied.ok, true);
+    assert.ok(fs.readFileSync(targetFile, 'utf8').includes('VER = 2'));
+
+    const rolled = evo.rollbackSnapshot(applied.snapshot.id);
+    assert.equal(rolled.ok, true);
+    assert.ok(fs.readFileSync(targetFile, 'utf8').includes('VER = 1'), '一键回滚必须精准恢复原代码');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\n[小鲸独立舱] 测试完成：${results.length - failed.length}/${results.length} 通过\n`);
+process.exit(failed.length ? 1 : 0);

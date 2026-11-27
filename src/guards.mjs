@@ -1,0 +1,176 @@
+/**
+ * 安全与表达护栏（纯函数、无外部依赖）：
+ *   1. QQ 群聊真实 @ 段检测（OneBot v11 type=at + qq=self_id）
+ *   2. 身份与隐私泄露硬闸（阻断在非私域/公开面泄露主人真名、QQ号、盘符路径、API密钥）
+ *   3. 去 AI 味轻量清理（只清明确固定回执，不破坏小鲸原话）
+ */
+
+export function hasExplicitSelfMention(event) {
+  const selfId = String(event?.self_id ?? '');
+  if (!selfId || !Array.isArray(event?.message)) return false;
+  return event.message.some((seg) => seg?.type === 'at' && String(seg.data?.qq ?? '') === selfId);
+}
+
+export function extractPlainTextFromOneBotMessage(message, rawMessage = '') {
+  if (Array.isArray(message)) {
+    const parts = [];
+    for (const seg of message) {
+      if (!seg || typeof seg !== 'object') continue;
+      if (seg.type === 'text') parts.push(String(seg.data?.text ?? ''));
+      else if (seg.type === 'at') parts.push(`@${seg.data?.qq ?? ''}`);
+      else if (seg.type === 'image') parts.push('[图片]');
+      else if (seg.type === 'face') parts.push('[表情]');
+    }
+    return parts.join('').trim();
+  }
+  return String(rawMessage ?? '').trim();
+}
+
+export function evaluateGroupReadPolicy(event, { requireMention = true } = {}) {
+  if (!requireMention) {
+    return { allow: true, reason: 'mention_not_required', detail: '群聊不要求 @' };
+  }
+  if (hasExplicitSelfMention(event)) {
+    return { allow: true, reason: 'explicit_at_mention', detail: '命中真实 OneBot at 段' };
+  }
+  const plain = extractPlainTextFromOneBotMessage(event?.message, event?.raw_message);
+  const looksLikeTextAt = /@小鲸|@\S+/.test(plain);
+  return {
+    allow: false,
+    reason: looksLikeTextAt ? 'group_plain_text_at_without_segment' : 'group_missing_real_at_mention',
+    detail: looksLikeTextAt
+      ? '消息包含纯文本“@”，但缺少 OneBot 真实 at 段（请用 QQ 的 @ 选择器点选机器人）'
+      : '群聊要求真实 @ 机器人，本条未 @，已按策略忽略',
+  };
+}
+
+export function maskNumericId(value) {
+  const s = String(value ?? '');
+  if (!/^\d{5,}$/.test(s)) return s;
+  if (s.length <= 6) return `${s.slice(0, 1)}****${s.slice(-1)}`;
+  return `${s.slice(0, 3)}****${s.slice(-3)}`;
+}
+
+/**
+ * 出站泄露检测：群聊/对外发声前硬拦。
+ * 主人私聊（direct / owner_private）仍会拦截密钥/token，但允许正常聊技术路径。
+ */
+export function findOutboundLeaks(text, {
+  isPublicOrGroup = false,
+  protectedIds = [],
+  protectedNames = [],
+} = {}) {
+  const raw = String(text ?? '');
+  if (!raw.trim()) return [];
+  const hits = [];
+
+  // 1. 始终拦截明显密钥 / Bearer Token
+  if (/\bsk-[A-Za-z0-9_-]{16,}\b/.test(raw)) {
+    hits.push({ kind: 'secret-key', label: 'API密钥形态', masked: 'sk-****' });
+  }
+  if (/Bearer\s+[A-Za-z0-9._-]{16,}/i.test(raw)) {
+    hits.push({ kind: 'bearer-token', label: 'Bearer令牌', masked: 'Bearer ****' });
+  }
+
+  if (!isPublicOrGroup) return hits;
+
+  // 2. 群聊/公开面：严禁泄露受保护真名（如主人实名）
+  for (const name of protectedNames) {
+    const n = String(name ?? '').trim();
+    if (n.length >= 2 && raw.includes(n)) {
+      hits.push({ kind: 'protected-name', label: '受保护姓名', masked: `${n[0]}*` });
+    }
+  }
+
+  // 3. 群聊/公开面：严禁泄露已知受保护账号 ID
+  for (const id of protectedIds) {
+    const clean = String(id ?? '').trim();
+    if (/^\d{5,15}$/.test(clean) && raw.includes(clean)) {
+      hits.push({ kind: 'protected-id', label: '受保护账号ID', masked: maskNumericId(clean) });
+    }
+  }
+
+  // 4. 群聊/公开面：严禁泄露本机 Windows 路径/盘符
+  if (/[A-Za-z]:\\(?:[^\s\\/:*?"<>|]+\\)+/.test(raw)) {
+    hits.push({ kind: 'local-path', label: '本机文件路径', masked: '<path>' });
+  }
+
+  // 5. 明确的「QQ/群号 + 数字」
+  const explicit = /(?:QQ|qq|Q群|q群|群号|企鹅号)\s*[：:=是为]?\s*(\d{5,12})/g;
+  let m;
+  while ((m = explicit.exec(raw)) !== null) {
+    hits.push({ kind: 'qq-context', label: 'QQ/群号外泄', masked: maskNumericId(m[1]) });
+  }
+
+  return hits;
+}
+
+export const HUMAN_STYLE_PROTOCOL = [
+  '【表达原则】',
+  '先直接回应眼前这句话里真正重要的事；能一句话说清就停，闲聊不自动套标题、清单或总结。',
+  '像真人在 QQ 里打字一样输出纯文本：禁止使用 **加粗**、### 标题、* 列表或多余 Markdown 排版符号，需要分点直接换行自然说。',
+  '语气跟关系和情境走：可以有好恶、判断、不同意、改口，也可以说想不起；不为讨好附和，不用“这句话我接住了”类模板回执。',
+  '不写客服话或周报腔，也不为躲 AI 味刻意装口语或堆语气词；没有真实依据的经历、感受和行动不编造，不确定就直说。',
+  '被问“我是谁”时，用自己的名字与经历回答，不把底层模型名称或供应商当成身份。',
+].join('\n');
+
+const RECEIPT_LEAD = /^(?:「[^」\n]{1,80}」\s*)?(?:这句话|这句|这话|你的话)\s*我(?:已经)?接住了[，,：:]\s*(?:我)?(?:会)?(?:记着|记下|记住)(?:[。！？!?]+\s*|$)/u;
+const EMPTY_RECEIPT = /^我(?:已经)?接住了[。.!！]?$/u;
+
+export function normalizeHumanReply(text) {
+  let out = String(text ?? '').replace(/\r\n/g, '\n').trim();
+  out = out.replace(/^作为(?:一个)?\s*(?:AI|人工智能|语言模型)(?:\s*助手)?[，,：:。\s]*/i, '').trim();
+  out = out.replace(RECEIPT_LEAD, '').trim();
+  // 清洗 AI 味 Markdown 排版符号（**加粗**、__下划线__、### 标题、* 列表与分隔线）
+  out = out.replace(/\*\*([^*\n]+?)\*\*/g, '$1');
+  out = out.replace(/\*\*/g, '');
+  out = out.replace(/__([^_\n]+?)__/g, '$1');
+  out = out.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');
+  out = out.replace(/^[ \t]*(?:---|\*\*\*)[ \t]*$/gm, '');
+  out = out.replace(/^[ \t]*\*[ \t]+/gm, '');
+  out = out.replace(/\n{3,}/g, '\n\n').trim();
+  return EMPTY_RECEIPT.test(out) ? '' : out;
+}
+
+/** 将长文本按句意拆分成多条适合 QQ 发送的短消息 */
+export function splitMessageBySentences(text, maxChars = 450) {
+  const clean = String(text ?? '').replace(/\r\n/g, '\n').trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  const paragraphs = clean.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  const chunks = [];
+  let buf = '';
+
+  const flush = () => {
+    if (buf.trim()) chunks.push(buf.trim());
+    buf = '';
+  };
+
+  for (const para of paragraphs) {
+    if (para.length <= maxChars) {
+      if (buf && buf.length + 2 + para.length > maxChars) flush();
+      buf = buf ? `${buf}\n\n${para}` : para;
+      continue;
+    }
+    flush();
+    // 超长段落按句号/问号/叹号切分
+    const sentences = para.match(/[^。！？!?.\n]+[。！？!?.\n]*/g) || [para];
+    for (const s of sentences) {
+      if (s.length > maxChars) {
+        flush();
+        for (let i = 0; i < s.length; i += maxChars) {
+          chunks.push(s.slice(i, i + maxChars).trim());
+        }
+      } else if (buf && buf.length + s.length > maxChars) {
+        flush();
+        buf = s;
+      } else {
+        buf += s;
+      }
+    }
+    flush();
+  }
+  flush();
+  return chunks.filter(Boolean);
+}

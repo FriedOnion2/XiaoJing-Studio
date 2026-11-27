@@ -1,0 +1,406 @@
+/**
+ * 统一配置与脱敏凭据管理（单一真相源，消除 config.json 与独立额度文件互相覆盖的问题）。
+ *
+ * 目录布局：
+ *   <dataDir>/config.json          运行配置（模型列表、人格预算、QQ/自主设置、统一每日额度）
+ *   <dataDir>/secrets.local.json   本地密钥（mode 0600，绝不进入日志、备份或前端明文返回）
+ *   <dataDir>/usage-YYYY-MM-DD.json 当日 token / 费用账本
+ *   <dataDir>/_backups/            修改前自动快照
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const APP_ROOT = path.resolve(__dirname, '..');
+
+function firstExisting(candidates) {
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return candidates[0] || '';
+}
+
+export function detectDefaultPaths() {
+  const home = process.env.XY_HOME || 'F:\\鱼';
+  const coreDir = path.join(home, 'core');
+  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const dshCandidates = [
+    process.env.DSH_HOME,
+    path.join(appData, 'dsh-desktop', 'harness'),
+    path.join(os.homedir(), '.dsh'),
+  ].filter(Boolean);
+
+  let detectedDshContinuityDb = '';
+  for (const base of dshCandidates) {
+    const charsDir = path.join(base, 'surfcore', 'characters');
+    const curFile = path.join(charsDir, 'current.json');
+    try {
+      if (fs.existsSync(curFile)) {
+        const cur = JSON.parse(fs.readFileSync(curFile, 'utf8').replace(/^\uFEFF/, ''));
+        if (cur?.id) {
+          const candidate = path.join(charsDir, cur.id, 'memory', 'continuity.sqlite');
+          if (fs.existsSync(candidate)) {
+            detectedDshContinuityDb = candidate;
+            break;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return {
+    homeDir: home,
+    coreDir,
+    identityFile: path.join(coreDir, 'IDENTITY.md'),
+    qunFile: path.join(coreDir, 'QUN.md'),
+    loopFile: path.join(coreDir, 'LOOP.md'),
+    skillsFile: path.join(coreDir, 'SKILLS.md'),
+    knowledgeFile: path.join(coreDir, 'KNOWLEDGE.md'),
+    selfDocFile: path.join(coreDir, '我是谁.md'),
+    autonomousDir: path.join(home, 'autonomous'),
+    vaultDb: path.join(process.env.XY_VAULT || 'F:\\记忆库', 'memory.db'),
+    detectedDshContinuityDb,
+  };
+}
+
+export function createDefaultConfig(dataDir) {
+  const detected = detectDefaultPaths();
+  const localDb = path.join(dataDir, 'continuity.sqlite');
+  return {
+    version: 1,
+    server: {
+      host: '127.0.0.1',
+      port: Number(process.env.XIAOJING_PORT) || 3210,
+    },
+    paths: {
+      homeDir: detected.homeDir,
+      coreDir: detected.coreDir,
+      identityFile: detected.identityFile,
+      qunFile: detected.qunFile,
+      loopFile: detected.loopFile,
+      knowledgeFile: detected.knowledgeFile,
+      autonomousDir: detected.autonomousDir,
+      // 默认优先共享本机现有 continuity.sqlite（与原通路共用同一份记忆库，SQLite WAL 并发安全）
+      // 若本机未检测到现有库，再退回客户端自身 data/continuity.sqlite；仍可选一键克隆独立副本
+      continuityDb: detected.detectedDshContinuityDb || localDb,
+      localContinuityDb: localDb,
+      dshSourceContinuityDb: detected.detectedDshContinuityDb,
+    },
+    persona: {
+      roleName: '小鲸',
+      ownerTitle: '老爹',
+      // 默认优先纳入核心身份、说话方式、反说教、隐私底线、立场与“我不绑定任何模型”（父节自动带入全部子节）
+      pinnedHeadings: [
+        '我是谁',
+        '模型更换不改变我是谁',
+        '不表演人设',
+        '说话方式：别把聊天说成报告',
+        '说话的默认样子',
+        '语境优先、性别对称与反说教',
+        '先当人，再当验收方',
+        '别把自己管得太死',
+        '我绝对不能做的事',
+        '我不绑定任何模型',
+        '几个话题上我的立场',
+      ],
+      // 默认在日常聊天中跳过纯工程排错纪律章节（约省 1,700 字，不删原文件，可随时恢复）
+      excludedHeadings: [
+        '五、我踩过的坑',
+        '六·七、改任何东西之前，先查文档',
+      ],
+      budgets: {
+        directChatChars: 14000,
+        qqPrivateChars: 11500,
+        qqGroupChars: 7000,
+        autonomousChars: 10000,
+      },
+      includeHumanStyleProtocol: true,
+      includeQunSummaryInGroup: true,
+      includeKnowledgeInChat: false,
+    },
+    memory: {
+      enabled: true,
+      maxCharsPrivate: 2200,
+      maxCharsGroup: 1600,
+      recallLimit: 8,
+      autoWriteChat: true,
+      bgeEnabled: true,
+      bgeBaseUrl: 'http://127.0.0.1:8098',
+      minVectorSimilarity: 0.58,
+    },
+    llm: {
+      activeProviderId: 'antigravity-hydrogen-low',
+      temperature: 0.85,
+      maxTokens: 1600,
+      timeoutMs: 90000,
+      historyTurns: 16,
+      providers: [
+        {
+          id: 'antigravity-hydrogen-low',
+          name: 'Antigravity 官方 CLI (Gemini 4 Hydrogen Low)',
+          transport: 'agy-cli',
+          baseURL: 'agy-cli://local',
+          cliPath: '',
+          model: 'gemini-4-hydrogen-low',
+          apiKeyEnv: '',
+          supportsVision: false,
+          inputPricePer1MCNY: 0,
+          outputPricePer1MCNY: 0,
+        },
+        {
+          id: 'antigravity-neon-low',
+          name: 'Antigravity 官方 CLI (Gemini 4 Neon Low)',
+          transport: 'agy-cli',
+          baseURL: 'agy-cli://local',
+          cliPath: '',
+          model: 'gemini-4-neon-low',
+          apiKeyEnv: '',
+          supportsVision: false,
+          inputPricePer1MCNY: 0,
+          outputPricePer1MCNY: 0,
+        },
+        {
+          id: 'antigravity-neon-medium',
+          name: 'Antigravity 官方 CLI (Gemini 4 Neon Medium · 自我升级专用)',
+          transport: 'agy-cli',
+          baseURL: 'agy-cli://local',
+          cliPath: '',
+          model: 'gemini-4-neon-medium',
+          apiKeyEnv: '',
+          supportsVision: false,
+          inputPricePer1MCNY: 0,
+          outputPricePer1MCNY: 0,
+        },
+        {
+          id: 'default-openai',
+          name: 'OpenAI 兼容接口（方案1待定 · DeepSeek / 中转）',
+          transport: 'openai',
+          baseURL: 'https://api.deepseek.com/v1',
+          model: 'deepseek-chat',
+          apiKeyEnv: 'XIAOJING_API_KEY',
+          supportsVision: false,
+          inputPricePer1MCNY: 2.0,
+          outputPricePer1MCNY: 3.0,
+        },
+        {
+          id: 'local-ollama',
+          name: '本地 Ollama / vLLM（完全离线）',
+          transport: 'openai',
+          baseURL: 'http://127.0.0.1:11434/v1',
+          model: 'qwen2.5:14b',
+          apiKeyEnv: '',
+          supportsVision: false,
+          inputPricePer1MCNY: 0,
+          outputPricePer1MCNY: 0,
+        },
+      ],
+    },
+    budget: {
+      // 单一真相源：不再有第二份 shadow token-budget.json 覆盖
+      dailyMaxCNY: 20,
+      dailyMaxTokens: 0, // 0 = 不限
+      alertRatio: 0.8,
+      perChannelCNY: {
+        direct: 0,
+        qq: 20,
+        autonomous: 5,
+      },
+    },
+    qq: {
+      // 默认关闭：防止在现有 SurfCore bridge 仍运行时抢占/重复回复
+      enabled: false,
+      wsUrl: 'ws://127.0.0.1:3001',
+      httpUrl: 'http://127.0.0.1:3000',
+      snowlumaHomeDir: '',
+      ownerQQ: '',
+      allowedGroups: [],
+      allowedPrivates: [],
+      groupRequireMention: true,
+      splitLongReplies: true,
+      maxSingleMessageChars: 450,
+      protectedIds: [],
+      protectedNames: [],
+    },
+    tts: {
+      enabled: false,
+      baseUrl: 'http://127.0.0.1:8765',
+      character: '',
+      maxChars: 140,
+      timeoutMs: 45000,
+    },
+    autonomous: {
+      enabled: false,
+      intervalMinutes: 75,
+      activeHoursStart: 9,
+      activeHoursEnd: 23,
+      softWeightDailyBudget: 15,
+      useLlmOnWake: false,
+      autoBrowseOnWake: true,
+    },
+    explore: {
+      enabled: true,
+      chatWebSearchDefault: false,
+      maxProactiveRounds: 12,
+      maxDirectivesPerRound: 4,
+      maxTotalLookups: 24,
+      rssFeeds: [
+        { name: '阮一峰科技爱好者周刊', url: 'https://www.ruanyifeng.com/blog/atom.xml' },
+        { name: 'Hacker News 精选', url: 'https://hnrss.org/frontpage' },
+      ],
+    },
+    evolution: {
+      enabled: true,
+      providerId: 'antigravity-neon-medium',
+      model: 'gemini-4-neon-medium',
+    },
+  };
+}
+
+export function maskSecret(secret) {
+  const s = String(secret ?? '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return '********';
+  return `${s.slice(0, 3)}****${s.slice(-4)}`;
+}
+
+function deepMerge(base, patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return base;
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    if (v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])) {
+      out[k] = deepMerge(base[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function atomicWriteFile(filePath, content, { mode = 0o600 } = {}) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode });
+    fs.renameSync(tmp, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw error;
+  }
+}
+
+export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const configFile = path.join(dataDir, 'config.json');
+  const secretsFile = path.join(dataDir, 'secrets.local.json');
+  const tokenFile = path.join(dataDir, 'console-token');
+  const backupsDir = path.join(dataDir, '_backups');
+
+  function ensureConsoleToken() {
+    try {
+      const existing = fs.readFileSync(tokenFile, 'utf8').trim();
+      if (/^[a-f0-9]{32,96}$/.test(existing)) return existing;
+    } catch {}
+    const next = crypto.randomBytes(24).toString('hex');
+    atomicWriteFile(tokenFile, `${next}\n`, { mode: 0o600 });
+    return next;
+  }
+
+  function load() {
+    const defaults = createDefaultConfig(dataDir);
+    try {
+      const raw = JSON.parse(fs.readFileSync(configFile, 'utf8').replace(/^\uFEFF/, ''));
+      return deepMerge(defaults, raw);
+    } catch {
+      atomicWriteFile(configFile, `${JSON.stringify(defaults, null, 2)}\n`, { mode: 0o600 });
+      return defaults;
+    }
+  }
+
+  function save(patch) {
+    const current = load();
+    const next = deepMerge(current, patch);
+    backupFile(configFile, 'config');
+    atomicWriteFile(configFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    return next;
+  }
+
+  function readSecrets() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(secretsFile, 'utf8').replace(/^\uFEFF/, ''));
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function setSecret(key, value) {
+    const cleanKey = String(key ?? '').trim();
+    if (!cleanKey || cleanKey.length > 120) throw new Error('无效的密钥键名');
+    const all = readSecrets();
+    const val = String(value ?? '').trim();
+    if (!val) delete all[cleanKey];
+    else all[cleanKey] = val;
+    atomicWriteFile(secretsFile, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+    return { key: cleanKey, configured: Boolean(val), masked: maskSecret(val) };
+  }
+
+  function getSecret(key, envFallback = '') {
+    const all = readSecrets();
+    if (all[key]) return String(all[key]);
+    if (envFallback && process.env[envFallback]) return String(process.env[envFallback]);
+    return '';
+  }
+
+  function getMaskedSecretsSummary(config = load()) {
+    const all = readSecrets();
+    const providers = {};
+    for (const p of config.llm?.providers || []) {
+      const localVal = all[`provider:${p.id}`] || '';
+      const envVal = p.apiKeyEnv ? (process.env[p.apiKeyEnv] || '') : '';
+      const active = localVal || envVal;
+      providers[p.id] = {
+        configured: Boolean(active),
+        source: localVal ? 'local' : envVal ? `env:${p.apiKeyEnv}` : 'none',
+        masked: maskSecret(active),
+      };
+    }
+    const qqWs = all['qq:wsToken'] || '';
+    const qqHttp = all['qq:httpToken'] || '';
+    return {
+      providers,
+      qq: {
+        wsToken: { configured: Boolean(qqWs), masked: maskSecret(qqWs) },
+        httpToken: { configured: Boolean(qqHttp), masked: maskSecret(qqHttp) },
+      },
+    };
+  }
+
+  function backupFile(srcPath, category = 'misc') {
+    if (!srcPath || !fs.existsSync(srcPath)) return null;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const dir = path.join(backupsDir, category);
+    fs.mkdirSync(dir, { recursive: true });
+    const base = path.basename(srcPath);
+    const dest = path.join(dir, `${stamp}-${base}`);
+    fs.copyFileSync(srcPath, dest);
+    return dest;
+  }
+
+  return {
+    dataDir,
+    configFile,
+    secretsFile,
+    backupsDir,
+    consoleToken: ensureConsoleToken(),
+    load,
+    save,
+    getSecret,
+    setSecret,
+    getMaskedSecretsSummary,
+    backupFile,
+  };
+}

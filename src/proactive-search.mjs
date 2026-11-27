@@ -1,0 +1,281 @@
+/**
+ * 主动联网检索编排器（模型自主触发 + 知识盲区兜底，最多 1 轮，防死循环）。
+ *
+ * 触发机制：
+ *   1. 模型自主指令：模型遇到答不上来的事，单独输出 [[SEARCH: 词]] / [[BILI: 词]] / [[READ_URL: 网址]]；
+ *   2. 盲区兜底（非流式通道如 QQ）：若模型忘记发指令而直接说“不知道/查不到/没法上网”，自动反查一次并补答。
+ */
+import { gatherAutoOnlineContext } from './auto-grounding.mjs';
+
+const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|READ_URL)\s*[:：]\s*([^\]]+?)\s*\]\]/gi;
+const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|READ_URL)\s*[:：][^\]]*\]\]/gi;
+
+const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
+const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
+
+export function parseProactiveDirectives(text, maxCount = 2) {
+  const src = String(text || '');
+  const out = [];
+  const seen = new Set();
+  for (const m of src.matchAll(DIRECTIVE_GLOBAL_RE)) {
+    const kindRaw = m[1].toUpperCase();
+    const payload = String(m[2] || '').trim().slice(0, 140);
+    if (!payload) continue;
+    let item;
+    if (kindRaw === 'BILI') item = { kind: 'bili_search', keyword: payload };
+    else if (kindRaw === 'READ_URL' && /^https?:\/\//i.test(payload)) item = { kind: 'web_url', url: payload };
+    else item = { kind: 'web_search', query: payload };
+    const key = `${item.kind}:${item.query || item.keyword || item.url}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+export function parseProactiveDirective(text) {
+  return parseProactiveDirectives(text, 1)[0] || null;
+}
+
+export function stripProactiveDirectives(text) {
+  return String(text || '').replace(DIRECTIVE_STRIP_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export function detectKnowledgeGapFallback(replyText, userText) {
+  const reply = String(replyText || '').trim();
+  const user = String(userText || '').trim();
+  if (!reply || !user || reply.length > 260) return null;
+  if (!KNOWLEDGE_GAP_RE.test(reply)) return null;
+  const cleanUser = user
+    .replace(/@\d{5,15}/g, ' ')
+    .replace(/@\S+/g, ' ')
+    .replace(/\[(?:图片|表情)\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleanUser.length < 4 || PURE_GREETING_RE.test(cleanUser)) return null;
+  return { kind: 'web_search', query: cleanUser.slice(0, 100), fallback: true };
+}
+
+export async function executeProactiveLookup({
+  directive,
+  webExplorer = null,
+  biliExplorer = null,
+  traceHub = null,
+  channel = 'qq',
+  correlationId = '',
+}) {
+  if (!directive) return { text: '', info: null };
+  const fakeText = directive.kind === 'bili_search'
+    ? `B站 ${directive.keyword}`
+    : directive.kind === 'web_url'
+      ? directive.url
+      : directive.query;
+  const res = await gatherAutoOnlineContext({
+    text: fakeText,
+    forceSearch: directive.kind === 'web_search',
+    webExplorer,
+    biliExplorer,
+    traceHub,
+    channel,
+    correlationId,
+  });
+  const tag = directive.fallback ? '知识盲区兜底联网' : '小鲸主动发起联网';
+  traceHub?.record({
+    correlationId,
+    channel,
+    stage: 'recall',
+    summary: `${tag}（${directive.kind}: ${(directive.query || directive.keyword || directive.url || '').slice(0, 32)}）命中 ${res.info?.count ?? 0} 条`,
+  });
+  return res;
+}
+
+function createStreamDirectiveGuard(onDelta) {
+  let buffered = '';
+  let released = false;
+  return {
+    onDelta(delta) {
+      if (released) {
+        onDelta?.(delta);
+        return;
+      }
+      buffered += delta;
+      const trimmed = buffered.trimStart();
+      if (!trimmed) return;
+      if (!trimmed.startsWith('[')) {
+        released = true;
+        onDelta?.(buffered);
+        buffered = '';
+        return;
+      }
+      if (trimmed.length >= 2 && !trimmed.startsWith('[[')) {
+        released = true;
+        onDelta?.(buffered);
+        buffered = '';
+        return;
+      }
+      if (trimmed.length >= 14 && !/^\[\[\s*(?:SEARCH|BILI|READ_URL)\s*[:：]/i.test(trimmed)) {
+        released = true;
+        onDelta?.(buffered);
+        buffered = '';
+      }
+    },
+    flushIfUnreleased() {
+      if (!released && buffered) {
+        released = true;
+        onDelta?.(buffered);
+        buffered = '';
+      }
+    },
+  };
+}
+
+function directiveKey(d) {
+  return `${d.kind}:${String(d.query || d.keyword || d.url || '').trim().toLowerCase()}`;
+}
+
+function buildCumulativeContext(blocks, maxChars = 6000) {
+  const clean = blocks.filter(Boolean);
+  if (!clean.length) return '';
+  let out = '';
+  for (let i = clean.length - 1; i >= 0; i -= 1) {
+    const piece = clean[i].slice(0, 1200);
+    const next = out ? `${piece}\n\n${out}` : piece;
+    if (next.length > maxChars && out) break;
+    out = next.slice(0, maxChars);
+  }
+  return out;
+}
+
+export async function runChatWithProactiveSearch({
+  llmEngine,
+  personaEngine,
+  webExplorer = null,
+  biliExplorer = null,
+  traceHub = null,
+  channel = 'direct',
+  personaChannel = 'direct',
+  providerId = '',
+  memoryBlock = '',
+  initialOnline = { text: '', info: null },
+  messages = [],
+  userText = '',
+  stream = false,
+  allowProactive = true,
+  maxRounds = 12,
+  maxDirectivesPerRound = 4,
+  maxTotalLookups = 24,
+  correlationId = '',
+  onDelta = null,
+  onProactiveSearch = null,
+}) {
+  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer));
+  const roundLimit = Math.max(1, Math.min(20, Number(maxRounds) || 12));
+  const perRoundLimit = Math.max(1, Math.min(8, Number(maxDirectivesPerRound) || 4));
+  const totalLookupLimit = Math.max(roundLimit, Math.min(48, Number(maxTotalLookups) || 24));
+  const evidenceBlocks = [];
+  if (initialOnline?.text) evidenceBlocks.push(initialOnline.text);
+
+  const seenKeys = new Set();
+  const allDirectives = [];
+  const engines = new Set();
+  let totalHits = Number(initialOnline?.info?.count) || 0;
+  if (initialOnline?.info?.engine) engines.add(initialOnline.info.engine);
+
+  let currentExtra = initialOnline?.text || '';
+  let roundsUsed = 0;
+
+  while (true) {
+    const promptPack = personaEngine.buildSystemPrompt({
+      channel: personaChannel,
+      memoryBlock,
+      extraContext: currentExtra,
+    });
+    const canAskMore = canDirectiveProbe && roundsUsed < roundLimit && allDirectives.length < totalLookupLimit;
+    const guard = stream && canAskMore ? createStreamDirectiveGuard(onDelta) : null;
+
+    const reply = await llmEngine.chat({
+      channel,
+      providerId,
+      system: promptPack.prompt,
+      messages,
+      stream,
+      correlationId,
+      onDelta: stream ? (guard ? guard.onDelta : onDelta) : null,
+    });
+
+    let directives = canAskMore ? parseProactiveDirectives(reply.text, perRoundLimit) : [];
+    if (!directives.length && canAskMore && roundsUsed === 0 && !initialOnline?.text && !stream) {
+      const fb = detectKnowledgeGapFallback(reply.text, userText);
+      if (fb) directives = [fb];
+    }
+
+    const remainingLookups = Math.max(0, totalLookupLimit - allDirectives.length);
+    const fresh = directives.filter((d) => !seenKeys.has(directiveKey(d))).slice(0, remainingLookups);
+    if (!fresh.length) {
+      // 若模型重复发了已查过的指令，不再空转，直接给一轮收口提示（若本来就没指令则直接返回）
+      if (directives.length > 0 && canAskMore) {
+        const merged = buildCumulativeContext(evidenceBlocks);
+        currentExtra = `${merged}\n【检索收口提示】刚才请求的关键词已经查过，请直接根据以上累计资料用自然口吻正式回答，不要再输出检索指令。`;
+        roundsUsed = roundLimit;
+        continue;
+      }
+      guard?.flushIfUnreleased();
+      return {
+        result: { ...reply, text: stripProactiveDirectives(reply.text) },
+        promptPack,
+        onlineInfo: engines.size
+          ? { engine: [...engines].join('+'), count: totalHits, rounds: roundsUsed, lookups: allDirectives.length }
+          : (initialOnline?.info || null),
+        proactiveTriggered: roundsUsed > 0,
+        roundsUsed,
+        lookupsUsed: allDirectives.length,
+        directive: allDirectives[0] || null,
+        directives: allDirectives,
+      };
+    }
+
+    roundsUsed += 1;
+    for (const d of fresh) {
+      seenKeys.add(directiveKey(d));
+      allDirectives.push(d);
+    }
+
+    onProactiveSearch?.({
+      ...fresh[0],
+      round: roundsUsed,
+      maxRounds: roundLimit,
+      lookupsUsed: allDirectives.length,
+      maxTotalLookups: totalLookupLimit,
+      directives: fresh,
+    });
+
+    const lookups = await Promise.all(fresh.map((d) => executeProactiveLookup({
+      directive: d,
+      webExplorer,
+      biliExplorer,
+      traceHub,
+      channel,
+      correlationId,
+    })));
+
+    for (const lk of lookups) {
+      if (lk.text) evidenceBlocks.push(`【第 ${roundsUsed} 轮检索】\n${lk.text}`);
+      if (lk.info?.engine) engines.add(lk.info.engine);
+      totalHits += Number(lk.info?.count) || 0;
+    }
+
+    const cumulative = buildCumulativeContext(evidenceBlocks);
+    const reachedLimit = roundsUsed >= roundLimit || allDirectives.length >= totalLookupLimit;
+    const progressTag = `检索进度 ${roundsUsed}/${roundLimit} 轮 · 累计 ${allDirectives.length}/${totalLookupLimit} 次`;
+    if (reachedLimit) {
+      currentExtra = cumulative
+        ? `${cumulative}\n【${progressTag} · 已达上限】请直接结合以上累计查到的全部真实资料，用自然口吻完整回答，本轮禁止再输出任何 [[SEARCH:...]] / [[BILI:...]] / [[READ_URL:...]] 指令。`
+        : `【${progressTag} · 结果为空】多轮联网后未找到确切资料，请坦诚自然地说没查到准确信息，不要编造，也不要再输出任何检索指令。`;
+    } else {
+      currentExtra = cumulative
+        ? `${cumulative}\n【${progressTag}】如果以上资料已经够用，请直接用自然口吻正式回复（不要再输出指令）；如果还缺关键细节（例如点进链接读正文 [[READ_URL: ...]]，或换精准词深挖），可继续只输出 1～${perRoundLimit} 行新的检索指令（勿重复已查过的词）。`
+        : `【${progressTag} · 本轮结果为空】可以换更准确/简短的关键词或英文原名继续搜（每轮最多 ${perRoundLimit} 行），或判断查不到就直接坦诚自然回复。`;
+    }
+  }
+}

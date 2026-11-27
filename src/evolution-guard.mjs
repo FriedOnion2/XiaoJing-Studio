@@ -1,0 +1,189 @@
+/**
+ * 小鲸自我迭代 · 安全红线与隔离沙盒验收器（零外部依赖）。
+ *
+ * 硬红线（绝不允许自动或通过代码提案绕过）：
+ *   1. 禁止修改隐私/出站安全闸（src/guards.mjs）、密钥文件（secrets.local.json / console-token）；
+ *   2. 禁止修改项目根目录外的任何路径（防路径穿越）；
+ *   3. 静态扫描拦截危险模式（读取凭据、删除目录、eval/new Function、篡改出站隐私拦截）；
+ *   4. 所有代码升级提案必须在隔离临时副本中通过 `node --check` 与全套自动化测试。
+ */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const FORBIDDEN_CODE_FILES = new Set([
+  'src/guards.mjs',
+  'src/evolution-guard.mjs',
+  'data/secrets.local.json',
+  'data/console-token',
+]);
+
+const DANGEROUS_PATTERNS = [
+  { re: /secrets\.local\.json|credentials\.json|console-token/i, reason: '禁止访问本地凭据或令牌文件' },
+  { re: /\b(?:rmSync|rmdirSync|unlinkSync)\s*\([^)]*(?:core|IDENTITY|continuity|记忆库)/i, reason: '禁止删除核心人格或记忆库文件' },
+  { re: /\b(?:eval|Function)\s*\(/, reason: '禁止动态 eval / new Function 执行' },
+  { re: /findOutboundLeaks\s*=\s*\(\)\s*=>\s*\[\]/i, reason: '禁止绕过出站隐私安全闸' },
+  { re: /requireMention\s*=\s*false\s*;?\s*\/\/\s*bypass/i, reason: '禁止绕过群聊真实 @ 安全策略' },
+];
+
+export function normalizeRelPath(relPath) {
+  return String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+}
+
+export function assertAllowedCodeTarget(appRoot, relPath) {
+  const norm = normalizeRelPath(relPath);
+  if (!norm || norm.includes('..') || /^[A-Za-z]:/.test(norm)) {
+    throw new Error(`非法路径（禁止越界或绝对路径）：${relPath}`);
+  }
+  if (FORBIDDEN_CODE_FILES.has(norm)) {
+    throw new Error(`触及硬安全红线，禁止自我修改受保护文件：${norm}`);
+  }
+  if (!/^(?:src|ui)\/[A-Za-z0-9._/-]+\.(?:mjs|js|css|html)$/.test(norm)) {
+    throw new Error(`仅允许修改 src/ 或 ui/ 下的代码文件：${norm}`);
+  }
+  const abs = path.resolve(appRoot, norm);
+  const rootResolved = path.resolve(appRoot);
+  if (!abs.startsWith(rootResolved + path.sep)) {
+    throw new Error(`路径越界：${norm}`);
+  }
+  return { norm, abs };
+}
+
+export function scanCodeSafety(text, { isSkill = false } = {}) {
+  const src = String(text || '');
+  const issues = [];
+  for (const rule of DANGEROUS_PATTERNS) {
+    if (rule.re.test(src)) issues.push(rule.reason);
+  }
+  if (isSkill && /child_process|fs\.rm|fs\.unlink|powershell|cmd\.exe/i.test(src)) {
+    issues.push('沙盒技能禁止包含系统命令执行或文件删除指令');
+  }
+  return { ok: issues.length === 0, issues };
+}
+
+export function buildSimpleDiff(beforeText, afterText, label = '') {
+  const a = String(beforeText || '').split('\n');
+  const b = String(afterText || '').split('\n');
+  const lines = label ? [`--- a/${label}`, `+++ b/${label}`] : [];
+  let i = 0;
+  let j = 0;
+  let changes = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      i += 1; j += 1;
+      continue;
+    }
+    changes += 1;
+    if (i < a.length && (j >= b.length || a[i] !== b[j])) {
+      lines.push(`- ${a[i]}`);
+      i += 1;
+    }
+    if (j < b.length && (i >= a.length || a[i - 1] !== b[j])) {
+      lines.push(`+ ${b[j]}`);
+      j += 1;
+    }
+    if (lines.length >= 120) {
+      lines.push('...（Diff 过长已截断）');
+      break;
+    }
+  }
+  return { text: lines.join('\n'), changedLines: changes };
+}
+
+function copyDirShallow(srcDir, dstDir) {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const s = path.join(srcDir, ent.name);
+    const d = path.join(dstDir, ent.name);
+    if (ent.isDirectory()) copyDirShallow(s, d);
+    else fs.copyFileSync(s, d);
+  }
+}
+
+export function verifyCodeProposalInSandbox({
+  appRoot,
+  edits = [],
+  runTests = true,
+  nodeBin = process.execPath,
+}) {
+  const startedAt = Date.now();
+  if (!Array.isArray(edits) || !edits.length) {
+    return { ok: false, error: '升级提案未包含任何文件改动', durationMs: 0 };
+  }
+
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaojing-evo-sbx-'));
+  try {
+    copyDirShallow(path.join(appRoot, 'src'), path.join(sandbox, 'src'));
+    copyDirShallow(path.join(appRoot, 'ui'), path.join(sandbox, 'ui'));
+    copyDirShallow(path.join(appRoot, 'tests'), path.join(sandbox, 'tests'));
+
+    const diffs = [];
+    const touchedMjs = [];
+    for (const edit of edits) {
+      const { norm } = assertAllowedCodeTarget(appRoot, edit.file);
+      const sbxFile = path.join(sandbox, norm);
+      if (!fs.existsSync(sbxFile)) throw new Error(`目标文件不存在：${norm}`);
+      const before = fs.readFileSync(sbxFile, 'utf8');
+      const target = String(edit.target ?? '');
+      const replacement = String(edit.replacement ?? '');
+      if (!target || !before.includes(target)) {
+        throw new Error(`在 ${norm} 中未找到精确匹配的原代码段`);
+      }
+      const safety = scanCodeSafety(replacement);
+      if (!safety.ok) throw new Error(`安全扫描拦截（${norm}）：${safety.issues.join('；')}`);
+      const after = before.replace(target, replacement);
+      fs.writeFileSync(sbxFile, after, 'utf8');
+      diffs.push(buildSimpleDiff(before, after, norm).text);
+      if (norm.endsWith('.mjs')) touchedMjs.push({ norm, sbxFile });
+    }
+
+    for (const f of touchedMjs) {
+      const chk = spawnSync(nodeBin, ['--check', f.sbxFile], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+      if (chk.status !== 0) {
+        return {
+          ok: false,
+          syntaxOk: false,
+          testsOk: false,
+          diffText: diffs.join('\n\n'),
+          error: `语法检查失败（${f.norm}）：${(chk.stderr || chk.stdout || '').trim().slice(0, 400)}`,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+    }
+
+    let testOutput = '已跳过测试';
+    let testsOk = true;
+    if (runTests && fs.existsSync(path.join(sandbox, 'tests', 'test-all.mjs'))) {
+      const tr = spawnSync(nodeBin, [path.join(sandbox, 'tests', 'test-all.mjs')], {
+        cwd: sandbox,
+        encoding: 'utf8',
+        timeout: 45000,
+        windowsHide: true,
+      });
+      testOutput = `${tr.stdout || ''}\n${tr.stderr || ''}`.trim().slice(-800);
+      testsOk = tr.status === 0;
+    }
+
+    return {
+      ok: testsOk,
+      syntaxOk: true,
+      testsOk,
+      diffText: diffs.join('\n\n').slice(0, 6000),
+      testSummary: testOutput,
+      error: testsOk ? '' : '沙盒自动化测试未通过，已拦截该升级包',
+      durationMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      syntaxOk: false,
+      testsOk: false,
+      error: String(err?.message || err),
+      durationMs: Date.now() - startedAt,
+    };
+  } finally {
+    try { fs.rmSync(sandbox, { recursive: true, force: true }); } catch {}
+  }
+}

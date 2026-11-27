@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>小鲸独立舱 · XiaoJing Studio</title>
+  <link rel="icon" type="image/png" href="/xiaojing.png" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script>window.__XJ_TOKEN__ = "{{XJ_CONSOLE_TOKEN}}";</script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true"><img src="/xiaojing.png" alt="小鲸" style="width:100%;height:100%;border-radius:10px;display:block;" /></div>
+        <div>
+          <div class="brand-title">小鲸独立舱</div>
+          <div class="brand-sub">XiaoJing Studio · 零 DSH 运行</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="navTabs">
+        <button class="nav-item active" data-tab="chat">💬 对话舱</button>
+        <button class="nav-item" data-tab="persona">🧭 人格调校</button>
+        <button class="nav-item" data-tab="memory">🧠 记忆连续性</button>
+        <button class="nav-item" data-tab="models">⚡ 模型与额度</button>
+        <button class="nav-item" data-tab="channels">📡 QQ 与自主通道</button>
+        <button class="nav-item" data-tab="explore">🌐 自由探索与 B 站</button>
+        <button class="nav-item" data-tab="evolution" style="display:flex;align-items:center;gap:6px;"><span>🧬 自我迭代</span><span id="navEvoBadge" class="pill pill-warn" style="display:none;margin-left:auto;font-size:11px;padding:1px 6px;">0</span></button>
+        <button class="nav-item" data-tab="diagnostics">🩺 链路诊断 · 去DSH</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-kv"><span>身份版本</span><code id="sbRev">--</code></div>
+        <div class="status-kv"><span>独立进度</span><span id="sbDetach" class="pill pill-muted">--/--</span></div>
+        <div class="status-kv"><span>今日花费</span><strong id="sbCost">¥0.00</strong></div>
+        <div class="status-kv"><span>QQ 独立桥</span><span id="sbQq" class="pill pill-muted">待机</span></div>
+        <button class="btn btn-ghost btn-sm full-w mt-8" id="btnRefreshOverview">↻ 刷新全局状态</button>
+        <button class="btn btn-ghost btn-sm full-w" id="btnRestartBackend">⚡ 重启本地服务</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <h1 id="pageTitle">对话舱</h1>
+        <div class="topbar-right">
+          <span class="badge" id="topModelBadge">模型：--</span>
+          <span class="badge" id="topBudgetBadge">额度：--</span>
+          <span id="toast" class="toast hidden"></span>
+        </div>
+      </header>
+
+      <!-- 1. 对话舱 -->
+      <section class="tab-panel active" id="tab-chat">
+        <div class="chat-toolbar card">
+          <div class="row wrap gap-8">
+            <label class="inline-field">模型通道
+              <select id="chatProviderSelect"></select>
+            </label>
+            <label class="check-label"><input type="checkbox" id="chkChatRemember" checked /> 自动写入共享记忆</label>
+            <label class="check-label"><input type="checkbox" id="chkChatWebSearch" /> 本轮联网检索</label>
+            <label class="check-label"><input type="checkbox" id="chkChatVoice" /> 语音回复 (voxd)</label>
+          </div>
+          <div class="row gap-8">
+            <button class="btn btn-ghost btn-sm" id="btnToggleInspector">透视面板</button>
+            <button class="btn btn-danger-ghost btn-sm" id="btnClearChat">清空对话</button>
+          </div>
+        </div>
+
+        <div class="chat-body">
+          <div class="chat-main">
+            <div class="chat-messages" id="chatMessages">
+              <div class="empty-hint">这里直接加载 <code>IDENTITY.md</code> 与独立记忆库，直连你配置的模型通道，不经过 DSH。</div>
+            </div>
+            <div class="chat-composer card">
+              <textarea id="chatInput" rows="3" placeholder="和小鲸直接聊聊…（Enter 发送，Shift+Enter 换行）"></textarea>
+              <div class="composer-actions">
+                <span class="muted" id="chatHint">就绪 · 本地回环加密通道</span>
+                <button class="btn btn-primary" id="btnSendChat">发送</button>
+              </div>
+            </div>
+          </div>
+
+          <aside class="chat-inspector card" id="chatInspector">
+            <h3>本轮透视</h3>
+            <div class="inspector-meta" id="inspectorMeta">发送一条消息后，这里显示本轮命中的身份版本、提示词拆解、召回记忆条数与耗时费用。</div>
+            <h4 class="mt-12">最近音频</h4>
+            <div id="chatAudioBox" class="muted">暂无语音输出</div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 2. 人格调校 -->
+      <section class="tab-panel" id="tab-persona">
+        <div class="grid-2">
+          <div class="card">
+            <h3>通道与字数预算</h3>
+            <div class="form-grid mt-8">
+              <label>当前预览通道
+                <select id="personaChannel">
+                  <option value="direct">独立舱直连 (direct)</option>
+                  <option value="qq_private">QQ 私聊 (qq_private)</option>
+                  <option value="qq_group">QQ 群聊 (qq_group)</option>
+                  <option value="autonomous">自主唤醒 (autonomous)</option>
+                </select>
+              </label>
+              <label>模拟召回测试词（可选）
+                <input id="personaSampleQuery" type="text" placeholder="输入一句话预览记忆+人格拼装" />
+              </label>
+              <label>直连预算（字）<input id="budgetDirect" type="number" min="400" step="200" /></label>
+              <label>QQ私聊预算（字）<input id="budgetQqPrivate" type="number" min="400" step="200" /></label>
+              <label>QQ群聊预算（字）<input id="budgetQqGroup" type="number" min="400" step="200" /></label>
+              <label>自主唤醒预算（字）<input id="budgetAutonomous" type="number" min="400" step="200" /></label>
+            </div>
+            <div class="row wrap gap-12 mt-12">
+              <label class="check-label"><input type="checkbox" id="chkHumanStyle" /> 启用自然表达协议</label>
+              <label class="check-label"><input type="checkbox" id="chkQunSummary" /> 群聊附带 QUN.md 摘要</label>
+              <label class="check-label"><input type="checkbox" id="chkKnowledge" /> 对话附带 KNOWLEDGE.md</label>
+            </div>
+            <div class="row gap-8 mt-12">
+              <button class="btn btn-primary" id="btnSavePersonaCfg">保存调校参数</button>
+              <button class="btn btn-ghost" id="btnInspectPersona">刷新拼装预览</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row between">
+              <h3>核心独立性体检</h3>
+              <span class="pill pill-muted" id="personaAuditBadge">--</span>
+            </div>
+            <div id="personaAuditList" class="check-list mt-8"></div>
+          </div>
+        </div>
+
+        <div class="card mt-12">
+          <div class="row between wrap gap-8">
+            <h3>IDENTITY.md 章节命中矩阵 <code id="personaRevTag">rev:--</code></h3>
+            <span class="muted" id="personaBudgetStat">--</span>
+          </div>
+          <div class="table-wrap mt-8">
+            <table class="data-table">
+              <thead>
+                <tr><th>章节标题</th><th>字数</th><th>状态</th><th>原因</th><th>快捷调校</th></tr>
+              </thead>
+              <tbody id="personaSectionsBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2 mt-12">
+          <div class="card">
+            <div class="row between">
+              <h3>实际下发 System Prompt 预览</h3>
+              <span class="muted" id="promptBreakdownStat">--</span>
+            </div>
+            <pre class="code-box mt-8" id="personaPromptPreview"></pre>
+          </div>
+
+          <div class="card">
+            <div class="row between">
+              <h3>安全编辑 IDENTITY.md（写前自动备份）</h3>
+              <div class="row gap-8">
+                <button class="btn btn-ghost btn-sm" id="btnLoadIdentityRaw">重新载入</button>
+                <button class="btn btn-primary btn-sm" id="btnSaveIdentityRaw">备份并保存</button>
+              </div>
+            </div>
+            <textarea id="identityRawEditor" class="code-editor mt-8" rows="16" placeholder="点击「重新载入」读取 IDENTITY.md 原文"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 记忆连续性 -->
+      <section class="tab-panel" id="tab-memory">
+        <div class="grid-2">
+          <div class="card">
+            <h3>共享连续性记忆库 (SQLite WAL · 与原通路互通)</h3>
+            <div id="memoryStatsGrid" class="kv-grid mt-8"></div>
+            <div class="divider"></div>
+            <h4>可选：克隆一份独立副本（默认无需点，保持共享即可）</h4>
+            <p class="muted">默认直接共享同一份 <code>continuity.sqlite</code>（不改不删原通路）。仅当你想单独切出一份副本时，才需要只读克隆到本客户端 <code>data/</code>。</p>
+            <div class="row gap-8 mt-8">
+              <input id="dshSourceInput" class="flex-1" type="text" placeholder="自动探测或手动填写源 continuity.sqlite 路径" />
+              <button class="btn btn-primary" id="btnCloneDsh">只读克隆副本</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>混合召回沙箱（零模型费用）</h3>
+            <div class="form-grid mt-8">
+              <label class="span-2">测试查询语句
+                <input id="recallQuery" type="text" placeholder="输入关键词或一句话，验证词项+BGE召回与群聊隐私隔离" />
+              </label>
+              <label>模拟视角
+                <select id="recallChannel">
+                  <option value="direct">主人私域视角 (direct)</option>
+                  <option value="qq_group">QQ 群视角 (严格禁私域)</option>
+                </select>
+              </label>
+              <label>群号（群视角可选）
+                <input id="recallGroupId" type="text" placeholder="留空则查全部群" />
+              </label>
+            </div>
+            <button class="btn btn-primary mt-8" id="btnRunRecall">执行召回测试</button>
+            <pre class="code-box mt-8" id="recallResultBox">等待测试…</pre>
+          </div>
+        </div>
+
+        <div class="card mt-12">
+          <h3>手动写入一条连续性记忆</h3>
+          <div class="form-grid-4 mt-8">
+            <label>标题<input id="memTitle" type="text" placeholder="如：老爹的新约定" /></label>
+            <label>可见范围
+              <select id="memVisibility">
+                <option value="private">private（私域）</option>
+                <option value="self">self（自我全局）</option>
+                <option value="public">public（公开）</option>
+                <option value="group">group（指定群）</option>
+              </select>
+            </label>
+            <label>scopeKey（与原通路互通填 pet）<input id="memScopeKey" type="text" value="pet" /></label>
+            <label class="check-label align-end"><input type="checkbox" id="memPinned" /> 置顶为长期锚点</label>
+          </div>
+          <div class="row gap-8 mt-8">
+            <input id="memText" class="flex-1" type="text" placeholder="记录事实内容（1-1500字）" />
+            <button class="btn btn-primary" id="btnAddMemory">写入记忆</button>
+          </div>
+        </div>
+
+        <div class="card mt-12">
+          <div class="row between wrap gap-8">
+            <h3>记忆条目管理</h3>
+            <div class="row gap-8">
+              <select id="memFilterStatus">
+                <option value="active">活动 (active)</option>
+                <option value="archived">归档 (archived)</option>
+                <option value="all">全部非墓碑</option>
+              </select>
+              <select id="memFilterScope">
+                <option value="all">全部范围</option>
+                <option value="private">仅私域</option>
+                <option value="group">仅群聊</option>
+              </select>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshMemory">刷新</button>
+            </div>
+          </div>
+          <div id="memoryList" class="mem-list mt-8"></div>
+        </div>
+      </section>
+
+      <!-- 4. 模型与额度 -->
+      <section class="tab-panel" id="tab-models">
+        <div class="grid-2">
+          <div class="card">
+            <h3>统一每日额度（单一真相源）</h3>
+            <p class="muted">告别旧架构 <code>config.json</code> 与独立额度文件互相覆盖；0 表示不限。</p>
+            <div class="budget-bar-wrap mt-8">
+              <div class="row between"><span id="budgetBarLabel">今日花费 ¥0.00 / ¥20</span><span id="budgetBarPct">0%</span></div>
+              <div class="progress"><div class="progress-fill" id="budgetBarFill"></div></div>
+            </div>
+            <div class="form-grid mt-12">
+              <label>当日总费用上限 (¥)<input id="cfgDailyMaxCNY" type="number" min="0" step="1" /></label>
+              <label>当日总 Token 上限<input id="cfgDailyMaxTokens" type="number" min="0" step="10000" /></label>
+              <label>直连通道上限 (¥)<input id="cfgCapDirect" type="number" min="0" step="1" /></label>
+              <label>QQ 通道上限 (¥)<input id="cfgCapQq" type="number" min="0" step="1" /></label>
+              <label>自主通道上限 (¥)<input id="cfgCapAuto" type="number" min="0" step="1" /></label>
+              <label>预警比例 (0-1)<input id="cfgAlertRatio" type="number" min="0.1" max="1" step="0.05" /></label>
+            </div>
+            <button class="btn btn-primary mt-12" id="btnSaveBudget">保存额度设置</button>
+          </div>
+
+          <div class="card">
+            <h3>推理默认参数</h3>
+            <div class="form-grid mt-8">
+              <label>Temperature<input id="cfgTemp" type="number" min="0" max="2" step="0.05" /></label>
+              <label>Max Tokens<input id="cfgMaxTokens" type="number" min="128" max="32000" step="100" /></label>
+              <label>超时 (ms)<input id="cfgTimeoutMs" type="number" min="5000" step="5000" /></label>
+              <label>直连历史轮数<input id="cfgHistoryTurns" type="number" min="2" max="60" step="2" /></label>
+            </div>
+            <button class="btn btn-primary mt-12" id="btnSaveLlmParams">保存推理参数</button>
+            <div class="divider"></div>
+            <h4>新增自定义模型通道</h4>
+            <div class="form-grid mt-8">
+              <label>通道 ID（英文）<input id="newProvId" type="text" placeholder="如：my-relay" /></label>
+              <label>显示名称<input id="newProvName" type="text" placeholder="如：我的中转站" /></label>
+              <label>Base URL<input id="newProvUrl" type="text" placeholder="https://api.example.com/v1" /></label>
+              <label>模型名<input id="newProvModel" type="text" placeholder="deepseek-chat" /></label>
+            </div>
+            <button class="btn btn-ghost mt-8" id="btnAddProvider">+ 添加通道</button>
+          </div>
+        </div>
+
+        <div class="card mt-12">
+          <h3>已配置模型通道（密钥仅脱敏存储，绝不回传明文）</h3>
+          <div id="providersList" class="provider-list mt-8"></div>
+        </div>
+      </section>
+
+      <!-- 5. QQ 与自主通道 -->
+      <section class="tab-panel" id="tab-channels">
+        <div class="grid-2">
+          <div class="card">
+            <div class="row between wrap gap-8">
+              <h3>独立 QQ OneBot 直连桥</h3>
+              <span class="pill pill-muted" id="qqRunPill">待机</span>
+            </div>
+            <p class="muted">直接对接 SnowLuma OneBot v11，彻底绕开 DSH 与旧 SurfCore bridge。</p>
+            <div id="qqConflictBanner" class="alert-warn hidden mt-8">
+              检测到旧 SurfCore bridge（端口 3100）仍在运行！为避免双桥重复回复，建议先停旧桥后再启动本独立桥。
+            </div>
+            <div id="qqStatusGrid" class="kv-grid mt-8"></div>
+            <div class="row wrap gap-8 mt-12">
+              <button class="btn btn-ghost" id="btnLaunchSnowluma">🚀 启动本机 SnowLuma</button>
+              <button class="btn btn-primary" id="btnQqStart">启动独立 QQ 桥</button>
+              <button class="btn btn-ghost" id="btnQqForceStart">强制启动</button>
+              <button class="btn btn-ghost" id="btnQqSendTest">发私聊测试</button>
+              <button class="btn btn-danger-ghost" id="btnQqStop">停止</button>
+            </div>
+
+            <div class="divider"></div>
+            <h4>QQ 通道配置</h4>
+            <div class="form-grid mt-8">
+              <label>OneBot WS 地址<input id="qqWsUrl" type="text" /></label>
+              <label>OneBot HTTP 地址<input id="qqHttpUrl" type="text" /></label>
+              <label>SnowLuma 目录（自动读 token）<input id="qqSnowlumaHome" type="text" placeholder="如 F:\SnowLuma" /></label>
+              <label>老爹 QQ 号<input id="qqOwner" type="text" /></label>
+              <label>允许群号（逗号分隔）<input id="qqAllowedGroups" type="text" /></label>
+              <label>允许私聊 QQ（逗号分隔）<input id="qqAllowedPrivates" type="text" /></label>
+              <label>出站敏感词/真名保护<input id="qqProtectedNames" type="text" placeholder="逗号分隔，群聊自动拦截" /></label>
+              <label>出站敏感号保护<input id="qqProtectedIds" type="text" placeholder="逗号分隔" /></label>
+            </div>
+            <div class="row wrap gap-12 mt-8">
+              <label class="check-label"><input type="checkbox" id="chkGroupMention" /> 群聊仅响应真实 @</label>
+              <label class="check-label"><input type="checkbox" id="chkSplitLong" /> 长消息按句分段发送</label>
+            </div>
+            <div class="form-grid mt-8">
+              <label>手动覆盖 WS Token <span class="muted" id="qqWsTokenMask"></span>
+                <input id="qqWsTokenInput" type="password" placeholder="留空不变" />
+              </label>
+              <label>手动覆盖 HTTP Token <span class="muted" id="qqHttpTokenMask"></span>
+                <input id="qqHttpTokenInput" type="password" placeholder="留空不变" />
+              </label>
+            </div>
+            <button class="btn btn-primary mt-12" id="btnSaveQqCfg">保存 QQ 配置</button>
+          </div>
+
+          <div class="col gap-12">
+            <div class="card">
+              <div class="row between">
+                <h3>独立自主唤醒循环</h3>
+                <span class="pill pill-muted" id="autoRunPill">待机</span>
+              </div>
+              <p class="muted">按 <code>LOOP.md</code> 顺序本地唤醒，替代 DSH 定时任务。</p>
+              <div class="form-grid mt-8">
+                <label>间隔（分钟）<input id="autoInterval" type="number" min="5" max="720" /></label>
+                <label>活跃时段起（时）<input id="autoStartH" type="number" min="0" max="23" /></label>
+                <label>活跃时段止（时）<input id="autoEndH" type="number" min="0" max="23" /></label>
+                <label class="check-label align-end"><input type="checkbox" id="chkAutoUseLlm" /> 定时唤醒调用模型</label>
+              </div>
+              <div class="row wrap gap-8 mt-12">
+                <button class="btn btn-primary" id="btnSaveAutoCfg">保存</button>
+                <button class="btn btn-ghost" id="btnAutoStart">启动定时</button>
+                <button class="btn btn-danger-ghost" id="btnAutoStop">停止定时</button>
+                <button class="btn btn-ghost" id="btnWakeSnapshot">只读快照（免费）</button>
+                <button class="btn btn-ghost" id="btnWakeLlm">立即思考唤醒</button>
+              </div>
+              <h4 class="mt-12">主动收件箱（Outbox）</h4>
+              <div id="autoOutboxList" class="outbox-list mt-8"></div>
+            </div>
+
+            <div class="card">
+              <h3>本机语音合成 (voxd)</h3>
+              <div class="form-grid mt-8">
+                <label>voxd 地址<input id="ttsBaseUrl" type="text" /></label>
+                <label>角色音色名<input id="ttsCharacter" type="text" placeholder="留空用默认音色" /></label>
+                <label>单次最大字数<input id="ttsMaxChars" type="number" min="20" max="500" /></label>
+                <label class="check-label align-end"><input type="checkbox" id="chkTtsEnabled" /> 启用语音合成</label>
+              </div>
+              <div class="row gap-8 mt-12">
+                <button class="btn btn-primary" id="btnSaveTtsCfg">保存语音配置</button>
+                <button class="btn btn-ghost" id="btnTestTts">试听一句</button>
+              </div>
+              <div id="ttsTestAudio" class="mt-8"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. 自由探索与 B 站 -->
+      <section class="tab-panel" id="tab-explore">
+        <div class="grid-2">
+          <div class="card">
+            <h3>🌐 多引擎免费联网搜索</h3>
+            <p class="muted">自动中英文路由（Bing RSS / DuckDuckGo Lite / Wikipedia），带 5 分钟缓存与 SSRF 护栏。</p>
+            <div class="row gap-8 mt-8">
+              <input id="webSearchQuery" class="flex-1" type="text" placeholder="输入关键词搜索互联网…" />
+              <select id="webSearchEngine">
+                <option value="auto">自动路由</option>
+                <option value="bing">Bing</option>
+                <option value="ddg">DuckDuckGo</option>
+                <option value="wikipedia">Wikipedia</option>
+              </select>
+              <button class="btn btn-primary" id="btnWebSearch">搜索</button>
+            </div>
+            <div id="webSearchResults" class="mem-list mt-8"><div class="muted">输入关键词开始探索，点击结果可直接阅读或带入对话舱。</div></div>
+          </div>
+
+          <div class="card">
+            <div class="row between">
+              <h3>📖 Ego 多步阅读 · 截图读图 · Spill 落盘</h3>
+              <span class="pill pill-muted" id="headlessBadge">无头渲染：检测中</span>
+            </div>
+            <div class="row wrap gap-8 mt-8">
+              <input id="webReadUrl" class="flex-1" type="text" placeholder="输入 https:// 网址阅读正文、Ego 多步深挖或 RSS 地址" />
+              <button class="btn btn-ghost btn-sm" id="btnReadPage">轻量读正文</button>
+              <button class="btn btn-primary btn-sm" id="btnEgoInteractive">Ego多步+截图</button>
+              <button class="btn btn-ghost btn-sm" id="btnReadRss">拉 RSS</button>
+            </div>
+            <div class="row wrap gap-12 mt-8">
+              <label class="check-label"><input type="checkbox" id="chkRenderJs" /> 普通JS渲染</label>
+              <label class="check-label"><input type="checkbox" id="chkFollowLink" /> Ego顺链深挖1篇</label>
+              <label class="check-label"><input type="checkbox" id="chkCaptureShot" checked /> 截取页面图</label>
+              <span class="pill pill-muted" id="spillBadge">落盘省Token：--</span>
+            </div>
+            <div id="rssPresetBar" class="row wrap gap-8 mt-8"></div>
+            <div class="row wrap gap-8 mt-8">
+              <button class="btn btn-ghost btn-sm" id="btnSendExploreToChat">带精炼卡片去聊</button>
+              <button class="btn btn-ghost btn-sm" id="btnSaveExploreToMem">记入共享记忆</button>
+              <button class="btn btn-ghost btn-sm hidden" id="btnVisionAnalyze">👁️ 视觉读这张截图</button>
+            </div>
+            <div id="exploreShotPreview" class="mt-8 hidden"></div>
+            <pre class="code-box mt-8" id="webReaderOutput">等待阅读…</pre>
+          </div>
+        </div>
+
+        <div class="grid-2 mt-12">
+          <div class="card">
+            <h3>📚 只读权威结构化源（免反爬 · 零营销噪声）</h3>
+            <p class="muted">直连开放 API：百科 / 预印本论文 / 学术被引图谱 / GitHub 仓库与发行版 / Bangumi 二次元条目。</p>
+            <div class="row wrap gap-8 mt-8">
+              <select id="authSourceSelect">
+                <option value="wikipedia">Wikipedia 百科</option>
+                <option value="arxiv">arXiv 论文</option>
+                <option value="openalex">OpenAlex 学术</option>
+                <option value="github">GitHub 仓库/Release</option>
+                <option value="bangumi">Bangumi 番组</option>
+              </select>
+              <input id="authQueryInput" class="flex-1" type="text" placeholder="输入主题，或 owner/repo 查 GitHub 最新版本" />
+              <button class="btn btn-primary" id="btnAuthSearch">查询</button>
+            </div>
+            <div id="authResults" class="mem-list mt-8"><div class="muted">选一个权威数据源直接查，结果信噪比远高于通用网页爬取。</div></div>
+          </div>
+
+          <div class="card">
+            <h3>✨ 「吃点好的」兴趣图谱与自主探索闭环</h3>
+            <p class="muted">挑 1 题 → 搜 3 条并过滤低质营销号 → 精读 1 篇落盘 → 生成 ≤200 字带出处卡片写入共享记忆。</p>
+            <div class="row wrap gap-8 mt-8">
+              <input id="interestTopicInput" class="flex-1" type="text" placeholder="给小鲸加一个好奇主题…" />
+              <select id="interestSourceSelect">
+                <option value="auto">自动</option>
+                <option value="wikipedia">Wikipedia</option>
+                <option value="arxiv">arXiv</option>
+                <option value="openalex">OpenAlex</option>
+                <option value="github">GitHub</option>
+                <option value="bangumi">Bangumi</option>
+                <option value="web">通用搜索</option>
+              </select>
+              <button class="btn btn-ghost btn-sm" id="btnAddInterest">+ 加入队列</button>
+            </div>
+            <div id="interestTopicList" class="mem-list mt-8"></div>
+            <div class="row wrap gap-8 mt-8">
+              <button class="btn btn-primary btn-sm" id="btnRunCuriosityFree">跑一轮探索闭环（免费提炼）</button>
+              <button class="btn btn-ghost btn-sm" id="btnRunCuriosityLlm">跑一轮探索闭环（模型精炼）</button>
+            </div>
+            <pre class="code-box mt-8" id="curiosityOutput">等待运行探索闭环…</pre>
+          </div>
+        </div>
+
+        <div class="card mt-12">
+          <div class="row between wrap gap-8">
+            <h3>📺 B 站只读浏览与检索（绝不自动评论/点赞/发动态）</h3>
+            <span class="pill pill-muted" id="biliStatusPill">只读模式</span>
+          </div>
+          <div class="row wrap gap-8 mt-8">
+            <input id="biliSearchInput" class="flex-1" type="text" placeholder="输入 B 站关键词搜视频，或贴入 BV 号 / 视频链接查详情" />
+            <button class="btn btn-primary" id="btnBiliSearch">搜视频</button>
+            <button class="btn btn-ghost" id="btnBiliVideo">查 BV 详情</button>
+            <button class="btn btn-ghost" id="btnBiliPopular">看热门榜</button>
+            <button class="btn btn-ghost" id="btnBiliDynamics">看自己动态</button>
+          </div>
+          <div id="biliResults" class="mem-list mt-8"><div class="muted">点「看热门榜」或输入关键词探索 B 站，选中视频可一键带入对话舱和小鲸聊。</div></div>
+        </div>
+      </section>
+
+      <!-- 7. 自我迭代（三层分级审批） -->
+      <section class="tab-panel" id="tab-evolution">
+        <div class="grid-2">
+          <div class="card">
+            <div class="row between wrap gap-8">
+              <h3>🧠 第一层：认知复盘与经验沉淀</h3>
+              <span class="pill pill-ok" id="evoModelPill">专用思考：Gemini 4 Neon Medium</span>
+            </div>
+            <p class="muted mt-4">经验笔记与兴趣权重自动沉淀；若小鲸觉得需要微调 <code>IDENTITY.md</code>，会生成 Diff 提案由你一键批准，绝不静默覆盖原件。</p>
+            <div class="row gap-8 mt-8">
+              <input id="evoReflectFocus" class="flex-1" type="text" placeholder="可选：指定本次复盘重点（如：最近群聊风格 / 检索准确度）" />
+              <button class="btn btn-primary" id="btnEvoReflect">一键深度复盘</button>
+              <button class="btn btn-ghost btn-sm" id="btnEvoRefresh">刷新</button>
+            </div>
+            <h4 class="mt-12">近期自动沉淀的自学习笔记</h4>
+            <pre id="evoLearningsBox" class="code-box mt-4" style="max-height:170px;overflow:auto;white-space:pre-wrap;">暂无复盘笔记，点击「一键深度复盘」开始第一次自我总结。</pre>
+          </div>
+
+          <div class="card">
+            <h3>🛠️ 第二层：沙盒自建技能箱</h3>
+            <p class="muted mt-4">让小鲸沉淀可复用的专用查表/整理技能，经静态安全扫描后由你一键启停；启用后在私聊、群聊和独立舱自动生效。</p>
+            <div class="row gap-8 mt-8">
+              <input id="evoSkillGoal" class="flex-1" type="text" placeholder="输入想让她学会的新技能（如：宝可梦双打配队查证流程）" />
+              <button class="btn btn-primary" id="btnEvoProposeSkill">让小鲸设计技能</button>
+            </div>
+            <div id="evoSkillsList" class="mem-list mt-8"><div class="muted">暂无自建技能。</div></div>
+          </div>
+        </div>
+
+        <div class="card mt-12">
+          <div class="row between wrap gap-8">
+            <h3>🚀 第三层：客户端代码自我升级（隔离沙盒验证 + 一键回滚）</h3>
+            <button class="btn btn-danger-ghost btn-sm" id="btnEvoRollback">↩️ 一键回滚最近一次升级</button>
+          </div>
+          <p class="muted mt-4">硬红线锁死：严禁修改 <code>guards.mjs</code> 隐私闸、本地密钥与项目外路径；每个升级包都在临时沙盒跑完语法检查 + 全部自动化测试，全绿后才允许批准合入。</p>
+          <div class="row wrap gap-8 mt-8">
+            <input id="evoCodeGoal" class="flex-1" type="text" placeholder="描述你想让小鲸升级的功能或修复的问题（例如：优化联网关键词清洗规则）" />
+            <input id="evoCodeFiles" style="width:260px" type="text" placeholder="目标文件（逗号分隔，默认 auto-grounding）" />
+            <button class="btn btn-primary" id="btnEvoProposeCode">生成并沙盒验证升级包</button>
+          </div>
+          <h4 class="mt-12">待审批与历史迭代提案（人格 Diff / 代码升级包）</h4>
+          <div id="evoProposalsList" class="mem-list mt-8"><div class="muted">暂无迭代提案。</div></div>
+        </div>
+      </section>
+
+      <!-- 8. 链路诊断与去DSH -->
+      <section class="tab-panel" id="tab-diagnostics">
+        <div class="card">
+          <div class="row between wrap gap-8">
+            <h3>去 DSH 独立运行体检看板</h3>
+            <span class="pill pill-ok" id="diagDetachScore">-- / --</span>
+          </div>
+          <div id="independenceList" class="check-list mt-8"></div>
+        </div>
+
+        <div class="card mt-12">
+          <div class="row between wrap gap-8">
+            <h3>全链路实时追踪账本 (SSE · 告别静默与盲400)</h3>
+            <div class="row gap-8">
+              <span class="pill pill-ok" id="sseStatusPill">SSE 连接中</span>
+              <select id="traceFilterChannel">
+                <option value="">全部通道</option>
+                <option value="direct">direct</option>
+                <option value="qq">qq</option>
+                <option value="autonomous">autonomous</option>
+                <option value="system">system</option>
+              </select>
+              <select id="traceFilterStage">
+                <option value="">全部阶段</option>
+                <option value="received">received</option>
+                <option value="filtered">filtered</option>
+                <option value="recall">recall</option>
+                <option value="llm_start">llm_start</option>
+                <option value="llm_ok">llm_ok</option>
+                <option value="llm_error">llm_error</option>
+                <option value="guard_blocked">guard_blocked</option>
+                <option value="sent">sent</option>
+                <option value="wake">wake</option>
+              </select>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshTraces">刷新</button>
+            </div>
+          </div>
+          <div id="traceList" class="trace-list mt-8"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+  <script src="/evolution.js"></script>
+</body>
+</html>
