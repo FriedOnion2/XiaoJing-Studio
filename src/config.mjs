@@ -244,6 +244,11 @@ export function createDefaultConfig(dataDir) {
       softWeightDailyBudget: 15,
       useLlmOnWake: false,
       autoBrowseOnWake: true,
+      autoBiliOnWake: true,
+      pushBiliToBiliDm: true,
+      pushToOwnerQQ: true,
+      maxDailyQqPush: 5,
+      minPushIntervalMinutes: 90,
     },
     explore: {
       enabled: true,

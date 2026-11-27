@@ -20,7 +20,7 @@
 | **四层认知连续记忆** | 共用 `continuity.sqlite`（WAL 并发安全）：**ACT-R 四维打分** + BGE-M3 异步向量补算 + 遗忘库高阈值唤起 + `supersedes` 双时间线替代 + 48h 暂存门控与睡眠期整合 + 滚动摘要 + 私域只读冷档案 `[[RECALL_ARCHIVE:]]`，群聊严格隔离 |
 | **多模型分级调度** | 默认走官方 Antigravity CLI（`agy`）零配置直连：日常对话用高性价比 `Gemini 4 Hydrogen Low`，深度自我迭代按需切 `Gemini 4 Neon Medium`，同时兼容任意 OpenAI 接口与本地模型 |
 | **先理解再多轮自主联网** | 不再拿口语原话盲搜：先由模型理解上下文意图，再自主发起最多 **12 轮 / 单轮 4 并行 / 累计 24 次**的联网搜索、网页正文抓取与 B 站只读检索，够用即停 |
-| **无人值守自主上网** | 内置好奇心闭环（09:00–23:00 每 75 分钟自动唤醒）：按兴趣图谱过滤营销号，自动探索权威源、落盘知识卡片并沉淀入共享记忆库 |
+| **无人值守自主上网与 B 站私信** | 内置好奇心闭环（09:00–23:00 定时自动唤醒）：自动探索权威源与 B 站热门/兴趣视频，落盘知识卡片并沉淀入共享记忆库；刷到喜欢的视频直接在 **B 站专属私信**分享给主人（硬锁唯一对象 + BV 去重 + 防刷屏） |
 | **三层安全自我迭代** | 认知复盘自动沉淀（L1） + 沙盒自建技能箱（L2） + 隔离沙盒跑全套单测的代码 Self-PR 与一键回滚（L3），隐私红线硬锁死 |
 | **全链路可观测** | 实时 SSE 追踪账本记录 `received → filtered → recall → llm → guard → sent` 每一步，彻底告别静默不回与黑盒报错 |
 
@@ -86,7 +86,7 @@ flowchart TB
 
 ---
 
-## 目录与模块全景（23 个核心源码模块）
+## 目录与模块全景（25 个核心源码模块）
 
 ```text
 XiaoJing-Studio/
@@ -105,12 +105,12 @@ XiaoJing-Studio/
 │   ├── auto-grounding.mjs       # 确定性目标（BV号 / 公网URL / B站热门）前置直取与去噪
 │   ├── proactive-search.mjs     # 模型自主多轮检索编排器（12轮/4并行/24次/去重/流式防泄漏）
 │   ├── web-explore.mjs          # SSRF 防护、Bing RSS/DDG/Wiki 免费搜索、正文与 RSS 解析
-│   ├── bili-explore.mjs         # B 站纯只读浏览（热门/搜索/BV详情/动态，严禁写操作与私信）
+│   ├── bili-explore.mjs         # B 站热门/搜索/BV详情浏览 + 仅限唯一绑定主人的安全私信发送
 │   ├── explore-cache.mjs        # Spill-to-Disk 落盘缓存（长文压缩为高密卡片，省 ≥75% token）
 │   ├── authority-sources.mjs    # 五大权威只读源（Wikipedia / arXiv / OpenAlex / GitHub / Bangumi）
 │   ├── ego-explorer.mjs         # 无头浏览器多步交互、截图多模态读图与 CAPTCHA 人机门禁
 │   ├── interest-loop.mjs        # 兴趣图谱（白名单/营销号黑名单）与好奇心探索闭环
-│   ├── autonomous.mjs           # 独立定时唤醒与无人值守自主上网循环
+│   ├── autonomous.mjs           # 独立定时唤醒、无人值守上网、B站逛视频与分流私信推送
 │   ├── qq-onebot.mjs            # SnowLuma OneBot v11 WS/HTTP 直连桥与分段自然发送
 │   ├── tts.mjs                  # 本地 voxd 语音合成客户端
 │   ├── trace.mjs                # 全链路结构化追踪账本（JSONL 持久化 + SSE 实时推送）
@@ -125,7 +125,7 @@ XiaoJing-Studio/
 │   ├── styles.css               # 深海暗色主题样式
 │   ├── xiaojing.png / .ico      # 自定义海洋鲸鱼多分辨率图标
 ├── tests/
-│   └── test-all.mjs             # 12 项全链路离线自动化测试（零网络、零费用、临时目录全隔离）
+│   └── test-all.mjs             # 17 项全链路离线自动化测试（零网络、零费用、临时目录全隔离）
 ├── package.json
 └── .gitignore
 ```
@@ -153,7 +153,7 @@ XiaoJing-Studio/
 - **五大权威只读源（`authority-sources.mjs`）**：直连 Wikipedia、arXiv、OpenAlex、GitHub（仓库与 Release）、Bangumi，天然屏蔽低质内容农场。
 - **Ego 多步交互 + 截图多模态 + 人机门禁（`ego-explorer.mjs`）**：支持无头浏览器滚动展开、顺链深挖 1 篇、CDP 截图并交给视觉模型解读；遇到 CAPTCHA 或登录墙立即停手并标记 `needsHuman: true`，**严禁绕过反爬/验证**。
 - **「吃点好的」兴趣图谱闭环（`interest-loop.mjs`）**：维护个人兴趣主题队列、权威白名单与营销号黑名单，每次探索自动输出结构化知识卡片至 `data/knowledge-cards.md` 并同步写入共享记忆库。
-- **无人值守自主上网（`autonomous.mjs`）**：服务启动后自动开启定时唤醒（默认 **09:00–23:00，每 75 分钟**），主人不在时也能按兴趣图谱自动上网看世界、沉淀记忆，并在主动收件箱留下简短笔记（支持零对话模型 Token 模式）。
+- **无人值守自主上网与 B 站私信分享（`autonomous.mjs` + `bili-explore.mjs`）**：服务启动后自动开启定时唤醒（本地时间 **09:00–23:00**），主人不在时自动探索权威源与 B 站热门/兴趣视频并落盘记忆；刷到真正有意思的 B 站视频时，经隐私硬闸与去 `**` 清洗后直接走 **B 站专属私信**（硬锁 `bili.config.json` 唯一绑定对象，严禁评论/点赞/发动态/骚扰陌生人，内置 BV 去重与每日上限/冷却防刷屏）分享给主人。
 
 ### 3. 三层分级审批自我迭代（Self-Evolution）
 
@@ -197,7 +197,7 @@ XiaoJing-Studio/
 git clone https://github.com/FriedOnion2/XiaoJing-Studio.git
 cd XiaoJing-Studio
 
-# 2. 运行全链路离线自动化测试（12/12 项，零网络、零费用、全临时目录隔离）
+# 2. 运行全链路离线自动化测试（17/17 项，零网络、零费用、全临时目录隔离）
 node tests/test-all.mjs
 
 # 3. 启动本地控制服务（默认监听 http://127.0.0.1:3210）
@@ -216,9 +216,9 @@ node src/server.mjs
 
 ---
 
-## 自动化测试覆盖（16/16）
+## 自动化测试覆盖（17/17）
 
-运行 `node tests/test-all.mjs` 将在完全隔离的临时目录中验证全部 16 项核心链路（零真实网络、零外部文件副作用）：
+运行 `node tests/test-all.mjs` 将在完全隔离的临时目录中验证全部 17 项核心链路（零真实网络、零外部文件副作用）：
 
 1. QQ 群聊真实 OneBot `at` 段放行与纯文本假 `@` 拦截
 2. 出站隐私硬闸（真名 / 盘符路径 / API 密钥）与去 `**` / 固定回执清洗
@@ -236,3 +236,4 @@ node src/server.mjs
 14. ACT-R 四维打分、BGE-M3 向量异步写入与补算、封存记忆高阈值唤起与 `supersedes` 双时间线替代
 15. 48 小时重要性门控暂存、按域睡眠整合、短期滚动摘要与跨通道主人便签跨重启持久化
 16. 临时 SQLite 只读语义画像投影、FTS5/LIKE 冷档案检索、`[[RECALL_ARCHIVE:]]` 流式防泄漏与群聊硬禁止
+17. 自主唤醒逛 B 站看视频详情并在 B 站专属私信分享（含 BV 去重与 90 分钟冷却防刷屏）

@@ -6,10 +6,12 @@
  *   2. 凭据可选只读复用 `~/.dsh/surfcore/bili/credentials.json`，绝不写日志、绝不回显明文；
  *   3. 绝不读取任何私信文件（dm-*.json）或私信接口。
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { decodeHtmlText } from './web-explore.mjs';
+import { findOutboundLeaks, normalizeHumanReply } from './guards.mjs';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -28,6 +30,8 @@ export function loadBiliAccountReadOnly(home = os.homedir()) {
   const cred = readJsonSafe(path.join(base, 'bili', 'credentials.json'));
   const mid = String(cfg?.self?.mid ?? '').trim();
   const name = String(cfg?.self?.name ?? '').trim();
+  const ownerMid = String(cfg?.owner?.mid ?? '').trim();
+  const ownerName = String(cfg?.owner?.name ?? '').trim();
   const cookie = [
     cred.sessdata ? `SESSDATA=${cred.sessdata}` : '',
     cred.bili_jct ? `bili_jct=${cred.bili_jct}` : '',
@@ -36,6 +40,9 @@ export function loadBiliAccountReadOnly(home = os.homedir()) {
   return {
     mid,
     name,
+    ownerMid,
+    ownerName,
+    csrf: String(cred.bili_jct || '').trim(),
     hasCredentials: Boolean(cred.sessdata && cred.bili_jct && cred.buvid3),
     headers: {
       'user-agent': UA,
@@ -67,9 +74,12 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
   function status() {
     const acc = loadBiliAccountReadOnly(home);
     return {
-      readOnly: true,
+      readOnly: false,
+      dmOwnerOnly: Boolean(acc.ownerMid),
       accountName: acc.name || '',
+      ownerName: acc.ownerName || '',
       hasMid: Boolean(acc.mid),
+      hasOwnerMid: Boolean(acc.ownerMid),
       hasCredentials: acc.hasCredentials,
     };
   }
@@ -159,5 +169,64 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     return { ok: true, count: items.length, items };
   }
 
-  return { status, fetchPopular, searchVideos, fetchVideoDetail, fetchMyDynamics };
+  // 严格仅允许向 bili.config.json 中唯一绑定的 owner.mid 发送 B 站私信，绝不发给陌生人，绝不评论/点赞/发动态
+  async function sendOwnerDm(text, { protectedIds = [], protectedNames = [], correlationId = '' } = {}) {
+    const acc = loadBiliAccountReadOnly(home);
+    if (!acc.hasCredentials || !acc.csrf || !acc.mid) {
+      throw new Error('缺少本地 B 站登录凭据或 self.mid，无法发送 B 站私信');
+    }
+    if (!/^\d{4,20}$/.test(acc.ownerMid)) {
+      throw new Error('未在 bili.config.json 中配置有效的专属收信人 owner.mid');
+    }
+    const clean = normalizeHumanReply(text).slice(0, 500);
+    if (!clean) return { ok: false, reason: 'empty_after_normalize' };
+
+    const leaks = findOutboundLeaks(clean, {
+      isPublicOrGroup: true,
+      protectedIds: [...protectedIds, acc.ownerMid],
+      protectedNames,
+    });
+    if (leaks.length > 0) {
+      traceHub?.record({
+        correlationId,
+        channel: 'autonomous',
+        stage: 'guard_blocked',
+        level: 'warn',
+        summary: `B 站私信安全闸拦截（${leaks.map((l) => l.label).join('、')}），未发送`,
+      });
+      return { ok: false, reason: 'guard_blocked', leaks };
+    }
+
+    const body = new URLSearchParams();
+    body.set('msg[sender_uid]', acc.mid);
+    body.set('msg[receiver_id]', acc.ownerMid);
+    body.set('msg[receiver_type]', '1');
+    body.set('msg[msg_type]', '1');
+    body.set('msg[msg_status]', '0');
+    body.set('msg[timestamp]', String(Math.floor(Date.now() / 1000)));
+    body.set('msg[dev_id]', `WEB-${crypto.randomUUID().toUpperCase()}`);
+    body.set('msg[content]', JSON.stringify({ content: clean }));
+    body.set('csrf', acc.csrf);
+
+    const res = await fetchImpl('https://api.vc.bilibili.com/web_im/v1/web_im/send_msg', {
+      method: 'POST',
+      headers: { ...acc.headers, 'content-type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: AbortSignal.timeout(10000),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok || j?.code !== 0) {
+      throw new Error(`B 站私信发送失败 (HTTP ${res.status}, code=${j?.code ?? 'unknown'} ${j?.message || ''})`);
+    }
+    traceHub?.record({
+      correlationId,
+      channel: 'autonomous',
+      stage: 'sent',
+      summary: `小鲸已在 B 站向专属对象私信分享（${clean.length}字）`,
+      meta: { platform: 'bilibili_dm', chars: clean.length, msgKey: j?.data?.msg_key || '' },
+    });
+    return { ok: true, msgKey: j?.data?.msg_key || '', chars: clean.length };
+  }
+
+  return { status, fetchPopular, searchVideos, fetchVideoDetail, fetchMyDynamics, sendOwnerDm };
 }

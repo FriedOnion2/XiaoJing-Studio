@@ -130,7 +130,7 @@ export function createXiaoJingApp({
     traceHub,
   });
   const autonomousLoop = createAutonomousLoop({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, traceHub,
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, qqService, traceHub,
   });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,

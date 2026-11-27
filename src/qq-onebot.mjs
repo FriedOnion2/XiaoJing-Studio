@@ -514,5 +514,46 @@ export function createQqOneBotService({
     return { ok: true, messageId: j?.data?.message_id ?? null };
   }
 
-  return { start, stop, status, handleOneBotEvent, launchSnowLuma, sendPrivateTest };
+  async function sendOwnerMessage(text, { correlationId = '' } = {}) {
+    const cfg = configStore.load();
+    const target = String(cfg.qq?.ownerQQ || '').trim();
+    if (!/^\d{5,15}$/.test(target)) throw new Error('未配置有效的老爹 QQ 号');
+    const clean = normalizeHumanReply(text);
+    if (!clean) return { ok: false, reason: 'empty_after_normalize' };
+    const leaks = findOutboundLeaks(clean, {
+      isPublicOrGroup: false,
+      protectedIds: [],
+      protectedNames: [],
+    });
+    if (leaks.length > 0) {
+      stats.blockedByGuard += 1;
+      traceHub.record({
+        correlationId,
+        channel: 'qq',
+        stage: 'guard_blocked',
+        level: 'warn',
+        summary: `主动私聊安全闸拦截（${leaks.map((l) => l.label).join('、')}）`,
+      });
+      return { ok: false, reason: 'guard_blocked' };
+    }
+    const segments = cfg.qq?.splitLongReplies !== false
+      ? splitMessageBySentences(clean, cfg.qq?.maxSingleMessageChars || 450)
+      : [clean];
+    for (let i = 0; i < segments.length; i += 1) {
+      await callOneBotHttp('send_private_msg', { user_id: Number(target), message: segments[i] });
+      if (i + 1 < segments.length) await new Promise((r) => setTimeout(r, 350));
+    }
+    const convKey = `private:${target}`;
+    pushHistory(convKey, 'assistant', clean);
+    traceHub.record({
+      correlationId,
+      channel: 'qq',
+      stage: 'sent',
+      summary: `小鲸主动给老爹发了 ${segments.length} 段 QQ 私信（${clean.length}字）`,
+      meta: { convKey, segments: segments.length, chars: clean.length, proactive: true },
+    });
+    return { ok: true, segments: segments.length, chars: clean.length };
+  }
+
+  return { start, stop, status, handleOneBotEvent, launchSnowLuma, sendPrivateTest, sendOwnerMessage };
 }

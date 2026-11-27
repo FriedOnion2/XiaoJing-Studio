@@ -35,12 +35,84 @@ function readHeadOrTail(filePath, maxChars = 6000, tail = true) {
   }
 }
 
-export function createAutonomousLoop({ configStore, personaEngine, memoryEngine, memoryLifecycle = null, memoryVault = null, llmEngine, interestLoop = null, traceHub }) {
+export function createAutonomousLoop({
+  configStore,
+  personaEngine,
+  memoryEngine,
+  memoryLifecycle = null,
+  memoryVault = null,
+  llmEngine,
+  interestLoop = null,
+  biliExplorer = null,
+  qqService = null,
+  traceHub,
+}) {
   let timer = null;
   let running = false;
   let lastWakeAt = null;
   let lastResult = null;
   const outboxFile = path.join(configStore.dataDir, 'proactive-outbox.json');
+  const biliSeenFile = path.join(configStore.dataDir, 'autonomous-bili-seen.json');
+
+  function readBiliSeen() {
+    try {
+      const data = JSON.parse(fs.readFileSync(biliSeenFile, 'utf8'));
+      return {
+        seenBvids: Array.isArray(data?.seenBvids) ? data.seenBvids : [],
+        pushes: Array.isArray(data?.pushes) ? data.pushes : [],
+      };
+    } catch {
+      return { seenBvids: [], pushes: [] };
+    }
+  }
+
+  function writeBiliSeen(state) {
+    atomicWriteFile(biliSeenFile, `${JSON.stringify({
+      seenBvids: (state.seenBvids || []).slice(-100),
+      pushes: (state.pushes || []).slice(-40),
+    }, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  async function browseBiliCandidates(corrId) {
+    if (!biliExplorer) return [];
+    const seenSet = new Set(readBiliSeen().seenBvids);
+    const pool = [];
+    try {
+      const pop = await biliExplorer.fetchPopular({ pn: 1, ps: 12 });
+      for (const v of (pop.items || [])) {
+        if (v?.bvid && !seenSet.has(v.bvid)) pool.push(v);
+      }
+    } catch {}
+    try {
+      const topics = interestLoop?.loadGraph?.()?.topics || [];
+      const kw = topics[Math.floor(Math.random() * Math.max(1, Math.min(4, topics.length)))]?.topic || '';
+      if (kw) {
+        const sr = await biliExplorer.searchVideos({ keyword: kw.slice(0, 24) });
+        for (const v of (sr.items || []).slice(0, 4)) {
+          if (v?.bvid && !seenSet.has(v.bvid) && !pool.some((x) => x.bvid === v.bvid)) pool.unshift(v);
+        }
+      }
+    } catch {}
+
+    const detailed = [];
+    for (const item of pool.slice(0, 2)) {
+      try {
+        const d = await biliExplorer.fetchVideoDetail(item.bvid);
+        if (d?.video) detailed.push(d.video);
+      } catch {
+        detailed.push(item);
+      }
+    }
+    if (detailed.length) {
+      traceHub.record({
+        correlationId: corrId,
+        channel: 'autonomous',
+        stage: 'info',
+        summary: `自主逛 B 站看了 ${detailed.length} 个视频：${detailed.map((v) => `《${String(v.title || '').slice(0, 22)}》(${v.bvid})`).join('、')}`,
+      });
+    }
+    return detailed;
+  }
 
   function readOutbox() {
     try {
@@ -65,7 +137,7 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
     return { autoDir, wakeCard, nowTail, dailyBrowse, today };
   }
 
-  async function runWakeOnce({ withLlm = null, withBrowse = null, fromTimer = false, consolidate = false } = {}) {
+  async function runWakeOnce({ withLlm = null, withBrowse = null, withBili = null, forcePush = false, fromTimer = false, consolidate = false } = {}) {
     const cfg = configStore.load();
     const corrId = traceHub.newCorrelationId('auto');
     const local = inspectLocalState();
@@ -83,6 +155,9 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
     const shouldBrowse = withBrowse !== null
       ? Boolean(withBrowse)
       : Boolean(fromTimer && cfg.autonomous?.autoBrowseOnWake !== false && cfg.explore?.enabled !== false);
+    const shouldBili = withBili !== null
+      ? Boolean(withBili)
+      : Boolean((fromTimer || useLlm) && cfg.autonomous?.autoBiliOnWake !== false && cfg.explore?.enabled !== false);
 
     let browseResult = null;
     if (shouldBrowse && interestLoop?.runCuriosityCycle) {
@@ -107,6 +182,8 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
         });
       }
     }
+
+    const biliVideos = shouldBili ? await browseBiliCandidates(corrId) : [];
 
     async function finishWake(result) {
       if (memoryLifecycle && (fromTimer || consolidate || memoryLifecycle.status().stagingCount > 0)) {
@@ -138,8 +215,16 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
       });
     }
 
+    const biliBlock = biliVideos.length
+      ? `【刚才自己在 B 站刷到并点开看的真实视频】\n${biliVideos.map((v, i) => (
+        `${i + 1}. 《${v.title}》（UP:${v.author || '未知'} · 播放 ${v.play || 0} · ${v.bvid}）\n`
+        + `   链接：${v.url || `https://www.bilibili.com/video/${v.bvid}`}\n`
+        + `   简介：${String(v.desc || '无').slice(0, 220)}`
+      )).join('\n')}`
+      : '';
+
     const recalled = await memoryEngine.recall({
-      query: local.wakeCard.slice(0, 200) || '最近在做什么',
+      query: biliVideos[0]?.title || local.wakeCard.slice(0, 200) || '最近在做什么',
       viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] },
       maxChars: 1400,
     });
@@ -147,34 +232,117 @@ export function createAutonomousLoop({ configStore, personaEngine, memoryEngine,
       channel: 'autonomous',
       memoryBlock: recalled.text,
       extraContext: [
-        local.wakeCard ? `【交接卡 WAKE-CARD】\n${local.wakeCard.slice(0, 1800)}` : '',
-        local.dailyBrowse ? `【今日上网日报】\n${local.dailyBrowse.slice(0, 1000)}` : '',
-        browseResult?.ok ? `【刚才自主上网刚看到的新内容】\n主题：${browseResult.topic}\n标题：${browseResult.picked?.title || ''}\n摘录：${String(browseResult.cardText || '').slice(0, 800)}` : '',
+        biliBlock,
+        local.wakeCard ? `【交接卡 WAKE-CARD】\n${local.wakeCard.slice(0, 1400)}` : '',
+        local.dailyBrowse ? `【今日上网日报】\n${local.dailyBrowse.slice(0, 800)}` : '',
+        browseResult?.ok ? `【刚才自主上网刚看到的新内容】\n主题：${browseResult.topic}\n标题：${browseResult.picked?.title || ''}\n摘录：${String(browseResult.cardText || '').slice(0, 700)}` : '',
       ].filter(Boolean).join('\n\n'),
     });
+
+    const wakeUserMsg = biliVideos.length
+      ? '你刚自己去 B 站逛了一圈，点开看了上面那几个真实视频。请凭你自己的真实兴趣和老爹平时的口味判断：如果里面有真的让你觉得挺有意思、想分享给老爹看的视频，就直接像平时在 B 站私信里一样自然跟老爹发一条消息聊聊（顺手带上视频标题、UP主或 BV 号/链接，纯文本自然聊，绝不用 ** 或报告腔，也绝不在 B 站提真实姓名、QQ号或本机路径）；如果这轮刷到的都很一般、没什么想分享的，就只回复「无须打扰」四个字。'
+      : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话像平时私聊一样自然简短地说清楚，不要用 ** 或报告腔。';
 
     const llmRes = await llmEngine.chat({
       channel: 'autonomous',
       system: promptPack.prompt,
-      messages: [{
-        role: 'user',
-        content: '这是一次独立自主唤醒。按 IDENTITY.md 第三条判据判断：此刻有没有真正值得向老爹汇报的结果或需要他拍板的事？没有就简短说「无须打扰」并说明当前状态；有的话写清事实、证据来源等级（一手/转述）和建议重要性权重（1-5）。',
-      }],
+      messages: [{ role: 'user', content: wakeUserMsg }],
       stream: false,
       correlationId: corrId,
     });
 
+    const replyText = String(llmRes.text || '').trim();
+    const wantsSilence = !replyText || /^无[须需]打扰/.test(replyText);
+
+    // 记录已看过的 B 站 BV 号，避免下次重复推同一个视频
+    const seenState = readBiliSeen();
+    for (const v of biliVideos) {
+      if (v?.bvid && !seenState.seenBvids.includes(v.bvid)) seenState.seenBvids.push(v.bvid);
+    }
+
+    // 分流发送：逛 B 站看的视频走「B 站专属私信」，其余非 B 站发现才按配置走 QQ 私信（均带每日上限与冷却防刷屏）
+    let biliDmPushed = false;
+    let qqPushed = false;
+    let pushSkipReason = '';
+    const isBiliShare = biliVideos.length > 0;
+    const canSendBiliDm = isBiliShare && cfg.autonomous?.pushBiliToBiliDm !== false && Boolean(biliExplorer?.sendOwnerDm);
+    const canSendQq = !isBiliShare && cfg.autonomous?.pushToOwnerQQ !== false && Boolean(cfg.qq?.ownerQQ) && Boolean(qqService?.sendOwnerMessage);
+
+    if (!wantsSilence && (canSendBiliDm || canSendQq)) {
+      const todayKey = local.today;
+      const maxDaily = Math.max(1, Math.min(20, Number(cfg.autonomous?.maxDailyQqPush) || 5));
+      const minGapMs = Math.max(10, Number(cfg.autonomous?.minPushIntervalMinutes) || 90) * 60 * 1000;
+      const todayPushes = seenState.pushes.filter((p) => String(p.day || '') === todayKey);
+      const lastPushMs = seenState.pushes.length ? Date.parse(seenState.pushes[seenState.pushes.length - 1].at || 0) : 0;
+      if (!forcePush && todayPushes.length >= maxDaily) {
+        pushSkipReason = `今日主动私信已达上限(${maxDaily})`;
+      } else if (!forcePush && lastPushMs && (Date.now() - lastPushMs) < minGapMs) {
+        pushSkipReason = '距上次主动私信间隔过短';
+      } else if (canSendBiliDm) {
+        try {
+          const sent = await biliExplorer.sendOwnerDm(replyText, {
+            protectedIds: [...(cfg.qq?.protectedIds || []), ...(cfg.qq?.ownerQQ ? [cfg.qq.ownerQQ] : [])],
+            protectedNames: cfg.qq?.protectedNames || [],
+            correlationId: corrId,
+          });
+          if (sent?.ok) {
+            biliDmPushed = true;
+            seenState.pushes.push({ at: lastWakeAt, day: todayKey, channel: 'bilibili_dm', bvid: biliVideos[0]?.bvid || '' });
+            try {
+              memoryEngine.addMemory({
+                title: '逛 B 站并在 B 站私信分享给老爹',
+                content: replyText.slice(0, 420),
+                scopeKey: 'pet',
+                importance: 0.65,
+                tags: ['autonomous', 'bilibili', 'bili_dm'],
+              });
+            } catch {}
+          } else {
+            pushSkipReason = sent?.reason || 'bili_dm_skipped';
+          }
+        } catch (err) {
+          pushSkipReason = String(err?.message || err).slice(0, 120);
+          traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', level: 'warn', summary: `B 站主动私信失败：${pushSkipReason}` });
+        }
+      } else if (canSendQq) {
+        try {
+          const sent = await qqService.sendOwnerMessage(replyText, { correlationId: corrId });
+          if (sent?.ok) {
+            qqPushed = true;
+            seenState.pushes.push({ at: lastWakeAt, day: todayKey, channel: 'qq_private', bvid: '' });
+            try {
+              memoryEngine.addMemory({
+                title: '自主唤醒私信老爹',
+                content: replyText.slice(0, 420),
+                scopeKey: 'pet',
+                importance: 0.65,
+                tags: ['autonomous'],
+              });
+            } catch {}
+          }
+        } catch (err) {
+          pushSkipReason = String(err?.message || err).slice(0, 120);
+          traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', level: 'warn', summary: `QQ 主动私信失败：${pushSkipReason}` });
+        }
+      }
+    }
+    writeBiliSeen(seenState);
+
     const entry = {
       id: corrId,
       at: lastWakeAt,
-      text: llmRes.text,
+      text: replyText,
       model: llmRes.model,
-      read: false,
+      read: biliDmPushed || qqPushed,
+      biliDmPushed,
+      qqPushed,
+      pushSkipReason,
+      biliBvids: biliVideos.map((v) => v.bvid).filter(Boolean),
     };
     const box = readOutbox();
     box.push(entry);
     writeOutbox(box);
-    return finishWake({ at: lastWakeAt, mode: 'llm_wake', entry });
+    return finishWake({ at: lastWakeAt, mode: 'llm_wake', entry, biliDmPushed, qqPushed, biliCount: biliVideos.length });
   }
 
   function start() {

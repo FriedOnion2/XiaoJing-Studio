@@ -38,6 +38,7 @@ import {
 import { assertAllowedCodeTarget, scanCodeSafety } from '../src/evolution-guard.mjs';
 import { createSelfSkillsStore } from '../src/self-skills.mjs';
 import { createSelfEvolutionEngine } from '../src/self-evolution.mjs';
+import { createAutonomousLoop } from '../src/autonomous.mjs';
 
 const results = [];
 async function test(name, fn) {
@@ -901,6 +902,64 @@ await test('vault: 临时 SQLite 只读画像、FTS/LIKE、逐字流式指令与
       assert.equal(out.result.text, streamed);
     }
     assert.deepEqual(fs.readFileSync(file), before);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+await test('autonomous: 自主逛 B 站看视频详情并在 B 站私信老爹（含去重、防刷屏与专属对象锁）', async () => {
+  const tmp = makeTempDir();
+  try {
+    const cfg = testConfig(tmp);
+    cfg.save({
+      qq: { ownerQQ: '1000012345' },
+      autonomous: { enabled: true, useLlmOnWake: true, autoBiliOnWake: true, pushBiliToBiliDm: true, pushToOwnerQQ: true, maxDailyQqPush: 5, minPushIntervalMinutes: 90 },
+    });
+    const traceHub = createTraceHub({ dataDir: tmp });
+    const mem = createMemoryEngine(cfg, { fetchImpl: async () => { throw new Error('offline'); } });
+    const persona = createPersonaEngine(cfg);
+    const sentBiliDms = [];
+    const sentQqMsgs = [];
+    const fakeBili = {
+      fetchPopular: async () => ({
+        items: [{ bvid: 'BV1AbCdEfGh1', title: '深海蓝鲸实拍纪录片', author: '海洋探索局', play: 88000, url: 'https://www.bilibili.com/video/BV1AbCdEfGh1' }],
+      }),
+      searchVideos: async () => ({ items: [] }),
+      fetchVideoDetail: async (bvid) => ({
+        video: { bvid, title: '深海蓝鲸实拍纪录片', author: '海洋探索局', play: 88000, desc: '拍到蓝鲸群迁徙震撼画面', url: `https://www.bilibili.com/video/${bvid}` },
+      }),
+      sendOwnerDm: async (text) => { sentBiliDms.push(text); return { ok: true, msgKey: 'mk-1', chars: text.length }; },
+    };
+    const fakeQq = {
+      sendOwnerMessage: async (text) => { sentQqMsgs.push(text); return { ok: true, segments: 1, chars: text.length }; },
+    };
+    let llmCalls = 0;
+    const fakeLlm = {
+      chat: async ({ system }) => {
+        llmCalls += 1;
+        if (llmCalls === 1) {
+          assert.ok(system.includes('BV1AbCdEfGh1') && system.includes('深海蓝鲸实拍纪录片'));
+        } else {
+          assert.ok(!system.includes('BV1AbCdEfGh1'), '已看过的视频不应重复塞入下一轮');
+        }
+        return { text: '老爹，刚在B站刷到一个蓝鲸迁徙实拍视频（BV1AbCdEfGh1），画面超级震撼，你有空可以看看呀！', model: 'gemini-4-hydrogen-low' };
+      },
+    };
+    const loop = createAutonomousLoop({
+      configStore: cfg, personaEngine: persona, memoryEngine: mem, llmEngine: fakeLlm, biliExplorer: fakeBili, qqService: fakeQq, traceHub,
+    });
+    const r1 = await loop.runWakeOnce({ withLlm: true, withBrowse: false, withBili: true });
+    assert.equal(r1.biliDmPushed, true);
+    assert.equal(r1.qqPushed, false, '逛 B 站视频应走 B 站私信而不是 QQ');
+    assert.equal(r1.biliCount, 1);
+    assert.equal(sentBiliDms.length, 1);
+    assert.equal(sentQqMsgs.length, 0);
+    assert.ok(sentBiliDms[0].includes('BV1AbCdEfGh1'));
+
+    // 第二轮再唤醒：已看过的 BV1AbCdEfGh1 不应重复推荐，且 90 分钟冷却期内不会刷屏
+    const r2 = await loop.runWakeOnce({ withLlm: true, withBrowse: false, withBili: true });
+    assert.equal(r2.biliCount, 0);
+    assert.equal(r2.biliDmPushed, false);
+    assert.equal(r2.qqPushed, false);
+    assert.equal(sentBiliDms.length, 1);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
