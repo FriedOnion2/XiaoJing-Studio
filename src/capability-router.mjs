@@ -75,20 +75,24 @@ export function resolveRoleTarget(configStore, role = 'chat', { overrideProvider
 
   if (role === 'evolution') {
     const evo = cfg.evolution || {};
+    if (evo.mode === 'inherit') {
+      return { ...resolveChatDefault(configStore, cfg), mode: 'inherit' };
+    }
     if (evo.mode === 'external' && evo.baseURL && evo.model) {
       const key = configStore.getSecret('role:evolution', evo.apiKeyEnv || '');
       return { ...buildExternalTarget({ id: 'role:evolution', name: '迭代专用外部 API', slot: evo, apiKey: key }), mode: 'external' };
     }
     const providers = cfg.llm?.providers || [];
-    const evoModel = String(evo.model || 'gemini-4-hydrogen-xhigh').trim();
+    const evoModel = String(evo.model || '').trim();
     const byId = evo.providerId ? findProvider(cfg, evo.providerId) : null;
-    const byModel = providers.find((p) => p.model === evoModel);
-    const chosen = (byId && (!evoModel || byId.model === evoModel || evo.mode === 'provider')) ? byId : (byModel || byId);
+    const byModel = evoModel ? providers.find((p) => p.model === evoModel) : null;
+    const chosen = byId || byModel;
     if (chosen) {
       const key = configStore.getSecret(`provider:${chosen.id}`, chosen.apiKeyEnv || '');
       return {
         provider: {
           ...chosen,
+          ...(evoModel ? { model: evoModel } : {}),
           protocol: normalizeProtocol(chosen.protocol || chosen.transport, chosen.baseURL),
           ...(evo.temperature != null ? { temperature: Number(evo.temperature) } : {}),
           ...(evo.maxTokens != null ? { maxTokens: Number(evo.maxTokens) } : {}),

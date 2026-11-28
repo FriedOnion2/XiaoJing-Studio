@@ -239,7 +239,7 @@ export function probeAgyModels(provider, { spawnImpl = spawn } = {}) {
         bin,
         modelCount: lines.length,
         configuredModelFound: found,
-        sampleModels: lines.slice(0, 12),
+        sampleModels: lines.slice(0, 60),
       });
     });
   });

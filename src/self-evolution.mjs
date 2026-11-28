@@ -60,7 +60,7 @@ export function createSelfEvolutionEngine({
   async function runCognitiveReflection({ focus = '', useLlm = true } = {}) {
     const diag = collectRecentDiagnostics();
     const graph = interestLoop?.loadGraph?.() || { topics: [], denylist: [] };
-    const { providerId } = resolveEvolutionProviderId();
+    const { providerId: _ignore } = resolveEvolutionProviderId();
 
     let parsed;
     if (useLlm) {
@@ -83,7 +83,6 @@ export function createSelfEvolutionEngine({
       const res = await llmEngine.chat({
         channel: 'autonomous',
         role: 'evolution',
-        providerId,
         system: '你是严谨、克制且真诚的自我复盘助手，严格按要求的 JSON 格式返回，绝不编造不存在的报错。',
         messages: [{ role: 'user', content: prompt }],
         stream: false,
@@ -176,11 +175,9 @@ export function createSelfEvolutionEngine({
   async function proposeSkillFromGoal({ goal }) {
     const cleanGoal = String(goal || '').trim();
     if (cleanGoal.length < 4) throw new Error('请先输入想让小鲸学会的技能目标');
-    const { providerId } = resolveEvolutionProviderId();
     const res = await llmEngine.chat({
       channel: 'autonomous',
       role: 'evolution',
-      providerId,
       system: '你是小鲸的技能设计师，只能设计纯提示词与只读检索策略技能，绝不包含系统命令或删文件操作。只输出 JSON。',
       messages: [{
         role: 'user',
@@ -210,12 +207,10 @@ export function createSelfEvolutionEngine({
         return `=== FILE: ${norm} ===\n${content.slice(0, 6000)}`;
       }).join('\n\n');
       const diag = collectRecentDiagnostics(10);
-      const { providerId } = resolveEvolutionProviderId();
 
       const res = await llmEngine.chat({
         channel: 'autonomous',
         role: 'evolution',
-        providerId,
         system: '你是小鲸客户端的自我升级工程师。禁止触碰 guards.mjs/密钥/IDENTITY.md。请只做最小精准修改，严格输出 JSON。',
         messages: [{
           role: 'user',

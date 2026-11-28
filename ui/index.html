@@ -547,15 +547,28 @@
           <div class="card">
             <div class="row between wrap gap-8">
               <h3>🧠 第一层：认知复盘与经验沉淀</h3>
-              <div class="row gap-8" style="align-items:center;">
-                <span class="pill pill-ok" id="evoModelPill">专用思考：gemini-4-hydrogen-xhigh</span>
-                <select id="evoModelSelect" title="切换自我迭代专用模型">
-                  <option value="antigravity-hydrogen-xhigh|gemini-4-hydrogen-xhigh">氢 · 极高 (Hydrogen XHigh)</option>
-                  <option value="antigravity-neon-medium|gemini-4-neon-medium">氖 · 中 (Neon Medium)</option>
-                  <option value="antigravity-neon-low|gemini-4-neon-low">氖 · 低 (Neon Low)</option>
-                  <option value="antigravity-hydrogen-low|gemini-4-hydrogen-low">氢 · 低 (Hydrogen Low)</option>
-                </select>
-              </div>
+              <span class="pill pill-ok" id="evoModelPill">专用思考：--</span>
+            </div>
+            <div class="row wrap gap-8 mt-8" style="align-items:center;">
+              <select id="evoModeSelect" title="迭代接入方式">
+                <option value="provider">绑定通道 + 自由选模型</option>
+                <option value="external">外部独立 API</option>
+                <option value="inherit">跟随日常对话模型</option>
+              </select>
+              <select id="evoProviderSelect" title="选择模型通道"></select>
+              <select id="evoProtocolSelect" class="hidden" title="外部协议">
+                <option value="openai-chat">openai-chat</option>
+                <option value="gemini-native">gemini-native</option>
+                <option value="anthropic">anthropic</option>
+              </select>
+              <input id="evoModelInput" list="evoModelDatalist" type="text" placeholder="自由输入或点选任意模型名" style="min-width:180px;flex:1;" />
+              <datalist id="evoModelDatalist"></datalist>
+              <button class="btn btn-ghost btn-sm" id="btnEvoProbeModels" type="button">拉取模型</button>
+              <button class="btn btn-primary btn-sm" id="btnEvoSaveModel" type="button">应用模型</button>
+            </div>
+            <div class="row wrap gap-8 mt-8 hidden" id="evoExternalFields">
+              <input id="evoBaseUrlInput" type="text" class="flex-1" placeholder="外部 Base URL（如 https://api.deepseek.com/v1）" />
+              <input id="evoApiKeyInput" type="password" style="width:200px;" placeholder="独立 API Key（留空不变）" />
             </div>
             <p class="muted mt-4">经验笔记与兴趣权重自动沉淀；若小鲸觉得需要微调 <code>IDENTITY.md</code>，会生成 Diff 提案由你一键批准，绝不静默覆盖原件。</p>
             <div class="row gap-8 mt-8">

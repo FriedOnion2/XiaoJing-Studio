@@ -91,29 +91,47 @@
     }).join('');
   }
 
+  function syncEvoModeVisibility(mode) {
+    $('evoProviderSelect')?.classList.toggle('hidden', mode !== 'provider');
+    $('evoProtocolSelect')?.classList.toggle('hidden', mode !== 'external');
+    $('evoExternalFields')?.classList.toggle('hidden', mode !== 'external');
+    if ($('evoModelInput')) $('evoModelInput').disabled = mode === 'inherit';
+    if ($('btnEvoProbeModels')) $('btnEvoProbeModels').disabled = mode === 'inherit';
+  }
+
+  function fillEvoDatalist(models = []) {
+    const dl = $('evoModelDatalist');
+    if (!dl) return;
+    const uniq = [...new Set(models.filter(Boolean))];
+    dl.innerHTML = uniq.map((m) => `<option value="${esc(m)}"></option>`).join('');
+  }
+
+  let evoProvidersCache = [];
+
   async function refreshEvolution() {
     try {
       const data = await api('/api/evolution/overview');
       const rt = data.resolvedTarget || {};
-      const activeModel = rt.model || data.evolutionConfig?.model || '--';
+      const ec = data.evolutionConfig || {};
+      const mode = rt.mode || ec.mode || 'provider';
+      const activeModel = rt.model || ec.model || '--';
+      evoProvidersCache = Array.isArray(data.providers) ? data.providers : [];
+
       if ($('evoModelPill')) {
-        $('evoModelPill').textContent = `${rt.mode === 'external' ? '外部API' : '专用思考'}：${activeModel}`;
+        const prefix = mode === 'external' ? '外部API' : mode === 'inherit' ? '跟随对话' : '指定模型';
+        $('evoModelPill').textContent = `${prefix}：${activeModel}`;
       }
-      if ($('evoModelSelect')) {
-        const sel = $('evoModelSelect');
-        const opts = [];
-        if (rt.mode === 'external' && rt.model) {
-          opts.push(`<option value="__external__" selected>外部独立 API (${esc(rt.model)})</option>`);
-        }
-        for (const p of (data.providers || [])) {
-          opts.push(`<option value="${esc(p.id)}|${esc(p.model)}">${esc(p.name)} (${esc(p.model)})</option>`);
-        }
-        if (opts.length) sel.innerHTML = opts.join('');
-        if (rt.mode !== 'external' && data.evolutionConfig?.providerId && data.evolutionConfig?.model) {
-          const val = `${data.evolutionConfig.providerId}|${data.evolutionConfig.model}`;
-          if ([...sel.options].some((o) => o.value === val)) sel.value = val;
-        }
+      if ($('evoModeSelect')) $('evoModeSelect').value = mode;
+      if ($('evoProviderSelect')) {
+        const psel = $('evoProviderSelect');
+        psel.innerHTML = evoProvidersCache.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+        if (ec.providerId && evoProvidersCache.some((p) => p.id === ec.providerId)) psel.value = ec.providerId;
       }
+      if ($('evoProtocolSelect') && ec.protocol) $('evoProtocolSelect').value = ec.protocol;
+      if ($('evoModelInput')) $('evoModelInput').value = mode === 'inherit' ? activeModel : (ec.model || rt.model || '');
+      if ($('evoBaseUrlInput')) $('evoBaseUrlInput').value = ec.baseURL || (mode === 'external' ? (rt.baseURL || '') : '');
+      fillEvoDatalist(evoProvidersCache.map((p) => p.model));
+      syncEvoModeVisibility(mode);
       if ($('evoLearningsBox')) {
         $('evoLearningsBox').textContent = data.recentLearnings || '暂无复盘笔记，点击「一键深度复盘」开始第一次自我总结。';
       }
@@ -134,19 +152,13 @@
   // 启动后自动拉一次待审批角标，方便老爹在任何页面都能第一时间看到待批准提案
   setTimeout(() => { void refreshEvolution(); }, 600);
 
-  document.addEventListener('change', async (e) => {
+  document.addEventListener('change', (e) => {
     const t = e.target;
-    if (t instanceof HTMLSelectElement && t.id === 'evoModelSelect') {
-      if (t.value === '__external__') return;
-      const [providerId, model] = String(t.value || '').split('|');
-      if (!providerId || !model) return;
-      try {
-        await api('/api/config', { method: 'POST', body: JSON.stringify({ evolution: { enabled: true, mode: 'provider', providerId, model } }) });
-        showMsg(`自我迭代模型已切换为 ${model}`);
-        await refreshEvolution();
-      } catch (err) {
-        showMsg(`切换失败：${err.message}`, true);
-      }
+    if (t instanceof HTMLSelectElement && t.id === 'evoModeSelect') {
+      syncEvoModeVisibility(t.value);
+    } else if (t instanceof HTMLSelectElement && t.id === 'evoProviderSelect') {
+      const hit = evoProvidersCache.find((p) => p.id === t.value);
+      if (hit?.model && $('evoModelInput')) $('evoModelInput').value = hit.model;
     }
   });
 
@@ -160,6 +172,44 @@
       return;
     }
     if (t.id === 'btnEvoRefresh') { void refreshEvolution(); return; }
+    if (t.id === 'btnEvoProbeModels') {
+      t.setAttribute('disabled', 'true');
+      try {
+        const mode = $('evoModeSelect')?.value || 'provider';
+        const providerId = $('evoProviderSelect')?.value || '';
+        const res = mode === 'provider' && providerId
+          ? await api('/api/llm/test', { method: 'POST', body: JSON.stringify({ providerId }) })
+          : await api('/api/capabilities/test', { method: 'POST', body: JSON.stringify({ role: 'evolution' }) });
+        const list = res.probe?.sampleModels || [];
+        if (list.length) fillEvoDatalist([...evoProvidersCache.map((p) => p.model), ...list]);
+        showMsg(res.probe?.ok ? `已拉取 ${list.length} 个可用模型，可在输入框下拉点选` : `拉取失败：${res.probe?.errorMessage || '未知'}`, !res.probe?.ok);
+      } catch (err) { showMsg(`拉取失败：${err.message}`, true); }
+      finally { t.removeAttribute('disabled'); }
+      return;
+    }
+    if (t.id === 'btnEvoSaveModel') {
+      const mode = $('evoModeSelect')?.value || 'provider';
+      const providerId = $('evoProviderSelect')?.value || '';
+      const model = $('evoModelInput')?.value?.trim() || '';
+      const protocol = $('evoProtocolSelect')?.value || 'openai-chat';
+      const baseURL = $('evoBaseUrlInput')?.value?.trim() || '';
+      const apiKey = $('evoApiKeyInput')?.value?.trim() || '';
+      if (mode !== 'inherit' && !model) { showMsg('请输入或选择模型名', true); return; }
+      if (mode === 'external' && !baseURL) { showMsg('外部独立 API 模式需要填写 Base URL', true); return; }
+      try {
+        await api('/api/config', {
+          method: 'POST',
+          body: JSON.stringify({ evolution: { enabled: true, mode, ...(providerId ? { providerId } : {}), ...(model ? { model } : {}), ...(mode === 'external' ? { protocol, baseURL } : {}) } }),
+        });
+        if (mode === 'external' && apiKey) {
+          await api('/api/secrets', { method: 'POST', body: JSON.stringify({ key: 'role:evolution', value: apiKey }) });
+          if ($('evoApiKeyInput')) $('evoApiKeyInput').value = '';
+        }
+        showMsg(`自我迭代模型已切换为 ${mode === 'inherit' ? '跟随日常对话' : model}`);
+        await refreshEvolution();
+      } catch (err) { showMsg(`应用失败：${err.message}`, true); }
+      return;
+    }
     if (t.id === 'btnEvoReflect') {
       t.setAttribute('disabled', 'true');
       showMsg('小鲸正在深度复盘近期对话与日志…');

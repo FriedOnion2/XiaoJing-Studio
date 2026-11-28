@@ -366,7 +366,7 @@ export async function probeHttpProviderModels(provider, apiKey = '', { fetchImpl
     const body = await res.json().catch(() => ({}));
     const rawList = Array.isArray(body?.data) ? body.data.map((m) => m.id)
       : Array.isArray(body?.models) ? body.models.map((m) => String(m.name || '').replace(/^models\//, '')) : [];
-    const models = rawList.filter(Boolean).slice(0, 40);
+    const models = rawList.filter(Boolean).slice(0, 80);
     const target = String(provider?.model || '').replace(/^models\//, '');
     return {
       ok: true,
@@ -374,7 +374,7 @@ export async function probeHttpProviderModels(provider, apiKey = '', { fetchImpl
       latencyMs,
       modelCount: rawList.length,
       configuredModelFound: Boolean(target && models.includes(target)),
-      sampleModels: models.slice(0, 12),
+      sampleModels: models.slice(0, 60),
     };
   } catch (error) {
     return {

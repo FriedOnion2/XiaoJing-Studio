@@ -160,6 +160,23 @@ export async function registerExternalApiTests(test) {
       assert.equal(evoRes.ok, true);
       assert.equal(evoRes.summary, '外部迭代复盘成功');
 
+      // 自由选择迭代模型：选定某个通道同时自由覆盖任意 model 名（不被通道默认 model 锁死）
+      let seenFreeModel = '';
+      const freeFetch = async (_u, init) => {
+        seenFreeModel = JSON.parse(init.body).model;
+        return Response.json({ choices: [{ message: { content: '{"summary":"自由选模生效","learnings":[]}' } }] });
+      };
+      const llmFree = createLlmEngine(cfg, trace, ledger, { fetchImpl: freeFetch });
+      const evoFree = createSelfEvolutionEngine({ appRoot: tmp, dataDir: tmp, configStore: cfg, personaEngine: persona, memoryEngine: mem, llmEngine: llmFree, selfSkills: skills, traceHub: trace });
+      cfg.save({
+        llm: { providers: [{ id: 'custom-p', name: 'Custom', transport: 'openai', baseURL: 'https://free.example/v1', model: 'default-small' }], activeProviderId: 'custom-p' },
+        evolution: { enabled: true, mode: 'provider', providerId: 'custom-p', model: 'deepseek-reasoner-free' },
+      });
+      cfg.setSecret('provider:custom-p', 'sk-free');
+      const freeRes = await evoFree.runCognitiveReflection({ useLlm: true });
+      assert.equal(freeRes.summary, '自由选模生效');
+      assert.equal(seenFreeModel, 'deepseek-reasoner-free');
+
       const lifecycle = createMemoryLifecycle({ configStore: cfg, memoryEngine: mem, llmEngine: llm, traceHub: trace });
       lifecycle.ingestChatTurn({ title: '偏好', userText: '我平时喜欢深海风极简面板和蓝鲸主题的设计', replyText: '好嘞老爹我记着' });
       const conRes = await lifecycle.consolidateStaging({ useLlm: true, forceAll: true });

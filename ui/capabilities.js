@@ -10,7 +10,7 @@
     { role: 'vision', title: '👁️ 识图专用 (主)', desc: '覆盖 QQ 收图、对话舱贴图、B 站多帧雪碧图、网页与 Ego 截图', modes: ['agy-cli', 'external', 'provider'] },
     { role: 'vision_fallback', title: '👁️ 识图备用降级', desc: '主识图接口失败或超时时自动无缝切换', modes: ['agy-cli', 'external', 'provider'] },
     { role: 'thinking', title: '🧠 思考专用', desc: '自主唤醒、兴趣闭环精炼、对话舱「深度思考」与可选联网规划', modes: ['inherit', 'external', 'provider'] },
-    { role: 'evolution', title: '🧬 自我迭代专用', desc: 'L1 认知复盘、L2 技能设计、L3 Self-PR 代码补丁生成', modes: ['provider', 'external'] },
+    { role: 'evolution', title: '🧬 自我迭代专用', desc: 'L1 认知复盘、L2 技能设计、L3 Self-PR 代码补丁生成', modes: ['provider', 'external', 'inherit'] },
     { role: 'memory_llm', title: '🗂️ 记忆整理 LLM', desc: '48h 暂存区睡眠期去重、提炼与事实摘要压缩', modes: ['inherit', 'external', 'provider'] },
     { role: 'memory_embed', title: '🧭 记忆向量 Embedding', desc: '语义混合召回与向量补算（支持本机 8098 或外部 /embeddings）', modes: ['bge-local', 'external'], embedOnly: true },
   ];
