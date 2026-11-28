@@ -51,12 +51,24 @@ namespace XiaoJingStudio
         private readonly Label _splash;
         private readonly NotifyIcon _tray;
         private Process _serverProc;
+        private Process _snowlumaProc;
         private bool _exiting;
+
+        private static string ResolveAppDir()
+        {
+            string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? AppDomain.CurrentDomain.BaseDirectory;
+            if (File.Exists(Path.Combine(exeDir, "src", "server.mjs"))) return exeDir;
+            string envDir = Environment.GetEnvironmentVariable("XIAOJING_APP_DIR");
+            if (!string.IsNullOrWhiteSpace(envDir) && File.Exists(Path.Combine(envDir, "src", "server.mjs"))) return envDir;
+            string fallback = @"F:\鱼\xiaojing-client";
+            if (File.Exists(Path.Combine(fallback, "src", "server.mjs"))) return fallback;
+            return exeDir;
+        }
 
         public StudioForm(EventWaitHandle showEvent)
         {
             _showEvent = showEvent;
-            _appDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? AppDomain.CurrentDomain.BaseDirectory;
+            _appDir = ResolveAppDir();
             string dataDir = Path.Combine(_appDir, "data");
             Directory.CreateDirectory(dataDir);
             _logFile = Path.Combine(dataDir, "launcher.log");
@@ -94,6 +106,7 @@ namespace XiaoJingStudio
             menu.Items.Add("显示小鲸独立舱", null, (s, e) => RestoreWindow());
             menu.Items.Add("刷新界面", null, (s, e) => { try { if (_webView.CoreWebView2 != null) _webView.CoreWebView2.Reload(); } catch { } });
             menu.Items.Add("重启本地服务", null, async (s, e) => await RestartBackendAsync());
+            menu.Items.Add("重启 QQ 协议端 (SnowLuma)", null, async (s, e) => await Task.Run(() => { StopSnowLuma(); EnsureSnowLumaRunning(); }));
             menu.Items.Add("查看启动日志", null, (s, e) => { try { Process.Start(new ProcessStartInfo { FileName = _logFile, UseShellExecute = true }); } catch { } });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出并停止服务", null, (s, e) => QuitApp());
@@ -106,6 +119,7 @@ namespace XiaoJingStudio
                 _exiting = true;
                 try { _tray.Visible = false; } catch { }
                 StopServer();
+                StopSnowLuma();
             };
 
             Shown += async (s, e) => await BootAsync();
@@ -139,6 +153,7 @@ namespace XiaoJingStudio
             _exiting = true;
             _tray.Visible = false;
             StopServer();
+            StopSnowLuma();
             Application.Exit();
         }
 
@@ -169,7 +184,12 @@ namespace XiaoJingStudio
         {
             try
             {
-                bool ok = await Task.Run(() => EnsureServerRunning());
+                _splash.Text = "正在拉起内置 QQ 协议端与小鲸本地服务…";
+                bool ok = await Task.Run(() =>
+                {
+                    EnsureSnowLumaRunning();
+                    return EnsureServerRunning();
+                });
                 if (!ok) { QuitApp(); return; }
 
                 string wvDir = PickWritableWv2Dir();
@@ -287,6 +307,78 @@ namespace XiaoJingStudio
         }
 
         private void AppendLog(string line) { try { File.AppendAllText(_logFile, line + Environment.NewLine, Encoding.UTF8); } catch { } }
+
+        private static bool IsPortOpen(int port)
+        {
+            try
+            {
+                using (var tcp = new TcpClient())
+                {
+                    var ar = tcp.BeginConnect("127.0.0.1", port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(250)) return false;
+                    tcp.EndConnect(ar);
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        private void EnsureSnowLumaRunning()
+        {
+            try
+            {
+                if (IsPortOpen(3000) || IsPortOpen(3001))
+                {
+                    AppendLog("[SnowLuma] Already listening on 3000/3001, reusing.");
+                    return;
+                }
+                string slDir = @"F:\SnowLuma";
+                string entry = Path.Combine(slDir, "index.mjs");
+                if (!File.Exists(entry)) return;
+                string node = File.Exists(Path.Combine(slDir, "node.exe")) ? Path.Combine(slDir, "node.exe") : FindNodeExe();
+                if (string.IsNullOrEmpty(node)) return;
+
+                string logsDir = Path.Combine(_appDir, "data", "logs");
+                Directory.CreateDirectory(logsDir);
+                string slLog = Path.Combine(logsDir, "snowluma-managed.log");
+                AppendLog("[SnowLuma] Starting integrated SnowLuma: " + node + " " + entry);
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = node,
+                    Arguments = "index.mjs",
+                    WorkingDirectory = slDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                _snowlumaProc = new Process { StartInfo = psi };
+                _snowlumaProc.OutputDataReceived += (s, e) => { if (e.Data != null) try { File.AppendAllText(slLog, e.Data + Environment.NewLine, Encoding.UTF8); } catch { } };
+                _snowlumaProc.ErrorDataReceived += (s, e) => { if (e.Data != null) try { File.AppendAllText(slLog, "[ERR] " + e.Data + Environment.NewLine, Encoding.UTF8); } catch { } };
+                _snowlumaProc.Start();
+                _snowlumaProc.BeginOutputReadLine();
+                _snowlumaProc.BeginErrorReadLine();
+
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 8000)
+                {
+                    if (IsPortOpen(3000) || IsPortOpen(3001)) { AppendLog("[SnowLuma] Ready on 3000/3001."); return; }
+                    if (_snowlumaProc.HasExited) break;
+                    Thread.Sleep(250);
+                }
+                AppendLog("[SnowLuma] Process launched, still initializing.");
+            }
+            catch (Exception ex) { AppendLog("[SnowLuma_ERR] " + ex.Message); }
+        }
+
+        private void StopSnowLuma()
+        {
+            try { if (_snowlumaProc != null && !_snowlumaProc.HasExited) { _snowlumaProc.Kill(); _snowlumaProc.WaitForExit(3000); } } catch { }
+            _snowlumaProc = null;
+        }
 
         private void StopServer()
         {

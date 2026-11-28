@@ -12,6 +12,7 @@
     channels: 'QQ 与自主通道',
     explore: '自由探索与 B 站',
     evolution: '自我迭代',
+    verify: '协助验证',
     diagnostics: '链路诊断 · 去DSH',
   };
 
@@ -19,6 +20,7 @@
     overview: null,
     activeTab: 'chat',
     chatSending: false,
+    pendingImages: [],
     sse: null,
     traces: [],
     toastTimer: null,
@@ -185,18 +187,55 @@
     }
   }
 
+  function renderPendingImages() {
+    const box = $('chatImagePreview');
+    if (!box) return;
+    if (!state.pendingImages.length) {
+      box.style.display = 'none';
+      box.innerHTML = '';
+      return;
+    }
+    box.style.display = 'flex';
+    box.innerHTML = state.pendingImages.map((du, i) => (
+      `<div style="position:relative;display:inline-block;">`
+      + `<img src="${du}" style="height:56px;width:56px;object-fit:cover;border-radius:8px;border:1px solid #334155;" />`
+      + `<button type="button" data-rm-img="${i}" style="position:absolute;top:-6px;right:-6px;width:18px;height:18px;border-radius:99px;border:none;background:#ef4444;color:#fff;font-size:11px;cursor:pointer;line-height:18px;padding:0;">×</button>`
+      + `</div>`
+    )).join('');
+  }
+
+  function addImageFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith('image/'));
+    for (const f of files) {
+      if (state.pendingImages.length >= 3) { showToast('单次最多附带 3 张图片', true); break; }
+      if (f.size > 4 * 1024 * 1024) { showToast(`图片 ${f.name || ''} 超过 4MB，已跳过`, true); continue; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string' && state.pendingImages.length < 3) {
+          state.pendingImages.push(reader.result);
+          renderPendingImages();
+        }
+      };
+      reader.readAsDataURL(f);
+    }
+  }
+
   async function sendChatMessage() {
     if (state.chatSending) return;
     const input = $('chatInput');
     const text = input.value.trim();
-    if (!text) return;
+    const images = state.pendingImages.slice(0, 3);
+    if (!text && !images.length) return;
 
     state.chatSending = true;
     input.value = '';
+    state.pendingImages = [];
+    renderPendingImages();
     $('btnSendChat').disabled = true;
-    $('chatHint').textContent = '小鲸正在思考并流式回复…';
+    $('chatHint').textContent = images.length ? '3.8 视觉模型正在看图，随后由小鲸回复…' : '小鲸正在思考并流式回复…';
 
-    appendChatBubble('user', text, new Date().toLocaleTimeString());
+    const bubbleLabel = images.length ? `${text ? `${text}\n` : ''}[附带 ${images.length} 张图片]` : text;
+    appendChatBubble('user', bubbleLabel, new Date().toLocaleTimeString());
     const assistantBubble = appendChatBubble('assistant', '…', '');
     let fullText = '';
 
@@ -206,6 +245,7 @@
         headers: { 'content-type': 'application/json', 'x-xj-token': TOKEN },
         body: JSON.stringify({
           text,
+          images,
           providerId: $('chatProviderSelect').value || '',
           remember: $('chkChatRemember').checked,
           withWebSearch: Boolean($('chkChatWebSearch')?.checked),
@@ -709,6 +749,31 @@
 
     // Chat
     on('btnSendChat', 'click', () => sendChatMessage());
+    on('btnAttachImage', 'click', () => $('chatImageFile')?.click());
+    on('chatImageFile', 'change', (e) => {
+      addImageFiles(e.target.files);
+      e.target.value = '';
+    });
+    on('chatImagePreview', 'click', (e) => {
+      const btn = e.target.closest('[data-rm-img]');
+      if (!btn) return;
+      const idx = Number(btn.dataset.rmImg);
+      if (Number.isInteger(idx) && idx >= 0) {
+        state.pendingImages.splice(idx, 1);
+        renderPendingImages();
+      }
+    });
+    $('chatInput').addEventListener('paste', (e) => {
+      const items = e.clipboardData?.items || [];
+      const imgs = [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) imgs.push(f);
+        }
+      }
+      if (imgs.length) addImageFiles(imgs);
+    });
     $('chatInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendChatMessage(); }
     });

@@ -34,6 +34,8 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { createSelfSkillsStore } from './self-skills.mjs';
 import { createSelfEvolutionEngine } from './self-evolution.mjs';
+import { createHumanVerifyService } from './human-verify.mjs';
+import { createVisionEngine } from './vision.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(APP_ROOT, 'ui');
@@ -103,18 +105,32 @@ export function createXiaoJingApp({
     ...(renderImpl ? { renderImpl } : {}),
   });
   const biliExplorer = createBiliExplorer(traceHub, { fetchImpl });
+  const visionEngine = createVisionEngine({
+    configStore,
+    traceHub,
+    fetchImpl,
+    ...(spawnImpl ? { spawnImpl } : {}),
+    ...(lookupImpl ? { lookupImpl } : {}),
+  });
   const selfSkills = createSelfSkillsStore({ dataDir, traceHub });
   const qqService = createQqOneBotService({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub, webExplorer, biliExplorer, selfSkills, fetchImpl, WebSocketImpl,
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub, webExplorer, biliExplorer, visionEngine, selfSkills, fetchImpl, WebSocketImpl,
   });
   const ttsClient = createTtsClient(configStore, { fetchImpl });
   const exploreCache = createExploreCache(dataDir);
   const authorityExplorer = createAuthorityExplorer(traceHub, { fetchImpl });
+  const humanVerify = createHumanVerifyService({
+    configStore,
+    traceHub,
+    ...(spawnImpl ? { spawnImpl } : {}),
+    ...(lookupImpl ? { lookupImpl } : {}),
+  });
   const egoExplorer = createEgoExplorer({
     exploreCache,
     llmEngine,
     configStore,
     traceHub,
+    humanVerify,
     ...(spawnImpl ? { spawnImpl } : {}),
     fetchImpl,
     ...(lookupImpl ? { lookupImpl } : {}),
@@ -127,10 +143,11 @@ export function createXiaoJingApp({
     exploreCache,
     memoryEngine,
     llmEngine,
+    visionEngine,
     traceHub,
   });
   const autonomousLoop = createAutonomousLoop({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, qqService, traceHub,
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, traceHub,
   });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,
@@ -252,7 +269,7 @@ export function createXiaoJingApp({
     const pathname = urlObj.pathname;
 
     // 静态前端资源（首页安全注入本机回环令牌，仅限 127.0.0.1）
-    if (req.method === 'GET' && ['/', '/index.html', '/styles.css', '/app.js', '/evolution.js', '/xiaojing.png', '/xiaojing.ico', '/favicon.ico'].includes(pathname)) {
+    if (req.method === 'GET' && ['/', '/index.html', '/styles.css', '/app.js', '/evolution.js', '/verify.js', '/xiaojing.png', '/xiaojing.ico', '/favicon.ico'].includes(pathname)) {
       const rel = pathname === '/' ? 'index.html' : pathname === '/favicon.ico' ? 'xiaojing.ico' : pathname.slice(1);
       const file = path.join(UI_DIR, rel);
       if (!fs.existsSync(file)) {
@@ -471,9 +488,11 @@ export function createXiaoJingApp({
       }
 
       if (req.method === 'POST' && pathname === '/api/chat/send') {
-        const body = await readJsonBody(req);
-        const userText = String(body.text ?? '').trim();
-        if (!userText) {
+        const body = await readJsonBody(req, 14 * 1024 * 1024);
+        const images = Array.isArray(body.images) ? body.images.filter((x) => typeof x === 'string' && x.startsWith('data:image/')).slice(0, 3) : [];
+        const rawText = String(body.text ?? '').trim();
+        const userText = rawText || (images.length ? '请看看我刚发的图片' : '');
+        if (!userText && !images.length) {
           sendJson(res, 400, { ok: false, error: '消息不能为空' });
           return;
         }
@@ -486,18 +505,37 @@ export function createXiaoJingApp({
           maxChars: cfg.memory?.maxCharsPrivate ?? 2200,
           limit: cfg.memory?.recallLimit ?? 8,
         });
+        let directImageContext = '';
+        let visionInfo = null;
+        if (images.length > 0 && cfg.vision?.enabled !== false && cfg.vision?.enableInDirect !== false) {
+          const vis = await visionEngine.describeImages({
+            dataUrls: images,
+            prompt: '老爹刚在独立舱里发了这些图片给你看。请客观简洁地描述图里的画面主体、文字内容、表情梗或细节（240字内，纯文本）。',
+            channel: 'direct',
+            correlationId: corrId,
+          });
+          if (vis?.ok && vis.description) {
+            directImageContext = `【老爹刚发的图片内容（视觉模型 ${vis.model} 识别）】\n${vis.description}`;
+            visionInfo = { model: vis.model, count: vis.count };
+          }
+        }
         const online = (body.withWebSearch || cfg.explore?.enabled !== false)
           ? await gatherAutoOnlineContext({
             text: userText,
             forceSearch: Boolean(body.withWebSearch),
             webExplorer,
             biliExplorer,
+            visionEngine: cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null,
             traceHub,
             channel: 'direct',
             correlationId: corrId,
           })
           : { text: '', info: null };
-        const webContext = online.text;
+        const mergedOnline = {
+          text: [directImageContext, online.text].filter(Boolean).join('\n\n'),
+          info: online.info,
+        };
+        const webContext = mergedOnline.text;
         const webSearchInfo = online.info;
         const skillCtx = selfSkills.buildSkillContextForText(userText);
         const semanticObs = memoryVault.loadSemanticObservations({ maxChars: cfg.memory?.semanticCoreChars ?? 750 });
@@ -547,7 +585,7 @@ export function createXiaoJingApp({
             personaChannel: 'direct',
             providerId: body.providerId || '',
             memoryBlock: combinedMemory,
-            initialOnline: online,
+            initialOnline: mergedOnline,
             messages: [...recent, { role: 'user', content: userText }],
             userText,
             stream: true,
@@ -768,6 +806,43 @@ export function createXiaoJingApp({
       }
       if (req.method === 'GET' && pathname === '/api/bili/dynamics') {
         sendJson(res, 200, await biliExplorer.fetchMyDynamics());
+        return;
+      }
+
+      // ── 人工协助验证中心（弹出可见浏览器窗口由老爹亲自过验证，绝不自动绕过） ──
+      if (req.method === 'GET' && pathname === '/api/verify/list') {
+        const includeBlocked = urlObj.searchParams.get('includeBlocked') === '1';
+        const includeCompleted = urlObj.searchParams.get('includeCompleted') === '1';
+        sendJson(res, 200, humanVerify.listRequests({ includeBlocked, includeCompleted }));
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/verify/open') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, await humanVerify.openVerifyWindow({
+          id: body.id || '',
+          source: body.source || '',
+          url: body.url || '',
+          shared: Boolean(body.shared),
+        }));
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/verify/resolve') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, humanVerify.updateRequestStatus({
+          id: body.id,
+          source: body.source || '',
+          action: 'resolve',
+          userAction: body.userAction || 'verification',
+        }));
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/verify/dismiss') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, humanVerify.updateRequestStatus({
+          id: body.id,
+          source: body.source || '',
+          action: 'dismiss',
+        }));
         return;
       }
 

@@ -15,6 +15,7 @@ import net from 'node:net';
 import path from 'node:path';
 import {
   evaluateGroupReadPolicy,
+  extractImageUrlsFromOneBotMessage,
   extractPlainTextFromOneBotMessage,
   findOutboundLeaks,
   normalizeHumanReply,
@@ -74,6 +75,7 @@ export function createQqOneBotService({
   traceHub,
   webExplorer = null,
   biliExplorer = null,
+  visionEngine = null,
   selfSkills = null,
   fetchImpl = globalThis.fetch,
   WebSocketImpl = globalThis.WebSocket,
@@ -159,6 +161,7 @@ export function createQqOneBotService({
     const convKey = isGroup ? `group:${groupId}` : `private:${senderId}`;
     const corrId = traceHub.newCorrelationId('qq');
     const plainText = extractPlainTextFromOneBotMessage(event.message, event.raw_message);
+    const imageUrls = extractImageUrlsFromOneBotMessage(event.message);
 
     traceHub.record({
       correlationId: corrId,
@@ -210,7 +213,7 @@ export function createQqOneBotService({
       }
     }
 
-    if (!plainText) return;
+    if (!plainText && !imageUrls.length) return;
 
     try {
       // 2. 按严格范围召回记忆（群聊绝不跨入私聊/owner记忆）
@@ -220,7 +223,7 @@ export function createQqOneBotService({
         : { includeGlobal: true, privateKeys: isOwnerPrivate ? [convKey, 'direct', 'pet'] : [convKey] };
 
       const recalled = await memoryEngine.recall({
-        query: plainText,
+        query: plainText || '对方发了一张图片',
         viewer,
         maxChars: isGroup ? (cfg.memory?.maxCharsGroup ?? 1600) : (cfg.memory?.maxCharsPrivate ?? 2200),
         limit: cfg.memory?.recallLimit ?? 8,
@@ -234,17 +237,36 @@ export function createQqOneBotService({
         meta: { convKey, mode: recalled.mode, count: recalled.items.length },
       });
 
-      // 2.5 自动联网/网页/B站只读感知（仅当消息含明确查资料/网址/BV号意图时触发，~200ms）
+      // 2.4 QQ 图片视觉通道（单纯看图走 gemini-3.8-flash-low，思考与回复仍走 4 代）
+      let imageContext = '';
+      if (imageUrls.length > 0 && visionEngine && cfg.vision?.enabled !== false && cfg.vision?.enableInQq !== false) {
+        const vis = await visionEngine.describeImages({
+          urls: imageUrls,
+          prompt: '对方刚在 QQ 聊天里发了这些图片。请客观简洁地描述图里的主体画面、表情梗、截图文字或关键细节，方便小鲸结合上下文自然回应（220字以内，纯文本）。',
+          channel: 'qq',
+          correlationId: corrId,
+        });
+        if (vis?.ok && vis.description) {
+          imageContext = `【对方刚发的 QQ 图片内容（视觉模型 ${vis.model} 识别）】\n${vis.description}`;
+        }
+      }
+
+      // 2.5 自动联网/网页/B站只读感知（仅直达目标前置秒查，普通问题交由小鲸先理解再搜）
       const online = cfg.explore?.enabled !== false
         ? await gatherAutoOnlineContext({
           text: plainText,
           webExplorer,
           biliExplorer,
+          visionEngine: cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null,
           traceHub,
           channel: 'qq',
           correlationId: corrId,
         })
         : { text: '', info: null };
+      const initialOnlineMerged = {
+        text: [imageContext, online.text].filter(Boolean).join('\n\n'),
+        info: online.info,
+      };
 
       // 3. 组装系统提示词并直连 LLM（支持模型自主 [[SEARCH:...]] 与知识盲区兜底联网，最多 1 轮）
       const historyKey = 'qq:' + convKey;
@@ -269,7 +291,7 @@ export function createQqOneBotService({
         personaChannel: isGroup ? 'qq_group' : 'qq_private',
         ...(isOwnerPrivate ? { memoryVault, allowArchive: true } : {}),
         memoryBlock: combinedMemoryBlock,
-        initialOnline: online,
+        initialOnline: initialOnlineMerged,
         messages: [...history, { role: 'user', content: userLine }],
         userText: plainText,
         stream: false,
@@ -469,12 +491,15 @@ export function createQqOneBotService({
     const logPath = path.join(configStore.dataDir, 'logs', 'snowluma-launch.log');
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     const outFd = fs.openSync(logPath, 'a');
+    const slTmp = path.join(configStore.dataDir, 'tmp', 'snowluma');
+    fs.mkdirSync(slTmp, { recursive: true });
     try {
       const child = spawn(nodeBin, ['index.mjs'], {
         cwd: homeDir,
         detached: true,
         stdio: ['ignore', outFd, outFd],
         windowsHide: true,
+        env: { ...process.env, TEMP: slTmp, TMP: slTmp },
       });
       child.unref();
     } finally {

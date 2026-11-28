@@ -1,0 +1,221 @@
+/**
+ * 专用多模态视觉通道（Vision Sidecar，零外部依赖）。
+ *
+ * 架构分工：
+ *   - 单纯看图 / 看 B 站多帧画面拼图 / 看网页配图 → 默认走 `gemini-3.8-flash-low`（省 4 代配额）；
+ *   - 若 3.8 偶发通道波动，自动无缝降级到 `gemini-4-hydrogen-low` 兜底；
+ *   - 绝不触碰工作区源码：每轮图片独立暂存到系统临时沙盒目录，读完立即彻底销毁。
+ */
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { resolveAgyBinary } from './agy-cli.mjs';
+import { assertSafePublicUrl } from './web-explore.mjs';
+import { redactSensitiveText } from './trace.mjs';
+
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const EXT_BY_MIME = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+};
+
+function normalizeMediaUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('//')) return `https:${s}`;
+  return s;
+}
+
+function guessExtFromUrl(url) {
+  const m = /\.(png|jpe?g|webp|gif)(?:[?#]|$)/i.exec(String(url || ''));
+  if (!m) return '.jpg';
+  const e = m[1].toLowerCase();
+  return e === 'jpeg' ? '.jpg' : `.${e}`;
+}
+
+export function extractHtmlImageUrls(html, pageUrl = '', maxCount = 2) {
+  const src = String(html || '');
+  const out = [];
+  const seen = new Set();
+  const pushUrl = (raw) => {
+    let u = normalizeMediaUrl(raw);
+    if (!u || u.startsWith('data:')) return;
+    try {
+      if (pageUrl) u = new URL(u, pageUrl).href;
+    } catch { return; }
+    if (!/^https?:\/\//i.test(u)) return;
+    if (/(?:favicon|icon|logo|avatar|sprite|badge|emoji|1x1|pixel|\.svg(?:[?#]|$))/i.test(u)) return;
+    if (seen.has(u)) return;
+    seen.add(u);
+    out.push(u);
+  };
+
+  for (const m of src.matchAll(/<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["']([^"']+)["']/gi)) {
+    pushUrl(m[1]);
+    if (out.length >= maxCount) return out;
+  }
+  for (const m of src.matchAll(/<img[^>]+(?:data-src|src)=["']([^"']+)["'][^>]*>/gi)) {
+    if (/(?:width|height)=["']?(?:[1-4]?\d)["']?/i.test(m[0])) continue;
+    pushUrl(m[1]);
+    if (out.length >= maxCount) return out;
+  }
+  return out;
+}
+
+export function createVisionEngine({ configStore, traceHub = null, fetchImpl = globalThis.fetch, spawnImpl = spawn, lookupImpl = undefined }) {
+  async function downloadImageToDir(rawUrl, destDir, idx, headers = {}) {
+    const cleanUrl = normalizeMediaUrl(rawUrl);
+    if (!cleanUrl) return null;
+    await assertSafePublicUrl(cleanUrl, { lookupImpl });
+    const res = await fetchImpl(cleanUrl, {
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+        ...headers,
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return null;
+    const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const ext = EXT_BY_MIME[ct] || (ct.startsWith('image/') ? '.jpg' : guessExtFromUrl(cleanUrl));
+    if (ct && !ct.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(cleanUrl)) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
+    const name = `img-${idx}${ext}`;
+    fs.writeFileSync(path.join(destDir, name), buf);
+    return name;
+  }
+
+  function stageDataUrlToDir(dataUrl, destDir, idx) {
+    const m = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || '').trim());
+    if (!m) return null;
+    const mime = m[1].toLowerCase();
+    const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+    if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
+    const name = `upload-${idx}${EXT_BY_MIME[mime] || '.png'}`;
+    fs.writeFileSync(path.join(destDir, name), buf);
+    return name;
+  }
+
+  function callAgyVisionOnce({ bin, model, cwd, promptText, timeoutMs = 45000 }) {
+    const sec = Math.max(15, Math.round(timeoutMs / 1000));
+    const args = ['--model', model, '--disable-slash-commands', '--output-format', 'text', '--print-timeout', `${sec}s`, '-p', promptText];
+    return new Promise((resolve, reject) => {
+      let out = '';
+      let errOut = '';
+      let done = false;
+      const child = spawnImpl(bin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        try { child.kill(); } catch {}
+        reject(new Error(`视觉模型超时 (>${sec}s)`));
+      }, timeoutMs);
+      child.stdout?.on('data', (c) => { out += c.toString('utf8'); });
+      child.stderr?.on('data', (c) => { errOut += c.toString('utf8'); });
+      child.on('error', (err) => { if (!done) { done = true; clearTimeout(timer); reject(err); } });
+      child.on('close', (code) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        const text = out.trim();
+        if (code !== 0 && !text) {
+          return reject(new Error(redactSensitiveText(errOut.trim().slice(-300) || `exit ${code}`)));
+        }
+        resolve(text);
+      });
+    });
+  }
+
+  async function describeImages({
+    urls = [],
+    dataUrls = [],
+    localFiles = [],
+    headers = {},
+    prompt = '请客观简洁地描述这些图片里的核心画面、文字内容、人物/角色、表情梗或关键信息（纯文本，不要用 Markdown 符号，控制在 220 字内）。',
+    model = '',
+    fallbackModel = '',
+    channel = 'system',
+    correlationId = '',
+  } = {}) {
+    const cfg = configStore.load();
+    if (cfg.vision?.enabled === false) return { ok: false, count: 0, description: '', reason: 'vision_disabled' };
+
+    const primaryModel = String(model || cfg.vision?.model || 'gemini-3.8-flash-low').trim();
+    const backupModel = String(fallbackModel || cfg.vision?.fallbackModel || 'gemini-4-hydrogen-low').trim();
+    const resolved = resolveAgyBinary('');
+    if (!resolved.found && spawnImpl === spawn) {
+      return { ok: false, count: 0, description: '', reason: 'agy_not_found' };
+    }
+    const bin = resolved.bin || 'agy';
+
+    const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), `xj-vis-${crypto.randomBytes(2).toString('hex')}-`));
+    try {
+      const stagedNames = [];
+      let idx = 1;
+      for (const f of (localFiles || []).slice(0, 4)) {
+        if (f && fs.existsSync(f)) {
+          const name = `local-${idx}${path.extname(f) || '.png'}`;
+          fs.copyFileSync(f, path.join(stageDir, name));
+          stagedNames.push(name);
+          idx += 1;
+        }
+      }
+      for (const du of (dataUrls || []).slice(0, 4)) {
+        if (stagedNames.length >= 4) break;
+        const name = stageDataUrlToDir(du, stageDir, idx);
+        if (name) { stagedNames.push(name); idx += 1; }
+      }
+      for (const u of (urls || []).slice(0, 4)) {
+        if (stagedNames.length >= 4) break;
+        try {
+          const name = await downloadImageToDir(u, stageDir, idx, headers);
+          if (name) { stagedNames.push(name); idx += 1; }
+        } catch {}
+      }
+
+      if (!stagedNames.length) return { ok: false, count: 0, description: '', reason: 'no_valid_images' };
+
+      const fullPrompt = `请调用文件读取工具查看当前目录下的图片文件：${stagedNames.join('、')}。\n${prompt}\n要求：只输出你实际看到的客观描述，不要输出文件路径或链接，不要编造看不清的细节。`;
+      const modelsToTry = [...new Set([primaryModel, backupModel].filter(Boolean))];
+      let usedModel = primaryModel;
+      let description = '';
+      let lastErr = null;
+      for (const m of modelsToTry) {
+        try {
+          usedModel = m;
+          description = await callAgyVisionOnce({ bin, model: m, cwd: stageDir, promptText: fullPrompt });
+          if (description) break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!description) {
+        traceHub?.record({ correlationId, channel, stage: 'info', level: 'warn', summary: `视觉读图降级：${String(lastErr?.message || '空结果').slice(0, 120)}` });
+        return { ok: false, count: stagedNames.length, description: '', error: String(lastErr?.message || '') };
+      }
+
+      const cleanDesc = description
+        .replace(/\[[^\]]+\]\(file:\/\/\/[^)]+\)/gi, '')
+        .replace(/\*\*/g, '')
+        .trim()
+        .slice(0, 800);
+      traceHub?.record({
+        correlationId,
+        channel,
+        stage: 'recall',
+        summary: `视觉通道 (${usedModel}) 看懂 ${stagedNames.length} 张图（${cleanDesc.length}字）`,
+      });
+      return { ok: true, model: usedModel, count: stagedNames.length, description: cleanDesc };
+    } finally {
+      try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  return { describeImages };
+}

@@ -52,6 +52,7 @@ export async function gatherAutoOnlineContext({
   forceSearch = false,
   webExplorer = null,
   biliExplorer = null,
+  visionEngine = null,
   traceHub = null,
   channel = 'qq',
   correlationId = '',
@@ -61,11 +62,15 @@ export async function gatherAutoOnlineContext({
 
   try {
     if (intent.kind === 'bili_video' && biliExplorer) {
-      const res = await biliExplorer.fetchVideoDetail(intent.bvid);
+      const res = biliExplorer.fetchVideoRichContext
+        ? await biliExplorer.fetchVideoRichContext(intent.bvid, { visionEngine, channel, correlationId })
+        : await biliExplorer.fetchVideoDetail(intent.bvid);
       const v = res.video;
-      const block = `【本轮已为你读取的 B 站视频详情】\n标题：${v.title} (${v.bvid})\nUP主：${v.author} · 播放 ${v.play} · 弹幕 ${v.danmaku}\n简介：${(v.desc || '无').slice(0, 600)}\n链接：${v.url}`.slice(0, 1400);
-      traceHub?.record({ correlationId, channel, stage: 'recall', summary: `自动读取 B 站视频 ${v.bvid}：${v.title.slice(0, 28)}` });
-      return { text: block, info: { engine: 'bili_video', count: 1 } };
+      const visLine = v.visualSummary ? `\n视频多帧画面观感（3.8识图）：${v.visualSummary}` : '';
+      const cmtLine = v.hotComments?.length ? `\n观众高赞热评：${v.hotComments.slice(0, 3).join(' | ')}` : '';
+      const block = `【本轮已为你深度看完的 B 站视频】\n标题：${v.title} (${v.bvid})\nUP主：${v.author} · 播放 ${v.play} · 弹幕 ${v.danmaku}\n简介：${(v.desc || '无').slice(0, 360)}${visLine}${cmtLine}\n链接：${v.url}`.slice(0, 1600);
+      traceHub?.record({ correlationId, channel, stage: 'recall', summary: `深度读取 B 站视频 ${v.bvid}：${v.title.slice(0, 28)}${v.visualSummary ? '（含多帧识图）' : ''}` });
+      return { text: block, info: { engine: 'bili_video', count: 1, hasVision: Boolean(v.visualSummary) } };
     }
 
     if (intent.kind === 'bili_popular' && biliExplorer) {

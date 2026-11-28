@@ -17,12 +17,13 @@ import { createBudgetLedger, createLlmEngine } from '../src/llm.mjs';
 import { createTraceHub } from '../src/trace.mjs';
 import {
   evaluateGroupReadPolicy,
+  extractImageUrlsFromOneBotMessage,
   findOutboundLeaks,
   normalizeHumanReply,
   splitMessageBySentences,
 } from '../src/guards.mjs';
 import { createXiaoJingApp } from '../src/server.mjs';
-import { assertSafePublicUrl, createWebExplorer } from '../src/web-explore.mjs';
+import { assertSafePublicUrl, createWebExplorer, findExistingDomainProfile } from '../src/web-explore.mjs';
 import { createBiliExplorer } from '../src/bili-explore.mjs';
 import { createExploreCache } from '../src/explore-cache.mjs';
 import { createAuthorityExplorer } from '../src/authority-sources.mjs';
@@ -39,6 +40,8 @@ import { assertAllowedCodeTarget, scanCodeSafety } from '../src/evolution-guard.
 import { createSelfSkillsStore } from '../src/self-skills.mjs';
 import { createSelfEvolutionEngine } from '../src/self-evolution.mjs';
 import { createAutonomousLoop } from '../src/autonomous.mjs';
+import { createHumanVerifyService } from '../src/human-verify.mjs';
+import { createVisionEngine, extractHtmlImageUrls } from '../src/vision.mjs';
 
 const results = [];
 async function test(name, fn) {
@@ -960,6 +963,159 @@ await test('autonomous: 自主逛 B 站看视频详情并在 B 站私信老爹�
     assert.equal(r2.biliDmPushed, false);
     assert.equal(r2.qqPushed, false);
     assert.equal(sentBiliDms.length, 1);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+await test('human-verify: 汇总待验证清单、弹出专属档案浏览器、标记重读与跳过（零绕过）', async () => {
+  const tmp = makeTempDir();
+  try {
+    const autoDir = path.join(tmp, 'autonomous');
+    fs.mkdirSync(autoDir, { recursive: true });
+    const stateFile = path.join(autoDir, 'interest-state.json');
+    fs.writeFileSync(stateFile, JSON.stringify({
+      candidates: [{ id: 'c1', status: 'failed' }, { id: 'c2', status: 'failed' }],
+      verificationRequests: [
+        { id: 'v1', candidateId: 'c1', status: 'pending', reasonCode: 'captcha', domain: 'www.bilibili.com', title: '渡边忠昭访谈', url: 'https://www.bilibili.com/opus/907912990687232003' },
+        { id: 'v2', candidateId: 'c2', status: 'pending', reasonCode: 'login_required', domain: 'example.org', title: '测试登录页', url: 'https://example.org/login' },
+      ],
+      events: [],
+      guardrails: { maxEvents: 100 },
+    }, null, 2));
+
+    const cfg = testConfig(tmp);
+    cfg.save({ paths: { autonomousDir: autoDir } });
+    const traceHub = createTraceHub({ dataDir: tmp });
+    const spawned = [];
+    const mockSpawn = (bin, args) => { spawned.push({ bin, args }); return { unref() {} }; };
+    const mockLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+    const hv = createHumanVerifyService({ configStore: cfg, traceHub, spawnImpl: mockSpawn, lookupImpl: mockLookup });
+
+    hv.recordStudioNeedHuman({ url: 'https://example.org/gate', title: '独立舱门禁测试', reason: '遇到验证码' });
+    const listed = hv.listRequests();
+    assert.equal(listed.pendingCount, 3);
+
+    const opened = await hv.openVerifyWindow({ id: 'v1', source: 'daemon' });
+    assert.equal(opened.ok, true);
+    assert.equal(spawned.length, 1);
+    assert.ok(spawned[0].args.some((a) => a.includes('browser-profiles') && a.includes('www.bilibili.com')));
+    await assert.rejects(() => hv.openVerifyWindow({ url: 'http://127.0.0.1:3210/' }), /私网|回环|禁止/);
+
+    hv.updateRequestStatus({ id: 'v1', source: 'daemon', action: 'resolve', userAction: 'verification' });
+    hv.updateRequestStatus({ id: 'v2', source: 'daemon', action: 'dismiss' });
+    const after = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(after.verificationRequests.find((x) => x.id === 'v1').status, 'ready_to_retry');
+    assert.equal(after.candidates.find((x) => x.id === 'c1').authRetryGranted, true);
+    assert.equal(after.verificationRequests.find((x) => x.id === 'v2').status, 'dismissed');
+    assert.equal(after.candidates.find((x) => x.id === 'c2').status, 'ignored');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+await test('vision: 专用 3.8 识图（失败自动降级4）、QQ提图、B站多帧雪碧图+热评与网页主图提取', async () => {
+  const tmp = makeTempDir();
+  try {
+    // 1) QQ 图片提取与网页主图提取（过滤 icon/svg）
+    const qqImgs = extractImageUrlsFromOneBotMessage([
+      { type: 'text', data: { text: '看这张' } },
+      { type: 'image', data: { url: 'https://gchat.qpic.cn/a.png' } },
+      { type: 'image', data: { file: 'local-only.jpg' } },
+    ]);
+    assert.deepEqual(qqImgs, ['https://gchat.qpic.cn/a.png']);
+    const htmlImgs = extractHtmlImageUrls(
+      '<meta property="og:image" content="https://img.example.org/cover.jpg"><img src="/favicon.ico"><img src="/photo.png">',
+      'https://example.org/post/1',
+      2,
+    );
+    assert.deepEqual(htmlImgs, ['https://img.example.org/cover.jpg', 'https://example.org/photo.png']);
+
+    // 2) Vision 引擎优先调用 gemini-3.8-flash-low，失败自动降级 gemini-4-hydrogen-low
+    const cfg = testConfig(tmp);
+    const traceHub = createTraceHub({ dataDir: tmp });
+    const triedModels = [];
+    let failFirst = true;
+    const mockVisionSpawn = (_bin, args) => {
+      const mIdx = args.indexOf('--model');
+      const model = mIdx >= 0 ? args[mIdx + 1] : '';
+      triedModels.push(model);
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      setImmediate(() => {
+        if (failFirst && model === 'gemini-3.8-flash-low') {
+          failFirst = false;
+          child.stderr.emit('data', Buffer.from('empty conversation id'));
+          child.emit('close', 1);
+        } else {
+          child.stdout.emit('data', Buffer.from('画面里是一只发光的小鲸鱼和蓝海。'));
+          child.emit('close', 0);
+        }
+      });
+      return child;
+    };
+    const vis = createVisionEngine({ configStore: cfg, traceHub, spawnImpl: mockVisionSpawn });
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const rFallback = await vis.describeImages({ dataUrls: [tinyPng] });
+    assert.equal(rFallback.ok, true);
+    assert.deepEqual(triedModels, ['gemini-3.8-flash-low', 'gemini-4-hydrogen-low']);
+    assert.ok(rFallback.description.includes('发光的小鲸鱼'));
+
+    const r38 = await vis.describeImages({ dataUrls: [tinyPng] });
+    assert.equal(r38.ok, true);
+    assert.equal(r38.model, 'gemini-3.8-flash-low');
+
+    // 3) B 站深度看视频：拉取封面 + videoshot 雪碧图 + 热评，并交由 3.8 视觉理解
+    const seenUrls = [];
+    const biliFetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/view?')) return Response.json({ code: 0, data: { aid: 123, bvid: 'BV1AbCdEfGh1', title: '深海蓝鲸实拍', owner: { name: '海洋局' }, pic: 'https://i0.hdslb.com/cover.jpg', desc: '蓝鲸纪录片', stat: { view: 999, danmaku: 12 } } });
+      if (u.includes('/videoshot?')) return Response.json({ code: 0, data: { image: ['//i0.hdslb.com/bfs/videoshot/s1.jpg', '//i0.hdslb.com/bfs/videoshot/s2.jpg'] } });
+      if (u.includes('/reply?')) return Response.json({ code: 0, data: { replies: [{ content: { message: '这段蓝鲸跃出水面太震撼了' } }] } });
+      throw new Error('unexpected url: ' + u);
+    };
+    const bili = createBiliExplorer(traceHub, { fetchImpl: biliFetch, home: tmp });
+    const rich = await bili.fetchVideoRichContext('BV1AbCdEfGh1', {
+      visionEngine: {
+        describeImages: async ({ urls }) => {
+          seenUrls.push(...urls);
+          return { ok: true, model: 'gemini-3.8-flash-low', count: urls.length, description: '开头展示航拍蓝海，中段蓝鲸跃出水面，结尾出现深海字幕。' };
+        },
+      },
+    });
+    assert.equal(rich.video.storyboardCount, 2);
+    assert.equal(seenUrls.length, 3, '应传入封面 + 2 张多帧雪碧图');
+    assert.ok(rich.video.visualSummary.includes('蓝鲸跃出水面'));
+    assert.ok(rich.video.hotComments[0].includes('震撼'));
+
+    // 4) 已协助验证的专属域名档案自动复用（HTTP 403 时自动带上 profileDir 渲染，绝不碰主浏览器）
+    const profDir = path.join(tmp, 'browser-profiles', 'zhuanlan.zhihu.com');
+    fs.mkdirSync(profDir, { recursive: true });
+    fs.writeFileSync(path.join(profDir, 'Preferences'), '{}', 'utf8');
+    assert.equal(findExistingDomainProfile('zhuanlan.zhihu.com', { dataDir: tmp }), profDir);
+    let capturedProfile = '';
+    const webAuth = createWebExplorer(cfg, traceHub, {
+      fetchImpl: async () => new Response('forbidden', { status: 403 }),
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+      renderImpl: async (_u, opts) => {
+        capturedProfile = opts?.profileDir || '';
+        return '<html><head><title>知乎专栏</title></head><body><main>已带专属登录态读到完整正文内容。</main></body></html>';
+      },
+    });
+    const pRes = await webAuth.readPage({ url: 'https://zhuanlan.zhihu.com/p/12345' });
+    assert.equal(pRes.mode, 'headless_profile');
+    assert.equal(pRes.usedProfile, true);
+    assert.equal(capturedProfile, profDir);
+    assert.ok(pRes.text.includes('完整正文内容'));
+
+    // 5) 动态 SPA 空壳页自动触发 Ego 浏览器兜底渲染
+    const webEgoFb = createWebExplorer(cfg, traceHub, {
+      fetchImpl: async () => new Response('<html><head><title>SPA</title></head><body><div id="root"></div><script src="/app.js"></script></body></html>', { status: 200 }),
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+      egoRenderImpl: async () => '<html><head><title>SPA 已渲染</title></head><body><main>这是由 Ego 浏览器自动兜底渲染出来的完整正文内容。</main></body></html>',
+    });
+    const egoRes = await webEgoFb.readPage({ url: 'https://spa.example.org/post' });
+    assert.equal(egoRes.mode, 'ego_browser_fallback');
+    assert.equal(egoRes.usedEgo, true);
+    assert.ok(egoRes.text.includes('自动兜底渲染'));
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 

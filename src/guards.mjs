@@ -26,6 +26,22 @@ export function extractPlainTextFromOneBotMessage(message, rawMessage = '') {
   return String(rawMessage ?? '').trim();
 }
 
+export function extractImageUrlsFromOneBotMessage(message) {
+  if (!Array.isArray(message)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const seg of message) {
+    if (!seg || seg.type !== 'image') continue;
+    const raw = String(seg.data?.url || seg.data?.file || '').trim();
+    if (!/^https?:\/\//i.test(raw)) continue;
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    out.push(raw);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 export function evaluateGroupReadPolicy(event, { requireMention = true } = {}) {
   if (!requireMention) {
     return { allow: true, reason: 'mention_not_required', detail: '群聊不要求 @' };

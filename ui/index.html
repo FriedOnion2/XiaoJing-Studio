@@ -27,6 +27,7 @@
         <button class="nav-item" data-tab="channels">📡 QQ 与自主通道</button>
         <button class="nav-item" data-tab="explore">🌐 自由探索与 B 站</button>
         <button class="nav-item" data-tab="evolution" style="display:flex;align-items:center;gap:6px;"><span>🧬 自我迭代</span><span id="navEvoBadge" class="pill pill-warn" style="display:none;margin-left:auto;font-size:11px;padding:1px 6px;">0</span></button>
+        <button class="nav-item" data-tab="verify" style="display:flex;align-items:center;gap:6px;"><span>🔐 协助验证</span><span id="navVerifyBadge" class="pill pill-warn" style="display:none;margin-left:auto;font-size:11px;padding:1px 6px;">0</span></button>
         <button class="nav-item" data-tab="diagnostics">🩺 链路诊断 · 去DSH</button>
       </nav>
 
@@ -73,9 +74,14 @@
               <div class="empty-hint">这里直接加载 <code>IDENTITY.md</code> 与独立记忆库，直连你配置的模型通道，不经过 DSH。</div>
             </div>
             <div class="chat-composer card">
-              <textarea id="chatInput" rows="3" placeholder="和小鲸直接聊聊…（Enter 发送，Shift+Enter 换行）"></textarea>
+              <div id="chatImagePreview" class="row wrap gap-8" style="display:none;margin-bottom:8px;"></div>
+              <textarea id="chatInput" rows="3" placeholder="和小鲸直接聊聊…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 直接贴图）"></textarea>
               <div class="composer-actions">
-                <span class="muted" id="chatHint">就绪 · 本地回环加密通道</span>
+                <div class="row gap-8" style="align-items:center;">
+                  <input id="chatImageFile" type="file" accept="image/*" multiple style="display:none;" />
+                  <button class="btn btn-ghost btn-sm" id="btnAttachImage" type="button">🖼️ 传图</button>
+                  <span class="muted" id="chatHint">就绪 · 本地回环加密通道</span>
+                </div>
                 <button class="btn btn-primary" id="btnSendChat">发送</button>
               </div>
             </div>
@@ -536,6 +542,32 @@
         </div>
       </section>
 
+      <!-- 8. 协助验证中心 -->
+      <section class="tab-panel" id="tab-verify">
+        <div class="card">
+          <div class="row between wrap gap-8">
+            <h3>🔐 帮小鲸处理登录与人机验证</h3>
+            <span class="pill pill-muted" id="verifyBrowserPill">本机浏览器：检测中</span>
+          </div>
+          <p class="muted mt-4">小鲸上网时遇到验证码或登录墙会立刻停手（绝不绕过）。点「🌐 弹出她的浏览器窗口」会用她的专属域名档案打开可见浏览器，<strong>由你亲手完成登录或验证码后关闭窗口</strong>，再点「✅ 我已完成验证」即可让她下次带着 Cookie 重读正文。</p>
+          <div class="row wrap gap-8 mt-8">
+            <input id="verifyManualUrl" class="flex-1" type="text" placeholder="输入任意 https:// 网址（留空点右侧常驻浏览器默认打开 Google 登录页）" />
+            <button class="btn btn-primary" id="btnVerifyOpenShared">🔑 打开小鲸常驻浏览器（通用登录）</button>
+            <button class="btn btn-ghost" id="btnVerifyOpenManual">🌐 按域名单独打开</button>
+          </div>
+          <div class="row wrap gap-12 mt-8">
+            <label class="check-label"><input type="checkbox" id="chkVerifyIncludeBlocked" /> 同时显示站点拒绝匿名读取（403）</label>
+            <label class="check-label"><input type="checkbox" id="chkVerifyIncludeDone" /> 显示已处理 / 已忽略</label>
+            <button class="btn btn-ghost btn-sm" id="btnVerifyRefresh">↻ 刷新列表</button>
+          </div>
+        </div>
+
+        <div class="card mt-12">
+          <h4>待协助验证清单</h4>
+          <div id="verifyList" class="mem-list mt-8"><div class="muted">正在加载待验证列表…</div></div>
+        </div>
+      </section>
+
       <!-- 8. 链路诊断与去DSH -->
       <section class="tab-panel" id="tab-diagnostics">
         <div class="card">
@@ -581,5 +613,6 @@
 
   <script src="/app.js"></script>
   <script src="/evolution.js"></script>
+  <script src="/verify.js"></script>
 </body>
 </html>

@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { extractHtmlImageUrls } from './vision.mjs';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -247,20 +248,69 @@ export function renderWithEgoBrowser(url, { waitMs = 3000, timeoutMs = 35000 } =
   });
 }
 
-export function renderDomHeadless(url, { waitMs = 4000, timeoutMs = 20000 } = {}) {
+export function findExistingDomainProfile(hostname, { autonomousDir = '', dataDir = '' } = {}) {
+  const safeHost = String(hostname || '').toLowerCase().replace(/[^a-z0-9.-]/g, '_');
+  if (!safeHost) return '';
+  const candidates = [
+    autonomousDir ? path.join(autonomousDir, 'browser-profiles', safeHost) : '',
+    dataDir ? path.join(dataDir, 'browser-profiles', safeHost) : '',
+    path.join(os.homedir(), 'AppData', 'LocalLow', 'XiaoJingStudio', 'browser-profiles', safeHost),
+    // 若无单域专属档案，则自动复用小鲸本机常驻共享登录档案（仅限本机 data/，绝不上传）
+    dataDir ? path.join(dataDir, 'browser-profiles', 'xiaojing-shared') : '',
+    path.join(os.homedir(), 'AppData', 'LocalLow', 'XiaoJingStudio', 'browser-profiles', 'xiaojing-shared'),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir) && fs.readdirSync(dir).length > 0) return dir;
+    } catch {}
+  }
+  return '';
+}
+
+function loadBiliReadOnlyHeaders(home = os.homedir()) {
+  try {
+    const file = path.join(home, '.dsh', 'surfcore', 'bili', 'credentials.json');
+    if (!fs.existsSync(file)) return null;
+    const cred = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const cookie = [
+      cred.sessdata ? `SESSDATA=${cred.sessdata}` : '',
+      cred.bili_jct ? `bili_jct=${cred.bili_jct}` : '',
+      cred.buvid3 ? `buvid3=${cred.buvid3}` : '',
+    ].filter(Boolean).join('; ');
+    if (!cookie) return null;
+    return {
+      cookie,
+      referer: 'https://www.bilibili.com/',
+      origin: 'https://www.bilibili.com',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function renderDomHeadless(url, { waitMs = 4000, timeoutMs = 20000, profileDir = '' } = {}) {
   const browser = findHeadlessBrowser();
   if (!browser) return Promise.reject(new Error('未检测到本机 Chrome/Edge，无法执行 JS 动态渲染'));
-  const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-browse-'));
+  const isPersistent = Boolean(profileDir && fs.existsSync(profileDir));
+  const useDir = isPersistent ? profileDir : fs.mkdtempSync(path.join(os.tmpdir(), 'xj-browse-'));
   const args = [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    `--user-data-dir=${tmpProfile}`,
+    `--user-data-dir=${useDir}`,
     `--virtual-time-budget=${Math.max(1000, Math.min(12000, Number(waitMs) || 4000))}`,
     '--dump-dom', url,
   ];
   return new Promise((resolve, reject) => {
     execFile(browser, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
-      try { fs.rmSync(tmpProfile, { recursive: true, force: true }); } catch {}
-      if (err) return reject(new Error(`无头渲染失败：${String(err.message || err).slice(0, 160)}`));
+      if (!isPersistent) {
+        try { fs.rmSync(useDir, { recursive: true, force: true }); } catch {}
+      }
+      if (err) {
+        if (isPersistent) {
+          // 若持久档案正好被可见验证窗口占用，降级用临时档案尝试读取
+          return renderDomHeadless(url, { waitMs, timeoutMs, profileDir: '' }).then(resolve, reject);
+        }
+        return reject(new Error(`无头渲染失败：${String(err.message || err).slice(0, 160)}`));
+      }
       resolve(String(stdout ?? ''));
     });
   });
@@ -336,36 +386,99 @@ export function createWebExplorer(configStore, traceHub, {
     throw new Error(`联网搜索暂不可用（${errors.join('；')}）`);
   }
 
-  async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 3500 } = {}) {
+  async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 3500, autoEgoFallback = true } = {}) {
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
+    const cfg = configStore?.load?.() || {};
+    const existingProfile = findExistingDomainProfile(safeUrl.hostname, {
+      autonomousDir: cfg.paths?.autonomousDir || '',
+      dataDir: configStore?.dataDir || '',
+    });
+    const isBiliDomain = safeUrl.hostname === 'bilibili.com' || safeUrl.hostname.endsWith('.bilibili.com');
+    const biliHeaders = isBiliDomain ? loadBiliReadOnlyHeaders() : null;
+    const canUseEgo = Boolean(egoRenderImpl || findEgoBrowser());
+
+    async function tryEgoOrHeadless(preferProfile = false) {
+      if (preferProfile && existingProfile) {
+        try {
+          return { html: await (renderImpl || renderDomHeadless)(safeUrl.href, { profileDir: existingProfile }), mode: 'headless_profile' };
+        } catch {}
+      }
+      if (canUseEgo) {
+        try {
+          return { html: await (egoRenderImpl || renderWithEgoBrowser)(safeUrl.href), mode: 'ego_browser' };
+        } catch (err) {
+          if (engine === 'ego') throw err;
+        }
+      }
+      if (existingProfile) {
+        return { html: await (renderImpl || renderDomHeadless)(safeUrl.href, { profileDir: existingProfile }), mode: 'headless_profile' };
+      }
+      return { html: await (renderImpl || renderDomHeadless)(safeUrl.href), mode: 'headless_js' };
+    }
+
     let html = '';
     let mode = 'http';
     if (renderJs || engine === 'ego') {
-      const useEgo = engine === 'ego' || (engine === 'auto' && Boolean(egoRenderImpl || findEgoBrowser()));
-      if (useEgo) {
-        try {
-          html = await (egoRenderImpl || renderWithEgoBrowser)(safeUrl.href);
-          mode = 'ego_browser';
-        } catch (err) {
-          if (engine === 'ego') throw err;
-          html = await (renderImpl || renderDomHeadless)(safeUrl.href);
-          mode = 'headless_js';
+      const rendered = await tryEgoOrHeadless(engine !== 'ego' && Boolean(existingProfile));
+      html = rendered.html;
+      mode = rendered.mode;
+    } else {
+      const headers = {
+        'user-agent': UA,
+        accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+        ...(biliHeaders || {}),
+      };
+      let httpErr = null;
+      try {
+        const res = await fetchImpl(safeUrl.href, { headers, signal: AbortSignal.timeout(10000) });
+        if (!res.ok) {
+          httpErr = new Error(`抓取失败 HTTP ${res.status}`);
+          httpErr.status = res.status;
+        } else {
+          html = (await res.text()).slice(0, 1_500_000);
+          if (biliHeaders) mode = 'http_bili_auth';
+        }
+      } catch (err) {
+        httpErr = err;
+      }
+
+      if (httpErr) {
+        if ((httpErr.status === 401 || httpErr.status === 403) && existingProfile) {
+          const rendered = await tryEgoOrHeadless(true);
+          html = rendered.html;
+          mode = rendered.mode;
+        } else if (autoEgoFallback && canUseEgo) {
+          const rendered = await tryEgoOrHeadless(false);
+          html = rendered.html;
+          mode = `${rendered.mode}_fallback`;
+        } else {
+          throw httpErr;
         }
       } else {
-        html = await (renderImpl || renderDomHeadless)(safeUrl.href);
-        mode = 'headless_js';
+        const quickPage = extractReadablePage(html, safeUrl.href, maxChars);
+        const looksLoginWall = quickPage.text.length < 600 && /请先登录|登录后|验证码|verify you are human/i.test(html);
+        const looksJsShell = quickPage.text.length < 220 && /<script\b/i.test(html);
+        if (looksLoginWall && existingProfile) {
+          try {
+            const rendered = await tryEgoOrHeadless(true);
+            html = rendered.html;
+            mode = rendered.mode;
+          } catch {}
+        } else if (autoEgoFallback && canUseEgo && (looksJsShell || looksLoginWall)) {
+          try {
+            const rendered = await tryEgoOrHeadless(false);
+            if (rendered.html) {
+              html = rendered.html;
+              mode = `${rendered.mode}_fallback`;
+            }
+          } catch {}
+        }
       }
-    } else {
-      const res = await fetchImpl(safeUrl.href, {
-        headers: { 'user-agent': UA, accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8' },
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!res.ok) throw new Error(`抓取失败 HTTP ${res.status}`);
-      html = (await res.text()).slice(0, 1_500_000);
     }
     const page = extractReadablePage(html, safeUrl.href, maxChars);
-    traceHub?.record({ channel: 'system', stage: 'info', summary: `网页阅读 (${mode})：${page.title.slice(0, 40)}（${page.text.length}字）` });
-    return { ok: true, url: safeUrl.href, mode, ...page };
+    const images = extractHtmlImageUrls(html, safeUrl.href, 2);
+    traceHub?.record({ channel: 'system', stage: 'info', summary: `网页阅读 (${mode})：${page.title.slice(0, 40)}（${page.text.length}字${images.length ? ` · ${images.length}图` : ''}）` });
+    return { ok: true, url: safeUrl.href, mode, images, usedProfile: Boolean(mode === 'headless_profile'), usedEgo: mode.startsWith('ego_browser'), ...page };
   }
 
   async function readRss({ url, limit = 10 } = {}) {

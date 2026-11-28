@@ -96,6 +96,7 @@ export function createEgoExplorer({
   llmEngine,
   configStore,
   traceHub,
+  humanVerify = null,
   spawnImpl = spawn,
   fetchImpl = globalThis.fetch,
   lookupImpl = dns.lookup,
@@ -159,6 +160,7 @@ export function createEgoExplorer({
 
     if (rawResult.needsHuman) {
       traceHub?.record({ channel: 'system', stage: 'filtered', level: 'warn', summary: `Ego 探索遇人工门禁：${rawResult.reason}` });
+      humanVerify?.recordStudioNeedHuman?.({ url: safeUrl.href, title: rawResult.title || safeUrl.hostname, reason: rawResult.reason, reasonCode: 'captcha' });
       return { ok: false, needsHuman: true, reason: rawResult.reason, url: safeUrl.href };
     }
 
@@ -194,13 +196,15 @@ export function createEgoExplorer({
     const { provider, apiKey } = llmEngine.resolveProvider(providerId);
 
     if (isAgyCliProvider(provider)) {
+      const cfg = configStore.load();
+      const visProvider = { ...provider, model: String(cfg.vision?.model || 'gemini-3.8-flash-low') };
       const res = await runAgyChat({
-        provider,
+        provider: visProvider,
         system: '你是小鲸。请基于给定本地截图文件进行只读视觉理解，直接说重点，不要修改任何文件。',
         messages: [{ role: 'user', content: `请读取本地图片文件 ${fullPath}，并回答：${question}` }],
         timeoutMs: 90000,
       });
-      return { ok: true, mode: 'agy_cli_vision', model: provider.model, analysis: res.text };
+      return { ok: true, mode: 'agy_cli_vision', model: visProvider.model, analysis: res.text };
     }
 
     if (!provider.supportsVision) {

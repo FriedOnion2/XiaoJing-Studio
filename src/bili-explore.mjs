@@ -133,11 +133,82 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
       ok: true,
       video: {
         ...mapVideoCard(d),
+        aid: Number(d.aid || 0) || 0,
+        pic: String(d.pic || '').trim(),
+        durationSec: Number(d.duration || 0) || 0,
         desc: String(d.desc || '').trim().slice(0, 1000),
         pubdate: d.pubdate ? new Date(Number(d.pubdate) * 1000).toISOString() : '',
         reply: Number(d.stat?.reply || 0),
         coin: Number(d.stat?.coin || 0),
         favorite: Number(d.stat?.favorite || 0),
+      },
+    };
+  }
+
+  /** 深度看视频：封面图 + 官方进度条多帧画面雪碧图（覆盖整段视频） + 高赞热评 + 3.8 视觉理解 */
+  async function fetchVideoRichContext(bvidInput, { visionEngine = null, channel = 'system', correlationId = '' } = {}) {
+    const base = await fetchVideoDetail(bvidInput);
+    const v = base.video;
+    const acc = loadBiliAccountReadOnly(home);
+
+    let storyboardUrls = [];
+    try {
+      const vsRes = await fetchImpl(`https://api.bilibili.com/x/player/videoshot?bvid=${encodeURIComponent(v.bvid)}&index=1`, {
+        headers: acc.headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (vsRes.ok) {
+        const vs = await vsRes.json().catch(() => ({}));
+        if (vs?.code === 0 && Array.isArray(vs?.data?.image)) {
+          storyboardUrls = vs.data.image.slice(0, 2).map((u) => (String(u).startsWith('//') ? `https:${u}` : String(u)));
+        }
+      }
+    } catch {}
+
+    let hotComments = [];
+    if (v.aid) {
+      try {
+        const rpRes = await fetchImpl(`https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(String(v.aid))}&sort=2&ps=6`, {
+          headers: acc.headers,
+          signal: AbortSignal.timeout(8000),
+        });
+        if (rpRes.ok) {
+          const rp = await rpRes.json().catch(() => ({}));
+          if (rp?.code === 0 && Array.isArray(rp?.data?.replies)) {
+            hotComments = rp.data.replies
+              .slice(0, 5)
+              .map((r) => String(r?.content?.message || '').replace(/\s+/g, ' ').trim().slice(0, 120))
+              .filter(Boolean);
+          }
+        }
+      } catch {}
+    }
+
+    let visualSummary = '';
+    let visionModel = '';
+    const mediaUrls = [v.pic, ...storyboardUrls].filter(Boolean).slice(0, 3);
+    if (visionEngine?.describeImages && mediaUrls.length) {
+      const vis = await visionEngine.describeImages({
+        urls: mediaUrls,
+        headers: { referer: 'https://www.bilibili.com/' },
+        prompt: `你正在帮小鲸看 B 站视频《${v.title}》（UP:${v.author}）。第 1 张通常是视频封面，后面是按时间顺序排列的 10x10 视频多帧画面雪碧图（从头到尾覆盖整段视频）。请按时间顺序简洁概括视频实际展示了哪些画面、镜头/场景变化、屏幕里的关键文字或内容看点（220字以内，纯文本，不要编造看不清的字）。`,
+        channel,
+        correlationId,
+      });
+      if (vis?.ok && vis.description) {
+        visualSummary = vis.description;
+        visionModel = vis.model || '';
+      }
+    }
+
+    return {
+      ok: true,
+      video: {
+        ...v,
+        storyboardCount: storyboardUrls.length,
+        hotComments,
+        visualSummary,
+        visionModel,
       },
     };
   }
@@ -228,5 +299,5 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     return { ok: true, msgKey: j?.data?.msg_key || '', chars: clean.length };
   }
 
-  return { status, fetchPopular, searchVideos, fetchVideoDetail, fetchMyDynamics, sendOwnerDm };
+  return { status, fetchPopular, searchVideos, fetchVideoDetail, fetchVideoRichContext, fetchMyDynamics, sendOwnerDm };
 }

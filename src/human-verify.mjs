@@ -1,0 +1,297 @@
+/**
+ * 小鲸独立舱 · 人工协助验证中心（Human Verification Center，零外部依赖）。
+ *
+ * 严格边界：
+ *   1. 绝不自动解题、点击或绕过任何验证码 / 登录墙；
+ *   2. 仅负责汇总待人工处理的页面（兼容 F:\鱼\autonomous\interest-state.json 与独立舱 Ego 门禁记录），
+ *      一键弹出加载小鲸专属域名 profile（browser-profiles/<host>）的可见浏览器窗口，由老爹亲自操作；
+ *   3. 老爹确认完成后写入 `ready_to_retry` 允许重读，或一键跳过不再提醒。
+ */
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { atomicWriteFile } from './config.mjs';
+import { assertSafePublicUrl } from './web-explore.mjs';
+
+const BROWSER_CANDIDATES = [
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+];
+
+const ACTIONABLE_CODES = new Set(['captcha', 'login_required']);
+const ACTIVE_STATUSES = new Set(['pending', 'reported', 'retry_failed']);
+
+function readJsonSafe(file, fallback) {
+  try {
+    if (!file || !fs.existsSync(file)) return fallback;
+    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return fallback;
+  }
+}
+
+export function detectDesktopBrowser() {
+  return BROWSER_CANDIDATES.find((p) => fs.existsSync(p)) || '';
+}
+
+export function resolveProfileDirForUrl(autonomousDir, rawUrl) {
+  const u = new URL(String(rawUrl));
+  const safeHost = u.hostname.toLowerCase().replace(/[^a-z0-9.-]/g, '_');
+  const base = autonomousDir || path.resolve('data');
+  return { host: u.hostname.toLowerCase(), profileDir: path.join(base, 'browser-profiles', safeHost) };
+}
+
+export function createHumanVerifyService({ configStore, traceHub = null, spawnImpl = spawn, lookupImpl = undefined }) {
+  const studioQueueFile = path.join(configStore.dataDir, 'human-verify-queue.json');
+  const overridesFile = path.join(configStore.dataDir, 'human-verify-overrides.json');
+
+  function readOverrides() {
+    const obj = readJsonSafe(overridesFile, {});
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  }
+
+  function writeOverride(id, patch) {
+    const all = readOverrides();
+    all[String(id)] = { ...(all[String(id)] || {}), ...patch };
+    atomicWriteFile(overridesFile, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  function getDaemonStatePath() {
+    const cfg = configStore.load();
+    const autoDir = cfg.paths?.autonomousDir || '';
+    return autoDir ? path.join(autoDir, 'interest-state.json') : '';
+  }
+
+  function getAutonomousDir() {
+    const cfg = configStore.load();
+    return cfg.paths?.autonomousDir || configStore.dataDir;
+  }
+
+  function readStudioQueue() {
+    const arr = readJsonSafe(studioQueueFile, []);
+    return Array.isArray(arr) ? arr : [];
+  }
+
+  function writeStudioQueue(list) {
+    atomicWriteFile(studioQueueFile, `${JSON.stringify(list.slice(0, 80), null, 2)}\n`, { mode: 0o600 });
+  }
+
+  function recordStudioNeedHuman({ url, title = '', reason = '', reasonCode = 'captcha' } = {}) {
+    const cleanUrl = String(url || '').trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) return null;
+    let host = '';
+    try { host = new URL(cleanUrl).hostname.toLowerCase(); } catch { return null; }
+    const queue = readStudioQueue();
+    const now = new Date().toISOString();
+    const existing = queue.find((x) => x.url === cleanUrl && ACTIVE_STATUSES.has(x.status));
+    if (existing) {
+      existing.lastSeenAt = now;
+      existing.reason = reason || existing.reason;
+      writeStudioQueue(queue);
+      return existing;
+    }
+    const item = {
+      id: `st-${crypto.createHash('sha1').update(`${cleanUrl}:${now}`).digest('hex').slice(0, 10)}`,
+      source: 'studio',
+      url: cleanUrl,
+      domain: host,
+      title: String(title || host).slice(0, 120),
+      reasonCode: ACTIONABLE_CODES.has(reasonCode) ? reasonCode : 'captcha',
+      reason: String(reason || '页面要求人工完成验证码或登录').slice(0, 200),
+      status: 'pending',
+      createdAt: now,
+      lastSeenAt: now,
+    };
+    queue.unshift(item);
+    writeStudioQueue(queue);
+    traceHub?.record({ channel: 'system', stage: 'info', level: 'warn', summary: `新增待老爹协助验证：${item.title} (${host})` });
+    return item;
+  }
+
+  function listRequests({ includeBlocked = false, includeCompleted = false } = {}) {
+    const out = [];
+    const autoDir = getAutonomousDir();
+
+    // 1) 独立舱自身队列
+    for (const item of readStudioQueue()) {
+      const active = ACTIVE_STATUSES.has(item.status);
+      if (!includeCompleted && !active && item.status !== 'ready_to_retry') continue;
+      out.push({
+        ...item,
+        source: 'studio',
+        profileDir: resolveProfileDirForUrl(autoDir, item.url).profileDir,
+      });
+    }
+
+    // 2) 兼容旧版守护进程 interest-state.json 的待验证记录（叠加本地状态覆盖，防止低权限写旧目录失败）
+    const overrides = readOverrides();
+    const statePath = getDaemonStatePath();
+    const st = readJsonSafe(statePath, null);
+    if (st && Array.isArray(st.verificationRequests)) {
+      for (const r of st.verificationRequests) {
+        const actionable = ACTIONABLE_CODES.has(r.reasonCode);
+        if (!includeBlocked && !actionable) continue;
+        const effStatus = String(overrides[String(r.id)]?.status || r.status || 'pending');
+        const active = ACTIVE_STATUSES.has(effStatus);
+        if (!includeCompleted && !active && effStatus !== 'ready_to_retry') continue;
+        let profileDir = '';
+        try { profileDir = resolveProfileDirForUrl(autoDir, r.url).profileDir; } catch {}
+        out.push({
+          id: String(r.id),
+          candidateId: String(r.candidateId || ''),
+          source: 'daemon',
+          url: String(r.url || ''),
+          domain: String(r.domain || ''),
+          title: String(r.title || r.domain || r.url),
+          reasonCode: String(r.reasonCode || 'captcha'),
+          reason: String(r.reason || ''),
+          status: effStatus,
+          lastSeenAt: overrides[String(r.id)]?.updatedAt || r.lastSeenAt || r.createdAt || '',
+          profileDir,
+        });
+      }
+    }
+
+    const pendingCount = out.filter((x) => ACTIVE_STATUSES.has(x.status) && ACTIONABLE_CODES.has(x.reasonCode)).length;
+    return {
+      ok: true,
+      browserPath: detectDesktopBrowser(),
+      pendingCount,
+      items: out,
+    };
+  }
+
+  async function openVerifyWindow({ id = '', source = '', url = '', shared = false } = {}) {
+    let targetUrl = String(url || '').trim();
+    let itemTitle = '';
+    if (!targetUrl && id) {
+      const found = listRequests({ includeBlocked: true, includeCompleted: true }).items
+        .find((x) => x.id === String(id) && (!source || x.source === source));
+      if (!found) throw new Error(`未找到待验证条目：${id}`);
+      targetUrl = found.url;
+      itemTitle = found.title;
+    }
+    if (!targetUrl && shared) targetUrl = 'https://accounts.google.com/';
+    if (!targetUrl) throw new Error('缺少需要打开的验证网址');
+    await assertSafePublicUrl(targetUrl, { lookupImpl });
+
+    const browser = detectDesktopBrowser();
+    if (!browser) throw new Error('本机未检测到 Chrome 或 Edge 浏览器');
+
+    const { host, profileDir: preferredProfile } = resolveProfileDirForUrl(getAutonomousDir(), targetUrl);
+    const safeHost = host.replace(/[^a-z0-9.-]/g, '_');
+    const candidates = shared
+      ? [
+        path.join(configStore.dataDir, 'browser-profiles', 'xiaojing-shared'),
+        path.join(os.homedir(), 'AppData', 'LocalLow', 'XiaoJingStudio', 'browser-profiles', 'xiaojing-shared'),
+      ]
+      : [
+        preferredProfile,
+        path.join(configStore.dataDir, 'browser-profiles', safeHost),
+        path.join(os.homedir(), 'AppData', 'LocalLow', 'XiaoJingStudio', 'browser-profiles', safeHost),
+      ];
+    let profileDir = '';
+    let lastMkErr = null;
+    for (const dir of candidates) {
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        profileDir = dir;
+        break;
+      } catch (err) {
+        lastMkErr = err;
+      }
+    }
+    if (!profileDir) throw new Error(`无法创建浏览器档案目录：${lastMkErr?.message || '权限不足'}`);
+
+    const args = [
+      `--user-data-dir=${profileDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      targetUrl,
+    ];
+    const child = spawnImpl(browser, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    child?.unref?.();
+
+    traceHub?.record({
+      channel: 'system',
+      stage: 'info',
+      summary: `已为老爹弹出${shared ? '小鲸常驻共享' : '可见验证'}浏览器窗口：${itemTitle || host}（profile: ${shared ? 'xiaojing-shared' : host}）`,
+      meta: { url: targetUrl, profileDir, shared: Boolean(shared) },
+    });
+    return { ok: true, url: targetUrl, host, profileDir, browser, shared: Boolean(shared) };
+  }
+
+  function updateRequestStatus({ id, source = '', action = 'resolve', userAction = 'verification' } = {}) {
+    if (!id) throw new Error('缺少验证条目 id');
+    const now = new Date().toISOString();
+
+    if (source === 'studio' || String(id).startsWith('st-')) {
+      const queue = readStudioQueue();
+      const item = queue.find((x) => x.id === String(id));
+      if (!item) throw new Error(`未找到独立舱验证条目：${id}`);
+      item.status = action === 'dismiss' ? 'dismissed' : 'ready_to_retry';
+      item.userAction = userAction;
+      item.lastSeenAt = now;
+      writeStudioQueue(queue);
+      traceHub?.record({ channel: 'system', stage: 'info', summary: `验证条目「${item.title}」已标记为 ${item.status}` });
+      return { ok: true, item };
+    }
+
+    const statePath = getDaemonStatePath();
+    const st = readJsonSafe(statePath, null);
+    if (!st || !Array.isArray(st.verificationRequests)) throw new Error('未找到守护进程 interest-state.json');
+    const req = st.verificationRequests.find((x) => String(x.id) === String(id));
+    if (!req) throw new Error(`未找到验证条目：${id}`);
+    const cand = Array.isArray(st.candidates) ? st.candidates.find((c) => String(c.id) === String(req.candidateId)) : null;
+
+    if (action === 'dismiss') {
+      req.status = 'dismissed';
+      req.resolvedAt = now;
+      req.lastSeenAt = now;
+      if (cand) cand.status = 'ignored';
+    } else {
+      req.status = 'ready_to_retry';
+      req.reportedAt = req.reportedAt || now;
+      req.userAction = String(userAction || 'verification').slice(0, 80);
+      req.resolvedAt = null;
+      req.lastSeenAt = now;
+      if (cand) {
+        cand.status = 'discovered';
+        cand.retryAfterAt = null;
+        cand.manualRetryAvailable = true;
+        cand.authRetryGranted = true;
+        cand.verificationRequired = true;
+        cand.verificationRequestId = req.id;
+      }
+      if (Array.isArray(st.events)) {
+        st.events.push({ at: now, kind: 'verification_resolved_by_user', candidateId: cand?.id || req.candidateId, requestId: req.id, userAction: req.userAction });
+        st.events = st.events.slice(-Number(st.guardrails?.maxEvents || 500));
+      }
+    }
+    st.updatedAt = now;
+    let syncedToDaemon = true;
+    try {
+      atomicWriteFile(statePath, `${JSON.stringify(st, null, 2)}\n`, { mode: 0o644 });
+    } catch {
+      syncedToDaemon = false;
+    }
+    writeOverride(req.id, { status: req.status, userAction: req.userAction || '', updatedAt: now });
+    traceHub?.record({
+      channel: 'system',
+      stage: 'info',
+      summary: `已更新验证条目「${req.title || req.domain}」为 ${req.status}${syncedToDaemon ? '' : '（已记入独立舱本地状态）'}`,
+    });
+    return { ok: true, request: req, syncedToDaemon };
+  }
+
+  return {
+    listRequests,
+    recordStudioNeedHuman,
+    openVerifyWindow,
+    updateRequestStatus,
+  };
+}

@@ -44,6 +44,7 @@ export function createAutonomousLoop({
   llmEngine,
   interestLoop = null,
   biliExplorer = null,
+  visionEngine = null,
   qqService = null,
   traceHub,
 }) {
@@ -94,10 +95,14 @@ export function createAutonomousLoop({
       }
     } catch {}
 
+    const cfg = configStore.load();
+    const useVideoVision = cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null;
     const detailed = [];
     for (const item of pool.slice(0, 2)) {
       try {
-        const d = await biliExplorer.fetchVideoDetail(item.bvid);
+        const d = biliExplorer.fetchVideoRichContext
+          ? await biliExplorer.fetchVideoRichContext(item.bvid, { visionEngine: useVideoVision, channel: 'autonomous', correlationId: corrId })
+          : await biliExplorer.fetchVideoDetail(item.bvid);
         if (d?.video) detailed.push(d.video);
       } catch {
         detailed.push(item);
@@ -216,10 +221,12 @@ export function createAutonomousLoop({
     }
 
     const biliBlock = biliVideos.length
-      ? `【刚才自己在 B 站刷到并点开看的真实视频】\n${biliVideos.map((v, i) => (
+      ? `【刚才自己在 B 站刷到并深度看完的真实视频（含多帧画面识图与热评）】\n${biliVideos.map((v, i) => (
         `${i + 1}. 《${v.title}》（UP:${v.author || '未知'} · 播放 ${v.play || 0} · ${v.bvid}）\n`
         + `   链接：${v.url || `https://www.bilibili.com/video/${v.bvid}`}\n`
-        + `   简介：${String(v.desc || '无').slice(0, 220)}`
+        + `   简介：${String(v.desc || '无').slice(0, 180)}`
+        + (v.visualSummary ? `\n   视频多帧画面内容：${v.visualSummary}` : '')
+        + (v.hotComments?.length ? `\n   热评摘录：${v.hotComments.slice(0, 2).join(' | ')}` : '')
       )).join('\n')}`
       : '';
 

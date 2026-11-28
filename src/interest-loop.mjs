@@ -49,6 +49,7 @@ export function createInterestLoop({
   exploreCache,
   memoryEngine,
   llmEngine,
+  visionEngine = null,
   traceHub,
 }) {
   const graphFile = path.join(configStore.dataDir, 'interest-graph.json');
@@ -154,20 +155,44 @@ export function createInterestLoop({
     if (!digest) {
       let rawText = `${top.title}\n${top.snippet || ''}`;
       let links = [];
+      let pageImages = [];
       if (!isAuthSource && top.url) {
         try {
           const page = await webExplorer.readPage({ url: top.url, renderJs: false, maxChars: 6000 });
           rawText = page.text || rawText;
           links = page.links || [];
+          pageImages = Array.isArray(page.images) ? page.images : [];
         } catch {}
+        // 若常规抓取拿到的正文过短（SPA/动态渲染页），自动降级用 Ego 多步滚动展开深挖（遇验证墙自动记入协助验证）
+        if (rawText.length < 300 && egoExplorer?.exploreInteractive) {
+          try {
+            const egoFallback = await egoExplorer.exploreInteractive({ url: top.url, scrollSteps: 2, captureScreenshot: false });
+            if (egoFallback?.ok && egoFallback.digest) digest = egoFallback.digest;
+          } catch {}
+        }
       }
-      digest = exploreCache.spillAndSummarize({
-        title: top.title || chosen.topic,
-        url: top.url || '',
-        source: usedChannel,
-        rawText,
-        links,
-      });
+      if (!digest) {
+        const cfg = configStore.load();
+        if (pageImages.length && visionEngine?.describeImages && cfg.vision?.enabled !== false && cfg.vision?.enableInBrowse !== false) {
+          try {
+            const vis = await visionEngine.describeImages({
+              urls: pageImages.slice(0, 2),
+              prompt: `这是网页《${top.title || chosen.topic}》中的关键配图。请简明概括图里展示的核心信息、图表结论或视觉内容（140字内，纯文本）。`,
+              channel: 'autonomous',
+            });
+            if (vis?.ok && vis.description) {
+              rawText = `${rawText}\n\n【网页关键配图（3.8识图）】\n${vis.description}`;
+            }
+          } catch {}
+        }
+        digest = exploreCache.spillAndSummarize({
+          title: top.title || chosen.topic,
+          url: top.url || '',
+          source: usedChannel,
+          rawText,
+          links,
+        });
+      }
     }
 
     // 3. 提炼 ≤200 字知识卡片（可选调用模型，默认零费用结构化提炼）

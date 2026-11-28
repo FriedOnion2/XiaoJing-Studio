@@ -15,11 +15,11 @@
 | 维度 | 能力亮点 |
 | :--- | :--- |
 | **零依赖底座** | 0 个第三方 `node_modules`，纯原生 Node.js 24 + ESM 模块，启动毫秒级、维护成本极低 |
-| **原生独立桌面壳** | C# WinForms + `Microsoft.Web.WebView2` 封装为 `XiaoJingStudio.exe`，脱离浏览器标签页、绕过系统代理环路、内置「⚡ 重启本地服务」热重载 |
+| **原生独立桌面壳** | C# WinForms + `Microsoft.Web.WebView2` 封装为 `XiaoJingStudio.exe`，脱离浏览器标签页、内置托管 SnowLuma QQ 协议端、绕过系统代理环路、支持托盘控制与窗内「⚡ 重启本地服务」热重载 |
 | **人格预算与去 AI 味** | 直接挂载 `IDENTITY.md` 为唯一真相源，**KV-Cache 稳定静态前缀 + 动态尾部**设计，按通道瘦身常驻核心并按话题动态唤醒长篇章节；源头提示词 + 出站清洗双重干掉 `**`、`###` 等 AI 排版味 |
 | **四层认知连续记忆** | 共用 `continuity.sqlite`（WAL 并发安全）：**ACT-R 四维打分** + BGE-M3 异步向量补算 + 遗忘库高阈值唤起 + `supersedes` 双时间线替代 + 48h 暂存门控与睡眠期整合 + 滚动摘要 + 私域只读冷档案 `[[RECALL_ARCHIVE:]]`，群聊严格隔离 |
-| **多模型分级调度** | 默认走官方 Antigravity CLI（`agy`）零配置直连：日常对话用高性价比 `Gemini 4 Hydrogen Low`，深度自我迭代按需切 `Gemini 4 Neon Medium`，同时兼容任意 OpenAI 接口与本地模型 |
-| **先理解再多轮自主联网** | 不再拿口语原话盲搜：先由模型理解上下文意图，再自主发起最多 **12 轮 / 单轮 4 并行 / 累计 24 次**的联网搜索、网页正文抓取与 B 站只读检索，够用即停 |
+| **多模型分级调度 + 专职识图** | 日常对话跑 `Gemini 4 Hydrogen Low`，深度自我迭代按需切 `Gemini 4 Neon Medium`，**单纯看图专走 `Gemini 3.8 Flash Low`**（波动自动降级 4 代）——覆盖 QQ 群/私聊发图、独立舱传图/`Ctrl+V` 贴图、B 站多帧画面雪碧图看视频与网页关键配图 |
+| **先理解再多轮自主联网** | 不再拿口语原话盲搜：先由模型理解上下文意图，再自主发起最多 **12 轮 / 单轮 4 并行 / 累计 24 次**的联网搜索、网页正文抓取与 B 站检索；遇 SPA 动态页自动切 Ego 浏览器兜底，支持本机隔离常驻登录档案与 **「🔐 协助验证」** 人工过验证窗口 |
 | **无人值守自主上网与 B 站私信** | 内置好奇心闭环（09:00–23:00 定时自动唤醒）：自动探索权威源与 B 站热门/兴趣视频，落盘知识卡片并沉淀入共享记忆库；刷到喜欢的视频直接在 **B 站专属私信**分享给主人（硬锁唯一对象 + BV 去重 + 防刷屏） |
 | **三层安全自我迭代** | 认知复盘自动沉淀（L1） + 沙盒自建技能箱（L2） + 隔离沙盒跑全套单测的代码 Self-PR 与一键回滚（L3），隐私红线硬锁死 |
 | **全链路可观测** | 实时 SSE 追踪账本记录 `received → filtered → recall → llm → guard → sent` 每一步，彻底告别静默不回与黑盒报错 |
@@ -86,7 +86,7 @@ flowchart TB
 
 ---
 
-## 目录与模块全景（25 个核心源码模块）
+## 目录与模块全景（27 个核心源码模块）
 
 ```text
 XiaoJing-Studio/
@@ -104,8 +104,10 @@ XiaoJing-Studio/
 │   ├── agy-cli.mjs              # 官方 Antigravity CLI 适配器（流式输出 + 55s 超时自动重试）
 │   ├── auto-grounding.mjs       # 确定性目标（BV号 / 公网URL / B站热门）前置直取与去噪
 │   ├── proactive-search.mjs     # 模型自主多轮检索编排器（12轮/4并行/24次/去重/流式防泄漏）
-│   ├── web-explore.mjs          # SSRF 防护、Bing RSS/DDG/Wiki 免费搜索、正文与 RSS 解析
-│   ├── bili-explore.mjs         # B 站热门/搜索/BV详情浏览 + 仅限唯一绑定主人的安全私信发送
+│   ├── web-explore.mjs          # SSRF 防护、免费搜索、正文与配图提取、登录档案复用与 Ego 自动兜底
+│   ├── bili-explore.mjs         # B 站热门/搜索/多帧雪碧图看视频/热评 + 仅限唯一绑定主人的安全私信
+│   ├── vision.mjs               # 专职 3.8 视觉通道（QQ/独立舱/B站多帧/网页配图，自动降级 4 代）
+│   ├── human-verify.mjs         # 人工协助验证中心（汇总验证墙 + 弹出隔离专属浏览器，零自动绕过）
 │   ├── explore-cache.mjs        # Spill-to-Disk 落盘缓存（长文压缩为高密卡片，省 ≥75% token）
 │   ├── authority-sources.mjs    # 五大权威只读源（Wikipedia / arXiv / OpenAlex / GitHub / Bangumi）
 │   ├── ego-explorer.mjs         # 无头浏览器多步交互、截图多模态读图与 CAPTCHA 人机门禁
@@ -119,13 +121,14 @@ XiaoJing-Studio/
 │   ├── evolution-store.mjs      # 迭代提案存储、自学习笔记、原子快照备份与一键回滚
 │   └── self-evolution.mjs       # 三层自我迭代调度引擎（L1认知复盘 / L2技能设计 / L3代码PR）
 ├── ui/
-│   ├── index.html               # 8 大工作台界面（含待审批角标与透视面板）
-│   ├── app.js                   # 主交互逻辑（SSE 流式对话、记忆管理、探索与诊断看板）
+│   ├── index.html               # 9 大工作台界面（含传图/贴图、待审批角标与协助验证角标）
+│   ├── app.js                   # 主交互逻辑（SSE 流式对话、传图/Ctrl+V 贴图、记忆与诊断看板）
 │   ├── evolution.js             # 「🧬 自我迭代」面板交互（复盘、技能审批、Diff 预览与回滚）
+│   ├── verify.js                # 「🔐 协助验证」面板交互（常驻/单域验证浏览器弹窗、重读与跳过）
 │   ├── styles.css               # 深海暗色主题样式
 │   ├── xiaojing.png / .ico      # 自定义海洋鲸鱼多分辨率图标
 ├── tests/
-│   └── test-all.mjs             # 17 项全链路离线自动化测试（零网络、零费用、临时目录全隔离）
+│   └── test-all.mjs             # 19 项全链路离线自动化测试（零网络、零费用、临时目录全隔离）
 ├── package.json
 └── .gitignore
 ```
@@ -197,7 +200,7 @@ XiaoJing-Studio/
 git clone https://github.com/FriedOnion2/XiaoJing-Studio.git
 cd XiaoJing-Studio
 
-# 2. 运行全链路离线自动化测试（17/17 项，零网络、零费用、全临时目录隔离）
+# 2. 运行全链路离线自动化测试（19/19 项，零网络、零费用、全临时目录隔离）
 node tests/test-all.mjs
 
 # 3. 启动本地控制服务（默认监听 http://127.0.0.1:3210）
@@ -216,9 +219,9 @@ node src/server.mjs
 
 ---
 
-## 自动化测试覆盖（17/17）
+## 自动化测试覆盖（19/19）
 
-运行 `node tests/test-all.mjs` 将在完全隔离的临时目录中验证全部 17 项核心链路（零真实网络、零外部文件副作用）：
+运行 `node tests/test-all.mjs` 将在完全隔离的临时目录中验证全部 19 项核心链路（零真实网络、零外部文件副作用）：
 
 1. QQ 群聊真实 OneBot `at` 段放行与纯文本假 `@` 拦截
 2. 出站隐私硬闸（真名 / 盘符路径 / API 密钥）与去 `**` / 固定回执清洗
@@ -237,3 +240,5 @@ node src/server.mjs
 15. 48 小时重要性门控暂存、按域睡眠整合、短期滚动摘要与跨通道主人便签跨重启持久化
 16. 临时 SQLite 只读语义画像投影、FTS5/LIKE 冷档案检索、`[[RECALL_ARCHIVE:]]` 流式防泄漏与群聊硬禁止
 17. 自主唤醒逛 B 站看视频详情并在 B 站专属私信分享（含 BV 去重与 90 分钟冷却防刷屏）
+18. 人工协助验证中心（待验证汇总、专属档案弹窗、SSRF 拦截、标记重读与跳过，零绕过）
+19. 专用 3.8 识图通道（失败降级 4 代）、QQ 提图、B 站多帧雪碧图 + 热评、网页配图、登录档案复用与 SPA 自动 Ego 兜底

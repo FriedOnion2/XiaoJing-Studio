@@ -266,6 +266,15 @@ export function createDefaultConfig(dataDir) {
       providerId: 'antigravity-neon-medium',
       model: 'gemini-4-neon-medium',
     },
+    vision: {
+      enabled: true,
+      model: 'gemini-3.8-flash-low',
+      fallbackModel: 'gemini-4-hydrogen-low',
+      enableInQq: true,
+      enableInDirect: true,
+      enableInBili: true,
+      enableInBrowse: true,
+    },
   };
 }
 
