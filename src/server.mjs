@@ -36,6 +36,9 @@ import { createSelfSkillsStore } from './self-skills.mjs';
 import { createSelfEvolutionEngine } from './self-evolution.mjs';
 import { createHumanVerifyService } from './human-verify.mjs';
 import { createVisionEngine } from './vision.mjs';
+import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from './capability-import.mjs';
+import { importMemoriesIncremental } from './memory-import.mjs';
+import { CAPABILITY_ROLES, resolveRoleTarget } from './capability-router.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(APP_ROOT, 'ui');
@@ -108,6 +111,7 @@ export function createXiaoJingApp({
   const visionEngine = createVisionEngine({
     configStore,
     traceHub,
+    budgetLedger,
     fetchImpl,
     ...(spawnImpl ? { spawnImpl } : {}),
     ...(lookupImpl ? { lookupImpl } : {}),
@@ -128,6 +132,7 @@ export function createXiaoJingApp({
   const egoExplorer = createEgoExplorer({
     exploreCache,
     llmEngine,
+    visionEngine,
     configStore,
     traceHub,
     humanVerify,
@@ -238,7 +243,7 @@ export function createXiaoJingApp({
       },
       {
         key: 'bge',
-        title: '本机 BGE-M3 语义召回 (127.0.0.1:8098)',
+        title: bge.mode === 'external' ? '外部向量 Embedding API' : '本机 BGE-M3 语义召回 (127.0.0.1:8098)',
         independent: bge.ok,
         detail: bge.ok ? `在线 · ${bge.model}` : '未在线（自动降级为本地词项检索，不影响运行）',
       },
@@ -269,7 +274,7 @@ export function createXiaoJingApp({
     const pathname = urlObj.pathname;
 
     // 静态前端资源（首页安全注入本机回环令牌，仅限 127.0.0.1）
-    if (req.method === 'GET' && ['/', '/index.html', '/styles.css', '/app.js', '/evolution.js', '/verify.js', '/xiaojing.png', '/xiaojing.ico', '/favicon.ico'].includes(pathname)) {
+    if (req.method === 'GET' && ['/', '/index.html', '/styles.css', '/app.js', '/capabilities.js', '/evolution.js', '/verify.js', '/xiaojing.png', '/xiaojing.ico', '/favicon.ico'].includes(pathname)) {
       const rel = pathname === '/' ? 'index.html' : pathname === '/favicon.ico' ? 'xiaojing.ico' : pathname.slice(1);
       const file = path.join(UI_DIR, rel);
       if (!fs.existsSync(file)) {
@@ -466,6 +471,78 @@ export function createXiaoJingApp({
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/memory/import') {
+        const body = await readJsonBody(req, 4 * 1024 * 1024);
+        const result = await importMemoriesIncremental(memoryEngine, body);
+        if (!result.dryRun) {
+          traceHub.record({
+            channel: 'system',
+            stage: 'info',
+            summary: `增量导入记忆 ${result.importedCount} 条（跳过重复 ${result.skippedDuplicates} 条 · 向量 ${result.vectorsUpdated}）`,
+          });
+        }
+        sendJson(res, 200, { ...result, stats: memoryEngine.stats() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/memory/rebuild-vectors') {
+        const body = await readJsonBody(req);
+        const result = await memoryEngine.backfillVectors(Number(body.limit) || 40, { forceRebuild: Boolean(body.forceRebuild) });
+        sendJson(res, 200, { ok: true, result, stats: memoryEngine.stats() });
+        return;
+      }
+
+      // ── 四大能力外部 API 分开导入、导出与连通测试 ──
+      if (req.method === 'GET' && pathname === '/api/capabilities/overview') {
+        const secrets = configStore.getMaskedSecretsSummary();
+        const slots = {};
+        for (const role of CAPABILITY_ROLES) {
+          const resolved = resolveRoleTarget(configStore, role);
+          const p = resolved.provider || resolved;
+          slots[role] = {
+            mode: resolved.mode,
+            protocol: p.protocol || 'openai-chat',
+            baseURL: p.baseURL || '',
+            model: p.model || '',
+            hasKey: Boolean(secrets.roles?.[role]?.configured || resolved.apiKey),
+            maskedKey: secrets.roles?.[role]?.masked || '',
+          };
+        }
+        sendJson(res, 200, { ok: true, slots });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/capabilities/import') {
+        const body = await readJsonBody(req);
+        const result = importCapabilityConfig(configStore, body);
+        traceHub.record({ channel: 'system', stage: 'info', summary: `能力槽位「${result.role}」已分开导入（${result.imported.protocol} · ${result.imported.model || result.imported.baseURL}）` });
+        sendJson(res, 200, { ...result, secrets: configStore.getMaskedSecretsSummary(result.config) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/capabilities/reset') {
+        const body = await readJsonBody(req);
+        const result = resetCapabilityConfig(configStore, body.role);
+        traceHub.record({ channel: 'system', stage: 'info', summary: `能力槽位「${result.role}」已重置为默认方式` });
+        sendJson(res, 200, { ...result, secrets: configStore.getMaskedSecretsSummary(result.config) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/capabilities/test') {
+        const body = await readJsonBody(req);
+        const probe = await testCapabilityConnection({
+          configStore, llmEngine, visionEngine, memoryEngine, role: body.role || 'thinking', livePing: Boolean(body.livePing),
+        });
+        sendJson(res, 200, { ok: true, probe });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/capabilities/export') {
+        const role = urlObj.searchParams.get('role') || 'thinking';
+        sendJson(res, 200, { ok: true, template: exportCapabilityConfig(configStore, role) });
+        return;
+      }
+
       // ── 模型连通性测试（只读 /models，不扣生成费用） ──
       if (req.method === 'POST' && pathname === '/api/llm/test') {
         const body = await readJsonBody(req);
@@ -583,7 +660,9 @@ export function createXiaoJingApp({
             traceHub,
             channel: 'direct',
             personaChannel: 'direct',
-            providerId: body.providerId || '',
+            role: body.deepThinking ? 'thinking' : 'chat',
+            proactiveRole: (!body.deepThinking && cfg.thinking?.applyToProactiveSearch) ? 'thinking' : '',
+            providerId: body.deepThinking ? '' : (body.providerId || ''),
             memoryBlock: combinedMemory,
             initialOnline: mergedOnline,
             messages: [...recent, { role: 'user', content: userText }],
@@ -630,6 +709,7 @@ export function createXiaoJingApp({
 
           emit('done', {
             text: cleanReply,
+            reasoning: result.reasoning || '',
             model: result.model,
             providerName: result.providerName,
             requestId: result.requestId,

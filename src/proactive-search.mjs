@@ -149,6 +149,8 @@ export async function runChatWithProactiveSearch({
   traceHub = null,
   channel = 'direct',
   personaChannel = 'direct',
+  role = 'chat',
+  proactiveRole = '',
   providerId = '',
   memoryBlock = '',
   initialOnline = { text: '', info: null },
@@ -193,6 +195,7 @@ export async function runChatWithProactiveSearch({
 
     const reply = await llmEngine.chat({
       channel,
+      role: (roundsUsed > 0 && proactiveRole) ? proactiveRole : role,
       providerId,
       system: promptPack.prompt,
       messages,

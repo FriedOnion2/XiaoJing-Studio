@@ -42,6 +42,7 @@ import { createSelfEvolutionEngine } from '../src/self-evolution.mjs';
 import { createAutonomousLoop } from '../src/autonomous.mjs';
 import { createHumanVerifyService } from '../src/human-verify.mjs';
 import { createVisionEngine, extractHtmlImageUrls } from '../src/vision.mjs';
+import { registerExternalApiTests } from './test-external-apis.mjs';
 
 const results = [];
 async function test(name, fn) {
@@ -1118,6 +1119,8 @@ await test('vision: 专用 3.8 识图（失败自动降级4）、QQ提图、B站
     assert.ok(egoRes.text.includes('自动兜底渲染'));
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
+
+await registerExternalApiTests(test);
 
 const failed = results.filter((r) => !r.ok);
 console.log(`\n[小鲸独立舱] 测试完成：${results.length - failed.length}/${results.length} 通过\n`);

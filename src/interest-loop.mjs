@@ -181,7 +181,7 @@ export function createInterestLoop({
               channel: 'autonomous',
             });
             if (vis?.ok && vis.description) {
-              rawText = `${rawText}\n\n【网页关键配图（3.8识图）】\n${vis.description}`;
+              rawText = `${rawText}\n\n【网页关键配图（${vis.model || '识图'}）】\n${vis.description}`;
             }
           } catch {}
         }
@@ -200,8 +200,10 @@ export function createInterestLoop({
     let cardText = `${digest.coreSummary}${digest.keyFacts[1] ? `；${digest.keyFacts[1]}` : ''}`.slice(0, 200);
     if (useLlm && llmEngine) {
       try {
+        const cfg = configStore.load();
         const llmRes = await llmEngine.chat({
           channel: 'autonomous',
+          role: cfg.thinking?.applyToInterest !== false ? 'thinking' : 'chat',
           system: '你是小鲸。请把下面的探索摘要提炼成不超过 180 字的中文知识卡片，说人话、讲清事实、不编造未出现的内容。',
           messages: [{ role: 'user', content: digest.compactText }],
           stream: false,

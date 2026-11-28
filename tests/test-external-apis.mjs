@@ -1,0 +1,224 @@
+/**
+ * 外部 API 多协议接入 & 四大能力（识图 / 思考 / 迭代 / 记忆管理）分开导入离线测试。
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createConfigStore } from '../src/config.mjs';
+import { createTraceHub } from '../src/trace.mjs';
+import { createBudgetLedger, createLlmEngine } from '../src/llm.mjs';
+import { createVisionEngine } from '../src/vision.mjs';
+import { createMemoryEngine } from '../src/memory.mjs';
+import { createMemoryLifecycle } from '../src/memory-lifecycle.mjs';
+import { createPersonaEngine } from '../src/persona.mjs';
+import { createSelfSkillsStore } from '../src/self-skills.mjs';
+import { createSelfEvolutionEngine } from '../src/self-evolution.mjs';
+import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from '../src/capability-import.mjs';
+import { importMemoriesIncremental } from '../src/memory-import.mjs';
+import { createXiaoJingApp } from '../src/server.mjs';
+
+function makeIsoStore(dir) {
+  const store = createConfigStore({ dataDir: dir });
+  store.save({
+    paths: {
+      continuityDb: path.join(dir, 'continuity.sqlite'),
+      vaultDb: path.join(dir, 'vault.db'),
+      homeDir: dir, coreDir: dir, autonomousDir: dir,
+      identityFile: path.join(dir, 'IDENTITY.md'),
+    },
+    qq: { enabled: false },
+    autonomous: { enabled: false },
+  });
+  return store;
+}
+
+export async function registerExternalApiTests(test) {
+  await test('capabilities: 四项外部 API 分开导入互不覆盖、脱敏导出与独立重置', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-cap-'));
+    try {
+      const cfg = makeIsoStore(tmp);
+      importCapabilityConfig(cfg, { role: 'vision', rawText: 'BASE_URL=https://vis.example.com/v1\nAPI_KEY=sk-vis-secret-1111\nMODEL=gpt-4o-mini' });
+      importCapabilityConfig(cfg, { role: 'thinking', rawText: JSON.stringify({ protocol: 'gemini-native', baseURL: 'https://generativelanguage.googleapis.com/v1beta', apiKey: 'AIza-think-2222', model: 'gemini-2.5-pro' }) });
+      importCapabilityConfig(cfg, { role: 'evolution', rawText: JSON.stringify({ baseURL: 'https://evo.example.com/v1', apiKey: 'sk-evo-3333', model: 'deepseek-coder' }) });
+      importCapabilityConfig(cfg, { role: 'memory_llm', rawText: JSON.stringify({ baseURL: 'https://mem.example.com/v1', apiKey: 'sk-mem-4444', model: 'qwen-plus' }) });
+      importCapabilityConfig(cfg, { role: 'memory_embed', rawText: JSON.stringify({ baseURL: 'https://emb.example.com/v1', apiKey: 'sk-emb-5555', model: 'BAAI/bge-m3' }) });
+
+      const loaded = cfg.load();
+      assert.equal(loaded.vision.mode, 'external');
+      assert.equal(loaded.vision.model, 'gpt-4o-mini');
+      assert.equal(loaded.thinking.protocol, 'gemini-native');
+      assert.equal(loaded.evolution.model, 'deepseek-coder');
+      assert.equal(loaded.memory.llm.model, 'qwen-plus');
+      assert.equal(loaded.memory.embedding.model, 'BAAI/bge-m3');
+
+      const exp = exportCapabilityConfig(cfg, 'thinking');
+      assert.equal(exp.apiKey, '');
+      assert.equal(exp.hasApiKey, true);
+      assert.ok(exp.maskedKey.includes('****'));
+
+      // 仅重置 vision，不影响 thinking / evolution / memory
+      resetCapabilityConfig(cfg, 'vision');
+      const afterReset = cfg.load();
+      assert.equal(afterReset.vision.mode, 'agy-cli');
+      assert.equal(afterReset.thinking.model, 'gemini-2.5-pro');
+      assert.equal(afterReset.evolution.model, 'deepseek-coder');
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('adapters: 多协议(OpenAI/Gemini原生/Anthropic)与思考标签剥离', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-adp-'));
+    try {
+      const cfg = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const ledger = createBudgetLedger(cfg);
+      const calls = [];
+      const mockFetch = async (url, init) => {
+        const u = String(url);
+        calls.push({ url: u, headers: init?.headers || {}, body: init?.body ? JSON.parse(init.body) : null });
+        if (u.includes('openai-think.example')) {
+          return Response.json({ choices: [{ message: { content: '<think>推理草稿</think>最终结论', reasoning_content: '外层思考' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+        }
+        if (u.includes('generativelanguage.googleapis.com')) {
+          return Response.json({ candidates: [{ content: { parts: [{ thought: true, text: 'Gemini思考' }, { text: 'Gemini正文' }] } }], usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4 } });
+        }
+        if (u.includes('api.anthropic.com')) {
+          return Response.json({ content: [{ type: 'thinking', thinking: 'Claude思考' }, { type: 'text', text: 'Claude正文' }], usage: { input_tokens: 9, output_tokens: 6 } });
+        }
+        throw new Error(`unexpected: ${u}`);
+      };
+      const llm = createLlmEngine(cfg, trace, ledger, { fetchImpl: mockFetch });
+
+      importCapabilityConfig(cfg, { role: 'thinking', payload: { baseURL: 'https://openai-think.example/v1', apiKey: 'sk-1', model: 'r1' } });
+      const r1 = await llm.chat({ channel: 'direct', role: 'thinking', messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(r1.text, '最终结论');
+      assert.ok(r1.reasoning.includes('外层思考') && r1.reasoning.includes('推理草稿'));
+
+      importCapabilityConfig(cfg, { role: 'thinking', payload: { protocol: 'gemini-native', apiKey: 'AIza-2', model: 'gemini-2.5-flash', thinkingBudget: 512 } });
+      const r2 = await llm.chat({ channel: 'direct', role: 'thinking', messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(r2.text, 'Gemini正文');
+      assert.equal(r2.reasoning, 'Gemini思考');
+      assert.equal(calls.at(-1).headers['x-goog-api-key'], 'AIza-2');
+
+      importCapabilityConfig(cfg, { role: 'thinking', payload: { protocol: 'anthropic', apiKey: 'sk-ant-3', model: 'claude-sonnet-4-5', thinkingBudget: 1024 } });
+      const r3 = await llm.chat({ channel: 'direct', role: 'thinking', messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(r3.text, 'Claude正文');
+      assert.equal(r3.reasoning, 'Claude思考');
+      assert.equal(calls.at(-1).headers['x-api-key'], 'sk-ant-3');
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('vision/evolution/memory: 四大能力走独立外部 API + 记忆增量导入 + 维度防护', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-full-'));
+    try {
+      fs.writeFileSync(path.join(tmp, 'IDENTITY.md'), '# 我是谁\n我是小鲸。\n', 'utf8');
+      const cfg = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const ledger = createBudgetLedger(cfg);
+      const seenAuth = [];
+      const mockFetch = async (url, init) => {
+        const u = String(url);
+        seenAuth.push({ url: u, auth: init?.headers?.authorization || '' });
+        if (u.includes('vis-bad.example')) return new Response('upstream err', { status: 502 });
+        if (u.includes('vis-fb.example/v1/chat/completions')) {
+          const body = JSON.parse(init.body);
+          assert.ok(Array.isArray(body.messages[0].content) && body.messages[0].content.some((c) => c.type === 'image_url'));
+          return Response.json({ choices: [{ message: { content: '备用外部视觉识别成功' } }] });
+        }
+        if (u.includes('evo.example/v1/chat/completions')) {
+          return Response.json({ choices: [{ message: { content: '<think>分析日志</think>{"summary":"外部迭代复盘成功","learnings":["已切外部迭代API"]}' } }] });
+        }
+        if (u.includes('memllm.example/v1/chat/completions')) {
+          return Response.json({ choices: [{ message: { content: '老爹偏好深海主题与极简界面。' } }] });
+        }
+        if (u.includes('emb.example/v1/models')) return new Response('not found', { status: 404 });
+        if (u.includes('emb.example/v1/embeddings')) {
+          return Response.json({ model: 'text-emb-4d', data: [{ embedding: [0.6, 0.8, 0, 0] }] });
+        }
+        throw new Error(`unexpected url: ${u}`);
+      };
+
+      importCapabilityConfig(cfg, { role: 'vision', payload: { baseURL: 'https://vis-bad.example/v1', apiKey: 'sk-v1', model: 'v-bad' } });
+      importCapabilityConfig(cfg, { role: 'vision_fallback', payload: { baseURL: 'https://vis-fb.example/v1', apiKey: 'sk-v2', model: 'v-good' } });
+      importCapabilityConfig(cfg, { role: 'evolution', payload: { baseURL: 'https://evo.example/v1', apiKey: 'sk-evo', model: 'evo-model' } });
+      importCapabilityConfig(cfg, { role: 'memory_llm', payload: { baseURL: 'https://memllm.example/v1', apiKey: 'sk-ml', model: 'mem-mini' } });
+      importCapabilityConfig(cfg, { role: 'memory_embed', payload: { baseURL: 'https://emb.example/v1', apiKey: 'sk-emb', model: 'text-emb-4d' } });
+
+      const llm = createLlmEngine(cfg, trace, ledger, { fetchImpl: mockFetch });
+      const vis = createVisionEngine({ configStore: cfg, traceHub: trace, budgetLedger: ledger, fetchImpl: mockFetch });
+      const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      const vRes = await vis.describeImages({ dataUrls: [tinyPng] });
+      assert.equal(vRes.ok, true);
+      assert.equal(vRes.model, 'v-good');
+      assert.ok(vRes.description.includes('备用外部视觉'));
+
+      const mem = createMemoryEngine(cfg, { fetchImpl: mockFetch });
+      const persona = createPersonaEngine(cfg);
+      const skills = createSelfSkillsStore({ dataDir: tmp, traceHub: trace });
+      const evo = createSelfEvolutionEngine({ appRoot: tmp, dataDir: tmp, configStore: cfg, personaEngine: persona, memoryEngine: mem, llmEngine: llm, selfSkills: skills, traceHub: trace });
+      const evoRes = await evo.runCognitiveReflection({ useLlm: true });
+      assert.equal(evoRes.ok, true);
+      assert.equal(evoRes.summary, '外部迭代复盘成功');
+
+      const lifecycle = createMemoryLifecycle({ configStore: cfg, memoryEngine: mem, llmEngine: llm, traceHub: trace });
+      lifecycle.ingestChatTurn({ title: '偏好', userText: '我平时喜欢深海风极简面板和蓝鲸主题的设计', replyText: '好嘞老爹我记着' });
+      const conRes = await lifecycle.consolidateStaging({ useLlm: true, forceAll: true });
+      assert.equal(conRes.ok, true);
+      assert.ok(conRes.promoted >= 1);
+
+      // 增量记忆导入（预览 + 去重 + 禁止误写 group）
+      const dry = await importMemoriesIncremental(mem, {
+        rawText: '- [2026-11-28] **海沟记录** → 马里亚纳海沟是地球最深处。\n- 老爹喜欢冷泡乌龙茶。',
+        visibility: 'group',
+        scopeKey: 'pet',
+        dryRun: true,
+      });
+      assert.equal(dry.readyCount, 2);
+      assert.equal(dry.preview[0].visibility, 'private');
+
+      const imp1 = await importMemoriesIncremental(mem, { rawText: '- **海沟记录** → 马里亚纳海沟是地球最深处。', visibility: 'private', scopeKey: 'pet' });
+      assert.equal(imp1.importedCount, 1);
+      assert.equal(imp1.vectorsUpdated, 1);
+      const imp2 = await importMemoriesIncremental(mem, { rawText: '- **海沟记录** → 马里亚纳海沟是地球最深处。', visibility: 'private', scopeKey: 'pet' });
+      assert.equal(imp2.importedCount, 0);
+      assert.equal(imp2.skippedDuplicates, 1);
+      assert.ok(seenAuth.some((x) => x.url.includes('emb.example') && x.auth === 'Bearer sk-emb'));
+
+      const testEmb = await testCapabilityConnection({ configStore: cfg, llmEngine: llm, visionEngine: vis, memoryEngine: mem, role: 'memory_embed' });
+      assert.equal(testEmb.ok, true);
+      assert.equal(testEmb.dimensions, 4);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('server: capabilities 与 memory/import HTTP 接口鉴权及端到端打通', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-srv-cap-'));
+    let app;
+    try {
+      const app0 = createConfigStore({ dataDir: tmp });
+      makeIsoStore(tmp);
+      app = createXiaoJingApp({ dataDir: tmp, fetchImpl: async () => Response.json({ data: [{ id: 'm1' }] }) });
+      const started = await app.listen(0);
+      const base = started.url;
+      const headers = { 'content-type': 'application/json', 'x-xj-token': started.token };
+
+      const rImp = await fetch(`${base}/api/capabilities/import`, {
+        method: 'POST', headers, body: JSON.stringify({ role: 'thinking', rawText: 'BASE_URL=https://t.example/v1\nAPI_KEY=sk-t\nMODEL=deepseek-reasoner' }),
+      });
+      assert.equal(rImp.status, 200);
+      const jOv = await (await fetch(`${base}/api/capabilities/overview`, { headers })).json();
+      assert.equal(jOv.slots.thinking.mode, 'external');
+      assert.equal(jOv.slots.thinking.model, 'deepseek-reasoner');
+      assert.equal(jOv.slots.thinking.hasKey, true);
+
+      const rMem = await fetch(`${base}/api/memory/import`, {
+        method: 'POST', headers, body: JSON.stringify({ rawText: JSON.stringify([{ title: '约定', text: '周末去看水族馆。' }]) }),
+      });
+      const jMem = await rMem.json();
+      assert.equal(jMem.ok, true);
+      assert.equal(jMem.importedCount, 1);
+    } finally {
+      if (app) await app.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}

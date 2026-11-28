@@ -269,6 +269,7 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
           ].join('\n');
           const res = await llmEngine.chat({
             channel: 'autonomous',
+            role: 'memory_llm',
             system: '你是严谨的记忆整合器，只输出精炼中文事实摘要，不加标题和多余说明。',
             messages: [{ role: 'user', content: prompt }],
             stream: false,

@@ -11,6 +11,8 @@ import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { redactSensitiveText } from './trace.mjs';
 import { probeAgyModels, runAgyChat } from './agy-cli.mjs';
+import { callHttpAdapter, extractErrorDiagnostics, normalizeProtocol, probeHttpProviderModels, stripReasoningTags } from './api-adapters.mjs';
+import { resolveRoleTarget } from './capability-router.mjs';
 
 export function isAgyCliProvider(provider) {
   return provider?.transport === 'agy-cli' || /^agy-cli:/i.test(String(provider?.baseURL || ''));
@@ -28,14 +30,12 @@ export function createBudgetLedger(configStore) {
   }
 
   function readUsage(dateKey = todayKey()) {
+    const z = () => ({ promptTokens: 0, completionTokens: 0, totalTokens: 0, costCNY: 0, calls: 0 });
     const empty = {
       date: dateKey,
-      total: { promptTokens: 0, completionTokens: 0, totalTokens: 0, costCNY: 0, calls: 0 },
-      channels: {
-        direct: { promptTokens: 0, completionTokens: 0, totalTokens: 0, costCNY: 0, calls: 0 },
-        qq: { promptTokens: 0, completionTokens: 0, totalTokens: 0, costCNY: 0, calls: 0 },
-        autonomous: { promptTokens: 0, completionTokens: 0, totalTokens: 0, costCNY: 0, calls: 0 },
-      },
+      total: z(),
+      channels: { direct: z(), qq: z(), autonomous: z() },
+      roles: {},
     };
     try {
       const raw = JSON.parse(fs.readFileSync(usageFile(dateKey), 'utf8'));
@@ -48,6 +48,7 @@ export function createBudgetLedger(configStore) {
           qq: { ...empty.channels.qq, ...(raw.channels?.qq || {}) },
           autonomous: { ...empty.channels.autonomous, ...(raw.channels?.autonomous || {}) },
         },
+        roles: raw.roles && typeof raw.roles === 'object' ? raw.roles : {},
       };
     } catch {
       return empty;
@@ -97,7 +98,7 @@ export function createBudgetLedger(configStore) {
     };
   }
 
-  function record({ channel = 'direct', promptTokens = 0, completionTokens = 0, costCNY = 0 }) {
+  function record({ channel = 'direct', role = '', promptTokens = 0, completionTokens = 0, costCNY = 0 }) {
     const dateKey = todayKey();
     const u = readUsage(dateKey);
     const pt = Math.max(0, Math.round(Number(promptTokens) || 0));
@@ -117,6 +118,10 @@ export function createBudgetLedger(configStore) {
       u.channels[channel] = { promptTokens: 0, completionTokens: 0, totalTokens: 0, costCNY: 0, calls: 0 };
     }
     apply(u.channels[channel]);
+    if (role) {
+      if (!u.roles[role]) u.roles[role] = { promptTokens: 0, completionTokens: 0, totalTokens: 0, costCNY: 0, calls: 0 };
+      apply(u.roles[role]);
+    }
     atomicWriteFile(usageFile(dateKey), `${JSON.stringify(u, null, 2)}\n`, { mode: 0o600 });
     return u;
   }
@@ -125,14 +130,10 @@ export function createBudgetLedger(configStore) {
 }
 
 export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl = globalThis.fetch, spawnImpl = null } = {}) {
-  function resolveProvider(providerId = '') {
+  function resolveProvider(providerId = '', role = 'chat') {
     const cfg = configStore.load();
-    const list = cfg.llm?.providers || [];
-    const wanted = providerId || cfg.llm?.activeProviderId;
-    const provider = list.find((p) => p.id === wanted) || list[0];
-    if (!provider) throw new Error('尚未配置任何模型通道，请在「模型与额度」中添加');
-    const apiKey = configStore.getSecret(`provider:${provider.id}`, provider.apiKeyEnv || '');
-    return { provider, apiKey, llmCfg: cfg.llm || {} };
+    const resolved = resolveRoleTarget(configStore, role, { overrideProviderId: providerId });
+    return { provider: resolved.provider, apiKey: resolved.apiKey, mode: resolved.mode, llmCfg: cfg.llm || {} };
   }
 
   function estimateCost(provider, promptTokens, completionTokens) {
@@ -141,29 +142,45 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     return (promptTokens / 1_000_000) * inPrice + (completionTokens / 1_000_000) * outPrice;
   }
 
-  function extractErrorDiagnostics(status, headers, rawBody) {
-    const requestId = headers?.get?.('x-request-id')
-      || headers?.get?.('request-id')
-      || headers?.get?.('openai-request-id')
-      || headers?.get?.('cf-ray')
-      || '';
-    let parsed = null;
-    try { parsed = JSON.parse(rawBody); } catch {}
-    const errObj = parsed?.error || parsed || {};
-    return {
-      httpStatus: status,
-      requestId: String(requestId || ''),
-      errorType: String(errObj?.type || ''),
-      errorCode: String(errObj?.code ?? ''),
-      errorMessage: redactSensitiveText(String(errObj?.message || rawBody || `HTTP ${status}`)).slice(0, 500),
+  function createThinkStreamFilter(onDelta) {
+    if (typeof onDelta !== 'function') return null;
+    let buf = '';
+    let inThink = false;
+    return (delta) => {
+      buf += String(delta || '');
+      while (buf) {
+        if (inThink) {
+          const end = buf.search(/<\/think>/i);
+          if (end < 0) { buf = buf.slice(-9); return; }
+          buf = buf.slice(end + 8);
+          inThink = false;
+          continue;
+        }
+        const start = buf.search(/<think>/i);
+        if (start >= 0) {
+          if (start > 0) onDelta(buf.slice(0, start));
+          buf = buf.slice(start + 7);
+          inThink = true;
+          continue;
+        }
+        const lt = buf.lastIndexOf('<');
+        if (lt >= 0 && buf.length - lt < 8 && '<think>'.startsWith(buf.slice(lt).toLowerCase())) {
+          if (lt > 0) onDelta(buf.slice(0, lt));
+          buf = buf.slice(lt);
+          return;
+        }
+        onDelta(buf);
+        buf = '';
+      }
     };
   }
 
   /**
-   * 发起对话补全（支持流式 onDelta 或一次性返回），完整记录上游诊断信息与账本。
+   * 发起对话补全（支持多协议与流式 onDelta），完整记录上游诊断信息与账本。
    */
   async function chat({
     channel = 'direct',
+    role = 'chat',
     providerId = '',
     system = '',
     messages = [],
@@ -190,18 +207,19 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
       throw err;
     }
 
-    const { provider, apiKey, llmCfg } = resolveProvider(providerId);
-    const timeoutMs = Math.max(5000, Number(llmCfg.timeoutMs) || 90000);
+    const { provider, apiKey, llmCfg } = resolveProvider(providerId, role);
+    const timeoutMs = Math.max(5000, Number(provider.timeoutMs ?? llmCfg.timeoutMs) || 90000);
+    const protocol = normalizeProtocol(provider.protocol || provider.transport, provider.baseURL);
 
-    // 官方 Antigravity CLI (`agy`) 通道：不走 OpenAI HTTP，直接通过官方 CLI 执行
+    // 官方 Antigravity CLI (`agy`) 通道：不走 HTTP，直接通过官方 CLI 执行
     if (isAgyCliProvider(provider)) {
       const startedAt = Date.now();
       traceHub.record({
         correlationId,
         channel,
         stage: 'llm_start',
-        summary: `调用 ${provider.name} (${provider.model}) [agy-cli]`,
-        meta: { providerId: provider.id, model: provider.model, transport: 'agy-cli', stream: Boolean(stream) },
+        summary: `调用 ${provider.name} (${provider.model}) [agy-cli/${role}]`,
+        meta: { providerId: provider.id, model: provider.model, role, transport: 'agy-cli', stream: Boolean(stream) },
       });
       try {
         const resAgy = await runAgyChat({
@@ -217,19 +235,21 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         const completionTokens = Math.ceil(content.length * 0.7);
         const costCNY = estimateCost(provider, promptTokens, completionTokens);
         const latencyMs = Date.now() - startedAt;
-        budgetLedger.record({ channel, promptTokens, completionTokens, costCNY });
+        budgetLedger.record({ channel, role, promptTokens, completionTokens, costCNY });
         traceHub.record({
           correlationId,
           channel,
           stage: 'llm_ok',
           summary: `agy CLI 回复完成（${content.length}字 · ${latencyMs}ms）`,
-          meta: { providerId: provider.id, model: provider.model, transport: 'agy-cli', latencyMs, promptTokens, completionTokens },
+          meta: { providerId: provider.id, model: provider.model, role, transport: 'agy-cli', latencyMs, promptTokens, completionTokens },
         });
         return {
           text: content,
+          reasoning: '',
           model: provider.model,
           providerId: provider.id,
           providerName: provider.name,
+          protocol: 'agy-cli',
           requestId: 'agy-cli',
           latencyMs,
           usage: { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, costCNY },
@@ -242,7 +262,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
           stage: 'llm_error',
           level: 'error',
           summary: `agy CLI 失败：${redactSensitiveText(error?.message || String(error))}`,
-          meta: { providerId: provider.id, model: provider.model, latencyMs: Date.now() - startedAt, ...(error?.diagnostics || {}) },
+          meta: { providerId: provider.id, model: provider.model, role, latencyMs: Date.now() - startedAt, ...(error?.diagnostics || {}) },
         });
         throw error;
       }
@@ -254,51 +274,53 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     }
     const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(base);
     if (!apiKey && !isLocal) {
-      throw new Error(`模型通道「${provider.name}」尚未配置 API Key（请在「模型与额度」中设置）`);
+      throw new Error(`模型通道「${provider.name}」尚未配置 API Key（请导入或填写密钥）`);
     }
 
-    const fullMessages = [];
-    if (system) fullMessages.push({ role: 'system', content: system });
-    for (const m of messages) {
-      if (!m || !m.role) continue;
-      fullMessages.push({ role: m.role, content: m.content });
-    }
-
-    const payload = {
-      model: provider.model,
-      messages: fullMessages,
-      temperature: temperature == null ? Number(llmCfg.temperature ?? 0.85) : Number(temperature),
-      max_tokens: maxTokens == null ? Number(llmCfg.maxTokens ?? 1600) : Number(maxTokens),
-      stream: Boolean(stream),
-    };
-    if (stream) payload.stream_options = { include_usage: true };
-
+    const effTemp = temperature == null ? Number(provider.temperature ?? llmCfg.temperature ?? 0.85) : Number(temperature);
+    const effMax = maxTokens == null ? Number(provider.maxTokens ?? llmCfg.maxTokens ?? 1600) : Number(maxTokens);
     const startedAt = Date.now();
-    const inputChars = fullMessages.reduce((acc, m) => acc + String(typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).length, 0);
+    const inputChars = String(system || '').length + (messages || []).reduce((acc, m) => acc + String(typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content || '')).length, 0);
     traceHub.record({
       correlationId,
       channel,
       stage: 'llm_start',
-      summary: `调用 ${provider.name} (${provider.model})`,
-      meta: { providerId: provider.id, model: provider.model, inputChars, stream: Boolean(stream) },
+      summary: `调用 ${provider.name} (${provider.model}) [${protocol}/${role}]`,
+      meta: { providerId: provider.id, model: provider.model, role, protocol, inputChars, stream: Boolean(stream) },
     });
 
     const mergedSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
       : AbortSignal.timeout(timeoutMs);
+    const safeDelta = stream && provider.stripThinkTags !== false ? createThinkStreamFilter(onDelta) : onDelta;
 
-    const headers = { 'content-type': 'application/json' };
-    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-
-    let res;
+    let adapterOut;
     try {
-      res = await fetchImpl(`${base}/chat/completions`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
+      adapterOut = await callHttpAdapter({
+        provider: { ...provider, protocol },
+        apiKey,
+        system,
+        messages,
+        temperature: effTemp,
+        maxTokens: effMax,
+        stream,
+        onDelta: safeDelta,
         signal: mergedSignal,
+        fetchImpl,
       });
     } catch (error) {
+      if (error?.diagnostics) {
+        const d = error.diagnostics;
+        traceHub.record({
+          correlationId,
+          channel,
+          stage: 'llm_error',
+          level: 'error',
+          summary: `上游 HTTP ${d.httpStatus} (${d.errorType || 'upstream_error'}${d.requestId ? ` · req:${d.requestId}` : ''})：${d.errorMessage}`,
+          meta: { providerId: provider.id, model: provider.model, role, protocol, ...d, inputChars, latencyMs: Date.now() - startedAt },
+        });
+        throw error;
+      }
       const msg = redactSensitiveText(error?.message || String(error));
       traceHub.record({
         correlationId,
@@ -306,69 +328,21 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         stage: 'llm_error',
         level: 'error',
         summary: `网络/超时异常：${msg}`,
-        meta: { providerId: provider.id, model: provider.model, latencyMs: Date.now() - startedAt },
+        meta: { providerId: provider.id, model: provider.model, role, protocol, latencyMs: Date.now() - startedAt },
       });
       throw new Error(`模型请求失败（网络/超时）：${msg}`);
     }
 
-    if (!res.ok) {
-      const rawBody = await res.text().catch(() => '');
-      const diag = extractErrorDiagnostics(res.status, res.headers, rawBody);
-      traceHub.record({
-        correlationId,
-        channel,
-        stage: 'llm_error',
-        level: 'error',
-        summary: `上游 HTTP ${diag.httpStatus} (${diag.errorType || 'upstream_error'}${diag.requestId ? ` · req:${diag.requestId}` : ''})：${diag.errorMessage}`,
-        meta: { providerId: provider.id, model: provider.model, ...diag, inputChars, latencyMs: Date.now() - startedAt },
-      });
-      const err = new Error(`模型请求失败 HTTP ${diag.httpStatus}${diag.requestId ? ` [req:${diag.requestId}]` : ''}：${diag.errorMessage}`);
-      err.diagnostics = diag;
-      throw err;
-    }
-
-    const responseReqId = res.headers?.get?.('x-request-id') || res.headers?.get?.('openai-request-id') || '';
-    let content = '';
-    let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
-
-    if (stream && res.body) {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const data = line.slice(5).trim();
-          if (!data || data === '[DONE]') continue;
-          try {
-            const chunk = JSON.parse(data);
-            const delta = chunk?.choices?.[0]?.delta?.content;
-            if (typeof delta === 'string' && delta) {
-              content += delta;
-              if (typeof onDelta === 'function') onDelta(delta);
-            }
-            if (chunk?.usage) usage = chunk.usage;
-          } catch {}
-        }
-      }
-    } else {
-      const data = await res.json();
-      content = String(data?.choices?.[0]?.message?.content ?? '');
-      if (data?.usage) usage = data.usage;
-    }
-
+    const stripped = provider.stripThinkTags !== false ? stripReasoningTags(adapterOut.text) : { text: String(adapterOut.text || ''), reasoning: '' };
+    const content = stripped.text;
+    const reasoning = [adapterOut.reasoning, stripped.reasoning].filter(Boolean).join('\n\n').trim();
+    const usage = adapterOut.usage || {};
     const promptTokens = Number(usage.prompt_tokens || Math.ceil(inputChars * 0.65));
     const completionTokens = Number(usage.completion_tokens || Math.ceil(content.length * 0.7));
     const costCNY = estimateCost(provider, promptTokens, completionTokens);
     const latencyMs = Date.now() - startedAt;
 
-    budgetLedger.record({ channel, promptTokens, completionTokens, costCNY });
+    budgetLedger.record({ channel, role, promptTokens, completionTokens, costCNY });
     traceHub.record({
       correlationId,
       channel,
@@ -377,7 +351,10 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
       meta: {
         providerId: provider.id,
         model: provider.model,
-        requestId: responseReqId,
+        role,
+        protocol,
+        requestId: adapterOut.requestId || '',
+        hasReasoning: Boolean(reasoning),
         promptTokens,
         completionTokens,
         costCNY,
@@ -387,56 +364,32 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
 
     return {
       text: content,
+      reasoning,
       model: provider.model,
       providerId: provider.id,
       providerName: provider.name,
-      requestId: responseReqId,
+      protocol,
+      requestId: adapterOut.requestId || '',
       latencyMs,
       usage: { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens, costCNY },
       correlationId,
     };
   }
 
-  /** 只读探测 /v1/models 或 agy models（不消耗生成 token，验证连通性与鉴权） */
-  async function testProviderConnection(providerId = '') {
-    const { provider, apiKey } = resolveProvider(providerId);
+  async function testTargetConnection(target) {
+    const provider = target?.provider;
+    const apiKey = target?.apiKey || '';
+    if (!provider) return { ok: false, errorMessage: '未配置目标通道' };
     if (isAgyCliProvider(provider)) {
       return probeAgyModels(provider, spawnImpl ? { spawnImpl } : {});
     }
-    const base = String(provider.baseURL || '').replace(/\/+$/, '');
-    const headers = {};
-    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    const startedAt = Date.now();
-    try {
-      const res = await fetchImpl(`${base}/models`, {
-        method: 'GET',
-        headers,
-        signal: AbortSignal.timeout(8000),
-      });
-      const latencyMs = Date.now() - startedAt;
-      if (!res.ok) {
-        const raw = await res.text().catch(() => '');
-        const diag = extractErrorDiagnostics(res.status, res.headers, raw);
-        return { ok: false, latencyMs, ...diag };
-      }
-      const body = await res.json().catch(() => ({}));
-      const models = Array.isArray(body?.data) ? body.data.map((m) => m.id).slice(0, 30) : [];
-      const hasConfigured = models.includes(provider.model);
-      return {
-        ok: true,
-        latencyMs,
-        modelCount: Array.isArray(body?.data) ? body.data.length : 0,
-        configuredModelFound: hasConfigured,
-        sampleModels: models.slice(0, 12),
-      };
-    } catch (error) {
-      return {
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        errorMessage: redactSensitiveText(error?.message || String(error)),
-      };
-    }
+    return probeHttpProviderModels(provider, apiKey, { fetchImpl });
   }
 
-  return { resolveProvider, chat, testProviderConnection };
+  /** 只读探测 /models 或 agy models（不消耗生成 token，验证连通性与鉴权） */
+  async function testProviderConnection(providerId = '') {
+    return testTargetConnection(resolveProvider(providerId, 'chat'));
+  }
+
+  return { resolveProvider, chat, testTargetConnection, testProviderConnection };
 }

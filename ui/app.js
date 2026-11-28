@@ -232,7 +232,7 @@
     state.pendingImages = [];
     renderPendingImages();
     $('btnSendChat').disabled = true;
-    $('chatHint').textContent = images.length ? '3.8 视觉模型正在看图，随后由小鲸回复…' : '小鲸正在思考并流式回复…';
+    $('chatHint').textContent = images.length ? '视觉模型正在看图，随后由小鲸回复…' : '小鲸正在思考并流式回复…';
 
     const bubbleLabel = images.length ? `${text ? `${text}\n` : ''}[附带 ${images.length} 张图片]` : text;
     appendChatBubble('user', bubbleLabel, new Date().toLocaleTimeString());
@@ -247,6 +247,7 @@
           text,
           images,
           providerId: $('chatProviderSelect').value || '',
+          deepThinking: Boolean($('chkChatDeepThink')?.checked),
           remember: $('chkChatRemember').checked,
           withWebSearch: Boolean($('chkChatWebSearch')?.checked),
           withVoice: $('chkChatVoice').checked,
@@ -292,6 +293,9 @@
               const u = payload.usage || {};
               assistantBubble.metaEl.textContent = `${payload.model || ''} · ${payload.latencyMs || 0}ms · ${u.totalTokens || 0} tok · ¥${Number(u.costCNY || 0).toFixed(4)} · rev:${payload.revision || '--'}`;
               assistantBubble.metaEl.classList.remove('hidden');
+              if (payload.reasoning) {
+                $('inspectorMeta').textContent += `\n\n【思考摘要】\n${String(payload.reasoning).slice(0, 800)}`;
+              }
               if (payload.audio?.audioUrl) {
                 const src = authUrl(payload.audio.audioUrl);
                 $('chatAudioBox').innerHTML = `<audio controls autoplay src="${esc(src)}" style="width:100%"></audio>`;
@@ -498,6 +502,7 @@
           <div class="row gap-8">
             <strong>${esc(p.name)}</strong>
             <code>${esc(p.id)}</code>
+            <code>${esc(p.protocol || p.transport || 'openai-chat')}</code>
             ${isActive ? '<span class="pill pill-ok">当前默认</span>' : ''}
             ${statusBadge}
           </div>
@@ -920,14 +925,20 @@
     on('btnAddProvider', 'click', async () => {
       const id = $('newProvId').value.trim().replace(/[^a-zA-Z0-9_-]/g, '');
       const name = $('newProvName').value.trim() || id;
+      const protocol = $('newProvProtocol')?.value || 'openai-chat';
       const baseURL = $('newProvUrl').value.trim();
       const model = $('newProvModel').value.trim();
+      const apiKey = $('newProvApiKey')?.value?.trim() || '';
+      const supportsVision = Boolean($('newProvVision')?.checked);
       if (!id || !baseURL || !model) return showToast('请填写通道 ID、Base URL 和模型名', true);
       const list = [...(state.overview?.config?.llm?.providers || [])];
       if (list.some((p) => p.id === id)) return showToast(`通道 ID 已存在：${id}`, true);
-      list.push({ id, name, baseURL, model, apiKeyEnv: '', supportsVision: false, inputPricePer1MCNY: 0, outputPricePer1MCNY: 0 });
+      list.push({ id, name, transport: protocol, protocol, baseURL, model, apiKeyEnv: '', supportsVision, inputPricePer1MCNY: 0, outputPricePer1MCNY: 0 });
       await api('/api/config', { method: 'POST', body: { llm: { providers: list } } });
+      if (apiKey) await api('/api/secrets', { method: 'POST', body: { key: `provider:${id}`, value: apiKey } });
       $('newProvId').value = $('newProvName').value = $('newProvUrl').value = $('newProvModel').value = '';
+      if ($('newProvApiKey')) $('newProvApiKey').value = '';
+      if ($('newProvVision')) $('newProvVision').checked = false;
       await loadOverview();
       showToast(`已添加模型通道：${name}`);
     });

@@ -94,8 +94,25 @@
   async function refreshEvolution() {
     try {
       const data = await api('/api/evolution/overview');
-      if ($('evoModelPill') && data.evolutionConfig?.model) {
-        $('evoModelPill').textContent = `专用思考：${data.evolutionConfig.model}`;
+      const rt = data.resolvedTarget || {};
+      const activeModel = rt.model || data.evolutionConfig?.model || '--';
+      if ($('evoModelPill')) {
+        $('evoModelPill').textContent = `${rt.mode === 'external' ? '外部API' : '专用思考'}：${activeModel}`;
+      }
+      if ($('evoModelSelect')) {
+        const sel = $('evoModelSelect');
+        const opts = [];
+        if (rt.mode === 'external' && rt.model) {
+          opts.push(`<option value="__external__" selected>外部独立 API (${esc(rt.model)})</option>`);
+        }
+        for (const p of (data.providers || [])) {
+          opts.push(`<option value="${esc(p.id)}|${esc(p.model)}">${esc(p.name)} (${esc(p.model)})</option>`);
+        }
+        if (opts.length) sel.innerHTML = opts.join('');
+        if (rt.mode !== 'external' && data.evolutionConfig?.providerId && data.evolutionConfig?.model) {
+          const val = `${data.evolutionConfig.providerId}|${data.evolutionConfig.model}`;
+          if ([...sel.options].some((o) => o.value === val)) sel.value = val;
+        }
       }
       if ($('evoLearningsBox')) {
         $('evoLearningsBox').textContent = data.recentLearnings || '暂无复盘笔记，点击「一键深度复盘」开始第一次自我总结。';
@@ -116,6 +133,22 @@
 
   // 启动后自动拉一次待审批角标，方便老爹在任何页面都能第一时间看到待批准提案
   setTimeout(() => { void refreshEvolution(); }, 600);
+
+  document.addEventListener('change', async (e) => {
+    const t = e.target;
+    if (t instanceof HTMLSelectElement && t.id === 'evoModelSelect') {
+      if (t.value === '__external__') return;
+      const [providerId, model] = String(t.value || '').split('|');
+      if (!providerId || !model) return;
+      try {
+        await api('/api/config', { method: 'POST', body: JSON.stringify({ evolution: { enabled: true, mode: 'provider', providerId, model } }) });
+        showMsg(`自我迭代模型已切换为 ${model}`);
+        await refreshEvolution();
+      } catch (err) {
+        showMsg(`切换失败：${err.message}`, true);
+      }
+    }
+  });
 
   document.addEventListener('click', async (e) => {
     const t = e.target;

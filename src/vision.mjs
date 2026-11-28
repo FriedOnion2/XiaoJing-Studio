@@ -12,10 +12,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveAgyBinary } from './agy-cli.mjs';
+import { callHttpAdapter, normalizeProtocol, stripReasoningTags } from './api-adapters.mjs';
+import { resolveRoleTarget } from './capability-router.mjs';
 import { assertSafePublicUrl } from './web-explore.mjs';
 import { redactSensitiveText } from './trace.mjs';
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MIME_BY_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 const EXT_BY_MIME = {
   'image/png': '.png',
   'image/jpeg': '.jpg',
@@ -67,7 +70,7 @@ export function extractHtmlImageUrls(html, pageUrl = '', maxCount = 2) {
   return out;
 }
 
-export function createVisionEngine({ configStore, traceHub = null, fetchImpl = globalThis.fetch, spawnImpl = spawn, lookupImpl = undefined }) {
+export function createVisionEngine({ configStore, traceHub = null, budgetLedger = null, fetchImpl = globalThis.fetch, spawnImpl = spawn, lookupImpl = undefined }) {
   async function downloadImageToDir(rawUrl, destDir, idx, headers = {}) {
     const cleanUrl = normalizeMediaUrl(rawUrl);
     if (!cleanUrl) return null;
@@ -87,18 +90,19 @@ export function createVisionEngine({ configStore, traceHub = null, fetchImpl = g
     if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
     const name = `img-${idx}${ext}`;
     fs.writeFileSync(path.join(destDir, name), buf);
-    return name;
+    return { name, mime: MIME_BY_EXT[ext] || 'image/jpeg', base64: buf.toString('base64') };
   }
 
   function stageDataUrlToDir(dataUrl, destDir, idx) {
     const m = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || '').trim());
     if (!m) return null;
-    const mime = m[1].toLowerCase();
-    const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+    const mime = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
+    const cleanB64 = m[2].replace(/\s+/g, '');
+    const buf = Buffer.from(cleanB64, 'base64');
     if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
     const name = `upload-${idx}${EXT_BY_MIME[mime] || '.png'}`;
     fs.writeFileSync(path.join(destDir, name), buf);
-    return name;
+    return { name, mime, base64: cleanB64 };
   }
 
   function callAgyVisionOnce({ bin, model, cwd, promptText, timeoutMs = 45000 }) {
@@ -131,6 +135,37 @@ export function createVisionEngine({ configStore, traceHub = null, fetchImpl = g
     });
   }
 
+  async function callVisionTarget({ target, staged, stageDir, prompt, channel }) {
+    const { provider, apiKey, mode } = target;
+    if (mode === 'agy-cli' || provider?.transport === 'agy-cli') {
+      const resolved = resolveAgyBinary(provider?.cliPath || '');
+      if (!resolved.found && spawnImpl === spawn) throw new Error('agy_not_found');
+      const fullPrompt = `请调用文件读取工具查看当前目录下的图片文件：${staged.map((s) => s.name).join('、')}。\n${prompt}\n要求：只输出你实际看到的客观描述，不要输出文件路径或链接，不要编造看不清的细节。`;
+      return callAgyVisionOnce({ bin: resolved.bin || 'agy', model: provider.model, cwd: stageDir, promptText: fullPrompt, timeoutMs: Number(provider.timeoutMs || 45000) });
+    }
+    const base = String(provider.baseURL || '').replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(base)) throw new Error('识图外部 API baseURL 无效');
+    const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(base);
+    if (!apiKey && !isLocal) throw new Error('识图外部 API 尚未配置 API Key');
+    const protocol = normalizeProtocol(provider.protocol || provider.transport, base);
+    const out = await callHttpAdapter({
+      provider: { ...provider, protocol },
+      apiKey,
+      system: '',
+      messages: [{ role: 'user', content: `${prompt}\n要求：只输出你实际看到的客观描述，不要编造看不清的细节。`, images: staged }],
+      temperature: 0.2,
+      maxTokens: Number(provider.maxTokens || 600),
+      stream: false,
+      signal: AbortSignal.timeout(Math.max(5000, Number(provider.timeoutMs || 45000))),
+      fetchImpl,
+    });
+    const pt = Number(out.usage?.prompt_tokens || 300);
+    const ct = Number(out.usage?.completion_tokens || Math.ceil((out.text || '').length * 0.7));
+    const costCNY = (pt / 1_000_000) * Number(provider.inputPricePer1MCNY || 0) + (ct / 1_000_000) * Number(provider.outputPricePer1MCNY || 0);
+    budgetLedger?.record?.({ channel: channel === 'system' ? 'direct' : channel, role: 'vision', promptTokens: pt, completionTokens: ct, costCNY });
+    return stripReasoningTags(out.text).text;
+  }
+
   async function describeImages({
     urls = [],
     dataUrls = [],
@@ -139,56 +174,62 @@ export function createVisionEngine({ configStore, traceHub = null, fetchImpl = g
     prompt = '请客观简洁地描述这些图片里的核心画面、文字内容、人物/角色、表情梗或关键信息（纯文本，不要用 Markdown 符号，控制在 220 字内）。',
     model = '',
     fallbackModel = '',
+    role = 'vision',
     channel = 'system',
     correlationId = '',
   } = {}) {
     const cfg = configStore.load();
     if (cfg.vision?.enabled === false) return { ok: false, count: 0, description: '', reason: 'vision_disabled' };
 
-    const primaryModel = String(model || cfg.vision?.model || 'gemini-3.8-flash-low').trim();
-    const backupModel = String(fallbackModel || cfg.vision?.fallbackModel || 'gemini-4-hydrogen-low').trim();
-    const resolved = resolveAgyBinary('');
-    if (!resolved.found && spawnImpl === spawn) {
-      return { ok: false, count: 0, description: '', reason: 'agy_not_found' };
+    const primary = resolveRoleTarget(configStore, role);
+    if (model) primary.provider = { ...primary.provider, model: String(model).trim() };
+    const targets = [primary];
+    if (role === 'vision') {
+      const fb = resolveRoleTarget(configStore, 'vision_fallback');
+      if (fallbackModel) fb.provider = { ...fb.provider, model: String(fallbackModel).trim() };
+      if (fb.provider?.model && (fb.mode !== primary.mode || fb.provider.model !== primary.provider?.model || fb.provider.baseURL !== primary.provider?.baseURL)) {
+        targets.push(fb);
+      }
     }
-    const bin = resolved.bin || 'agy';
 
     const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), `xj-vis-${crypto.randomBytes(2).toString('hex')}-`));
     try {
-      const stagedNames = [];
+      const staged = [];
       let idx = 1;
       for (const f of (localFiles || []).slice(0, 4)) {
         if (f && fs.existsSync(f)) {
-          const name = `local-${idx}${path.extname(f) || '.png'}`;
-          fs.copyFileSync(f, path.join(stageDir, name));
-          stagedNames.push(name);
-          idx += 1;
+          const ext = (path.extname(f) || '.png').toLowerCase();
+          const buf = fs.readFileSync(f);
+          if (buf.length && buf.length <= MAX_IMAGE_BYTES) {
+            const name = `local-${idx}${ext}`;
+            fs.writeFileSync(path.join(stageDir, name), buf);
+            staged.push({ name, mime: MIME_BY_EXT[ext] || 'image/png', base64: buf.toString('base64') });
+            idx += 1;
+          }
         }
       }
       for (const du of (dataUrls || []).slice(0, 4)) {
-        if (stagedNames.length >= 4) break;
-        const name = stageDataUrlToDir(du, stageDir, idx);
-        if (name) { stagedNames.push(name); idx += 1; }
+        if (staged.length >= 4) break;
+        const item = stageDataUrlToDir(du, stageDir, idx);
+        if (item) { staged.push(item); idx += 1; }
       }
       for (const u of (urls || []).slice(0, 4)) {
-        if (stagedNames.length >= 4) break;
+        if (staged.length >= 4) break;
         try {
-          const name = await downloadImageToDir(u, stageDir, idx, headers);
-          if (name) { stagedNames.push(name); idx += 1; }
+          const item = await downloadImageToDir(u, stageDir, idx, headers);
+          if (item) { staged.push(item); idx += 1; }
         } catch {}
       }
 
-      if (!stagedNames.length) return { ok: false, count: 0, description: '', reason: 'no_valid_images' };
+      if (!staged.length) return { ok: false, count: 0, description: '', reason: 'no_valid_images' };
 
-      const fullPrompt = `请调用文件读取工具查看当前目录下的图片文件：${stagedNames.join('、')}。\n${prompt}\n要求：只输出你实际看到的客观描述，不要输出文件路径或链接，不要编造看不清的细节。`;
-      const modelsToTry = [...new Set([primaryModel, backupModel].filter(Boolean))];
-      let usedModel = primaryModel;
+      let usedModel = primary.provider?.model || '';
       let description = '';
       let lastErr = null;
-      for (const m of modelsToTry) {
+      for (const t of targets) {
         try {
-          usedModel = m;
-          description = await callAgyVisionOnce({ bin, model: m, cwd: stageDir, promptText: fullPrompt });
+          usedModel = t.provider?.model || usedModel;
+          description = await callVisionTarget({ target: t, staged, stageDir, prompt, channel });
           if (description) break;
         } catch (err) {
           lastErr = err;
@@ -197,7 +238,7 @@ export function createVisionEngine({ configStore, traceHub = null, fetchImpl = g
 
       if (!description) {
         traceHub?.record({ correlationId, channel, stage: 'info', level: 'warn', summary: `视觉读图降级：${String(lastErr?.message || '空结果').slice(0, 120)}` });
-        return { ok: false, count: stagedNames.length, description: '', error: String(lastErr?.message || '') };
+        return { ok: false, count: staged.length, description: '', error: String(lastErr?.message || ''), reason: lastErr?.message === 'agy_not_found' ? 'agy_not_found' : '' };
       }
 
       const cleanDesc = description
@@ -209,9 +250,9 @@ export function createVisionEngine({ configStore, traceHub = null, fetchImpl = g
         correlationId,
         channel,
         stage: 'recall',
-        summary: `视觉通道 (${usedModel}) 看懂 ${stagedNames.length} 张图（${cleanDesc.length}字）`,
+        summary: `视觉通道 (${usedModel}) 看懂 ${staged.length} 张图（${cleanDesc.length}字）`,
       });
-      return { ok: true, model: usedModel, count: stagedNames.length, description: cleanDesc };
+      return { ok: true, model: usedModel, count: staged.length, description: cleanDesc };
     } finally {
       try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
     }

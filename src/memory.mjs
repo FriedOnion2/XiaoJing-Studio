@@ -13,6 +13,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as sqlite from 'node:sqlite';
+import { callEmbeddingAdapter, joinEndpoint } from './api-adapters.mjs';
+import { resolveRoleTarget } from './capability-router.mjs';
 
 const STORE_VERSION = 2;
 
@@ -299,41 +301,59 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
   }
 
   async function probeBge() {
-    const cfg = configStore.load();
-    const base = String(cfg.memory?.bgeBaseUrl || 'http://127.0.0.1:8098').replace(/\/+$/, '');
-    if (cfg.memory?.bgeEnabled === false) return { ok: false, disabled: true, baseUrl: base };
+    const emb = resolveRoleTarget(configStore, 'memory_embed');
+    const base = String(emb.baseURL || 'http://127.0.0.1:8098').replace(/\/+$/, '');
+    if (!emb.enabled) return { ok: false, disabled: true, mode: emb.mode, baseUrl: base };
+    if (emb.mode === 'external' && !base) return { ok: false, mode: 'external', error: '未配置外部 Embedding Base URL', baseUrl: '' };
+    const headers = {};
+    if (emb.apiKey) headers.authorization = `Bearer ${emb.apiKey}`;
     try {
-      const res = await fetchImpl(`${base}/v1/models`, { signal: AbortSignal.timeout(2500) });
-      if (!res.ok) return { ok: false, status: res.status, baseUrl: base };
+      const modelsUrl = joinEndpoint(base, '/models', { ensureVersionPrefix: true });
+      const res = await fetchImpl(modelsUrl, { headers, signal: AbortSignal.timeout(2500) });
+      if (!res.ok) {
+        if (emb.mode === 'external' && (res.status === 404 || res.status === 405) && emb.model) {
+          return { ok: true, mode: 'external', model: emb.model, baseUrl: base, modelsEndpointSkipped: true };
+        }
+        return { ok: false, mode: emb.mode, status: res.status, baseUrl: base };
+      }
       const body = await res.json().catch(() => ({}));
       const models = Array.isArray(body?.data) ? body.data : [];
-      const bge = models.find((m) => /bge-m3/i.test(String(m?.id || '')))?.id || models[0]?.id || '';
-      return { ok: Boolean(bge), model: bge, baseUrl: base };
+      const found = emb.model && models.some((m) => String(m?.id || '') === emb.model)
+        ? emb.model
+        : (models.find((m) => /bge-m3/i.test(String(m?.id || '')))?.id || models[0]?.id || emb.model || '');
+      return { ok: Boolean(found), mode: emb.mode, model: found, baseUrl: base };
     } catch (error) {
-      return { ok: false, error: String(error?.message || error).slice(0, 120), baseUrl: base };
+      return { ok: false, mode: emb.mode, error: String(error?.message || error).slice(0, 120), baseUrl: base };
+    }
+  }
+
+  async function embedText(text) {
+    const emb = resolveRoleTarget(configStore, 'memory_embed');
+    if (!emb.enabled) return null;
+    const clean = String(text ?? '').trim().slice(0, 1000);
+    if (!clean) return null;
+    try {
+      const info = await probeBge();
+      if (!info.ok || !info.model) return null;
+      const out = await callEmbeddingAdapter({
+        baseURL: emb.baseURL || 'http://127.0.0.1:8098',
+        apiKey: emb.apiKey,
+        model: emb.mode === 'external' ? (emb.model || info.model) : info.model,
+        inputs: [clean],
+        timeoutMs: emb.timeoutMs || 3500,
+        fetchImpl,
+      });
+      const raw = out.vectors?.[0];
+      const vec = Array.isArray(raw) ? normalizeVector(raw) : null;
+      return vec ? { vector: vec, model: out.model || info.model, dimensions: vec.length } : null;
+    } catch {
+      return null;
     }
   }
 
   async function embedQueryBge(query) {
-    const cfg = configStore.load();
-    if (cfg.memory?.bgeEnabled === false) return null;
-    const base = String(cfg.memory?.bgeBaseUrl || 'http://127.0.0.1:8098').replace(/\/+$/, '');
-    try {
-      const info = await probeBge();
-      if (!info.ok || !info.model) return null;
-      const res = await fetchImpl(`${base}/v1/embeddings`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: info.model, input: [String(query).slice(0, 1000)] }),
-        signal: AbortSignal.timeout(3500),
-      });
-      if (!res.ok) return null;
-      const body = await res.json();
-      const raw = body?.data?.[0]?.embedding;
-      return Array.isArray(raw) ? normalizeVector(raw) : null;
-    } catch {
-      return null;
-    }
+    const res = await embedText(query);
+    return res ? res.vector : null;
   }
 
   function stats() {
@@ -356,8 +376,10 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       const integrity = integrityRows.every((r) => r.integrity_check === 'ok') ? 'ok' : 'corrupted';
       const eventCount = Number(db.prepare('SELECT COUNT(*) AS c FROM events').get()?.c || 0);
       let vectorCount = 0;
+      let vectorModels = [];
       try {
         vectorCount = Number(db.prepare('SELECT COUNT(*) AS c FROM continuity_vectors').get()?.c || 0);
+        vectorModels = db.prepare('SELECT model, dimensions, COUNT(*) AS count FROM continuity_vectors GROUP BY model, dimensions').all();
       } catch {}
       const rows = db.prepare('SELECT * FROM events ORDER BY seq ASC').all().map(decodeEventRow);
       const projected = projectMemoryEvents(rows);
@@ -385,6 +407,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         forgotten,
         superseded,
         vectors: vectorCount,
+        vectorModels,
         byVisibility,
       };
     }, { readonly: true });
@@ -541,15 +564,13 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
   async function upsertVector(aggregateId, text) {
     const clean = String(text ?? '').trim();
     if (!aggregateId || clean.length < 2) return { ok: false, reason: 'empty' };
-    const cfg = configStore.load();
-    if (cfg.memory?.bgeEnabled === false) return { ok: false, reason: 'disabled' };
+    const emb = resolveRoleTarget(configStore, 'memory_embed');
+    if (!emb.enabled) return { ok: false, reason: 'disabled' };
     try {
-      const info = await probeBge();
-      if (!info.ok || !info.model) return { ok: false, reason: 'offline' };
-      const vec = await embedQueryBge(clean);
-      if (!vec) return { ok: false, reason: 'embed_failed' };
+      const vecRes = await embedText(clean);
+      if (!vecRes) return { ok: false, reason: 'embed_failed' };
       const hash = crypto.createHash('sha256').update(clean).digest('hex').slice(0, 16);
-      const blob = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
+      const blob = Buffer.from(vecRes.vector.buffer, vecRes.vector.byteOffset, vecRes.vector.byteLength);
       const nowIso = new Date().toISOString();
       withDb((db) => {
         db.exec('BEGIN IMMEDIATE');
@@ -557,27 +578,30 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           db.prepare(`
             INSERT OR REPLACE INTO continuity_vectors(aggregate_id, content_hash, model, dimensions, vector, updated_at)
             VALUES (?, ?, ?, ?, ?, ?)
-          `).run(String(aggregateId), hash, info.model, vec.length, blob, nowIso);
+          `).run(String(aggregateId), hash, vecRes.model, vecRes.dimensions, blob, nowIso);
           db.exec('COMMIT');
         } catch (e) {
           try { db.exec('ROLLBACK'); } catch {}
           throw e;
         }
       });
-      return { ok: true, id: aggregateId, dimensions: vec.length, model: info.model };
+      return { ok: true, id: aggregateId, dimensions: vecRes.dimensions, model: vecRes.model };
     } catch (err) {
       return { ok: false, reason: String(err?.message || err).slice(0, 100) };
     }
   }
 
-  async function backfillVectors(limit = 12) {
+  async function backfillVectors(limit = 12, { forceRebuild = false } = {}) {
     const info = await probeBge();
-    if (!info.ok || !info.model) return { ok: false, updated: 0, reason: 'bge_offline' };
+    if (!info.ok || !info.model) return { ok: false, updated: 0, reason: 'embed_offline' };
     const missing = withDb((db) => {
       const rows = db.prepare('SELECT * FROM events ORDER BY seq ASC').all().map(decodeEventRow);
       const active = projectMemoryEvents(rows).filter((it) => it.status === 'active');
-      const existing = new Set(db.prepare('SELECT aggregate_id FROM continuity_vectors').all().map((r) => String(r.aggregate_id)));
-      return active.filter((it) => !existing.has(it.id)).slice(0, Math.max(1, Math.min(50, Number(limit) || 12)));
+      const vecRows = db.prepare('SELECT aggregate_id, model FROM continuity_vectors').all();
+      const existing = new Map(vecRows.map((r) => [String(r.aggregate_id), String(r.model || '')]));
+      return active
+        .filter((it) => (forceRebuild ? existing.get(it.id) !== info.model : !existing.has(it.id)))
+        .slice(0, Math.max(1, Math.min(80, Number(limit) || 12)));
     }, { readonly: true }) || [];
     let updated = 0;
     for (const it of missing) {
@@ -768,6 +792,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     upsertVector,
     backfillVectors,
     probeBge,
+    embedText,
     cloneFromDshSource,
   };
 }

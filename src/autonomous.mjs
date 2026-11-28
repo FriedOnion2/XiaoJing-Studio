@@ -192,7 +192,8 @@ export function createAutonomousLoop({
 
     async function finishWake(result) {
       if (memoryLifecycle && (fromTimer || consolidate || memoryLifecycle.status().stagingCount > 0)) {
-        result.consolidation = await memoryLifecycle.consolidateStaging({ useLlm: false });
+        const useMemLlm = Boolean(configStore.load().memory?.llm?.autoConsolidateWithLlm);
+        result.consolidation = await memoryLifecycle.consolidateStaging({ useLlm: useMemLlm });
       }
       lastResult = result;
       return result;
@@ -252,6 +253,7 @@ export function createAutonomousLoop({
 
     const llmRes = await llmEngine.chat({
       channel: 'autonomous',
+      role: cfg.thinking?.applyToAutonomous !== false ? 'thinking' : 'chat',
       system: promptPack.prompt,
       messages: [{ role: 'user', content: wakeUserMsg }],
       stream: false,

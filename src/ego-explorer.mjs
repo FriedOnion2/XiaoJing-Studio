@@ -10,6 +10,7 @@
 import { spawn } from 'node:child_process';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import path from 'node:path';
 import { assertSafePublicUrl, findEgoBrowser } from './web-explore.mjs';
 import { isAgyCliProvider } from './llm.mjs';
 import { runAgyChat } from './agy-cli.mjs';
@@ -94,6 +95,7 @@ export function buildEgoInteractiveScript({ url, scrollSteps = 2, followOneLink 
 export function createEgoExplorer({
   exploreCache,
   llmEngine,
+  visionEngine = null,
   configStore,
   traceHub,
   humanVerify = null,
@@ -188,11 +190,16 @@ export function createEgoExplorer({
     return { ok: true, digest, followed: rawResult.followed ? { title: rawResult.followed.title, url: rawResult.followed.url } : null };
   }
 
-  /** 视觉多模态读图：支持官方 agy CLI 或开启 supportsVision 的 OpenAI 兼容通道 */
+  /** 视觉多模态读图：优先走统一识图引擎（支持独立外部 API 或 agy CLI），也可指定特定通道 */
   async function analyzeScreenshot({ screenshotFilename, question = '请用小鲸的口吻简洁描述这张网页截图里最重要的画面、文字或图表要点。', providerId = '' } = {}) {
     const bytes = exploreCache.readScreenshot(screenshotFilename);
     if (!bytes) throw new Error('找不到指定的截图文件');
-    const fullPath = `${exploreCache.shotsDir}\\${screenshotFilename}`;
+    const fullPath = path.join(exploreCache.shotsDir, screenshotFilename);
+    if (!providerId && visionEngine?.describeImages) {
+      const vis = await visionEngine.describeImages({ localFiles: [fullPath], prompt: question, channel: 'system' });
+      if (vis?.ok) return { ok: true, mode: 'vision_slot', model: vis.model, analysis: vis.description };
+      return { ok: false, mode: 'vision_slot', error: vis?.error || vis?.reason || '识图接口未返回结果' };
+    }
     const { provider, apiKey } = llmEngine.resolveProvider(providerId);
 
     if (isAgyCliProvider(provider)) {

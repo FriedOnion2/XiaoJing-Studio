@@ -135,6 +135,26 @@ export function createDefaultConfig(dataDir) {
       bgeBaseUrl: 'http://127.0.0.1:8098',
       minVectorSimilarity: 0.58,
       archiveRecoverSimilarity: 0.68,
+      llm: {
+        mode: 'inherit',
+        providerId: '',
+        protocol: 'openai-chat',
+        baseURL: '',
+        model: '',
+        temperature: 0.2,
+        maxTokens: 800,
+        timeoutMs: 45000,
+        autoConsolidateWithLlm: false,
+      },
+      embedding: {
+        mode: 'bge-local',
+        enabled: true,
+        protocol: 'openai-embed',
+        baseURL: '',
+        model: 'BAAI/bge-m3',
+        dimensions: 0,
+        timeoutMs: 6000,
+      },
     },
     llm: {
       activeProviderId: 'antigravity-hydrogen-low',
@@ -156,6 +176,18 @@ export function createDefaultConfig(dataDir) {
           outputPricePer1MCNY: 0,
         },
         {
+          id: 'antigravity-hydrogen-xhigh',
+          name: 'Antigravity 官方 CLI (Gemini 4 Hydrogen XHigh · 自我升级专用)',
+          transport: 'agy-cli',
+          baseURL: 'agy-cli://local',
+          cliPath: '',
+          model: 'gemini-4-hydrogen-xhigh',
+          apiKeyEnv: '',
+          supportsVision: false,
+          inputPricePer1MCNY: 0,
+          outputPricePer1MCNY: 0,
+        },
+        {
           id: 'antigravity-neon-low',
           name: 'Antigravity 官方 CLI (Gemini 4 Neon Low)',
           transport: 'agy-cli',
@@ -169,7 +201,7 @@ export function createDefaultConfig(dataDir) {
         },
         {
           id: 'antigravity-neon-medium',
-          name: 'Antigravity 官方 CLI (Gemini 4 Neon Medium · 自我升级专用)',
+          name: 'Antigravity 官方 CLI (Gemini 4 Neon Medium · 保留备选)',
           transport: 'agy-cli',
           baseURL: 'agy-cli://local',
           cliPath: '',
@@ -261,15 +293,49 @@ export function createDefaultConfig(dataDir) {
         { name: 'Hacker News 精选', url: 'https://hnrss.org/frontpage' },
       ],
     },
+    thinking: {
+      enabled: true,
+      mode: 'inherit',
+      providerId: '',
+      protocol: 'openai-chat',
+      baseURL: '',
+      model: '',
+      reasoningEffort: '',
+      thinkingBudget: 0,
+      temperature: 0.6,
+      maxTokens: 2400,
+      timeoutMs: 120000,
+      stripThinkTags: true,
+      applyToAutonomous: true,
+      applyToInterest: true,
+      applyToProactiveSearch: false,
+      applyToQq: false,
+    },
     evolution: {
       enabled: true,
-      providerId: 'antigravity-neon-medium',
-      model: 'gemini-4-neon-medium',
+      mode: 'provider',
+      providerId: 'antigravity-hydrogen-xhigh',
+      protocol: 'openai-chat',
+      baseURL: '',
+      model: 'gemini-4-hydrogen-xhigh',
+      temperature: 0.25,
+      maxTokens: 4096,
+      timeoutMs: 120000,
     },
     vision: {
       enabled: true,
+      mode: 'agy-cli',
+      providerId: '',
+      protocol: 'openai-chat',
+      baseURL: '',
       model: 'gemini-3.8-flash-low',
+      fallbackMode: 'agy-cli',
+      fallbackProviderId: '',
+      fallbackProtocol: 'openai-chat',
+      fallbackBaseURL: '',
       fallbackModel: 'gemini-4-hydrogen-low',
+      maxTokens: 600,
+      timeoutMs: 45000,
       enableInQq: true,
       enableInDirect: true,
       enableInBili: true,
@@ -389,8 +455,14 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
     }
     const qqWs = all['qq:wsToken'] || '';
     const qqHttp = all['qq:httpToken'] || '';
+    const roles = {};
+    for (const r of ['vision', 'vision_fallback', 'thinking', 'evolution', 'memory_llm', 'memory_embed']) {
+      const val = all[`role:${r}`] || '';
+      roles[r] = { configured: Boolean(val), source: val ? 'local' : 'none', masked: maskSecret(val) };
+    }
     return {
       providers,
+      roles,
       qq: {
         wsToken: { configured: Boolean(qqWs), masked: maskSecret(qqWs) },
         httpToken: { configured: Boolean(qqHttp), masked: maskSecret(qqHttp) },

@@ -289,6 +289,8 @@ export function createQqOneBotService({
         traceHub,
         channel: 'qq',
         personaChannel: isGroup ? 'qq_group' : 'qq_private',
+        role: cfg.thinking?.applyToQq ? 'thinking' : 'chat',
+        proactiveRole: cfg.thinking?.applyToProactiveSearch ? 'thinking' : '',
         ...(isOwnerPrivate ? { memoryVault, allowArchive: true } : {}),
         memoryBlock: combinedMemoryBlock,
         initialOnline: initialOnlineMerged,

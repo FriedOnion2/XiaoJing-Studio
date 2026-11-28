@@ -59,6 +59,7 @@
               <select id="chatProviderSelect"></select>
             </label>
             <label class="check-label"><input type="checkbox" id="chkChatRemember" checked /> 自动写入共享记忆</label>
+            <label class="check-label"><input type="checkbox" id="chkChatDeepThink" /> 深度思考</label>
             <label class="check-label"><input type="checkbox" id="chkChatWebSearch" /> 本轮联网检索</label>
             <label class="check-label"><input type="checkbox" id="chkChatVoice" /> 语音回复 (voxd)</label>
           </div>
@@ -232,6 +233,30 @@
           </div>
         </div>
 
+        <div class="card mt-12" id="memoryImportCard">
+          <div class="row between wrap gap-8">
+            <h3>分开增量导入记忆 & 向量重建（不覆盖现有库）</h3>
+            <div class="row gap-8">
+              <span class="pill pill-muted" id="memVectorStatusPill">向量索引：检查中</span>
+              <button class="btn btn-ghost btn-sm" id="btnMemRebuildVectors">⚡ 按当前配置补算/重建向量</button>
+            </div>
+          </div>
+          <p class="muted mt-4">支持导入 JSON 数组或 Markdown 笔记/知识卡片；自动按内容去重，默认仅导入主人私域 <code>private:pet</code>。</p>
+          <div class="row wrap gap-8 mt-8">
+            <select id="memImportVis">
+              <option value="private">private（私域）</option>
+              <option value="self">self（自我全局）</option>
+              <option value="public">public（公开）</option>
+            </select>
+            <input id="memImportScope" type="text" value="pet" placeholder="scopeKey（默认 pet）" style="width:140px;" />
+            <input id="memImportFile" type="file" accept=".json,.md,.txt" style="font-size:12px;" />
+            <button class="btn btn-ghost btn-sm" id="btnMemImportPreview">🔍 预览去重</button>
+            <button class="btn btn-primary btn-sm" id="btnMemImportCommit">📥 增量导入记忆</button>
+          </div>
+          <textarea id="memImportText" rows="3" class="code-editor mt-8" placeholder="粘贴 JSON（[{&quot;title&quot;:&quot;...&quot;,&quot;text&quot;:&quot;...&quot;}]）或 Markdown 笔记，或选择上方文件"></textarea>
+          <pre class="code-box mt-8" id="memImportOutput" style="max-height:130px;">等待预览或导入…</pre>
+        </div>
+
         <div class="card mt-12">
           <div class="row between wrap gap-8">
             <h3>记忆条目管理</h3>
@@ -284,15 +309,34 @@
             </div>
             <button class="btn btn-primary mt-12" id="btnSaveLlmParams">保存推理参数</button>
             <div class="divider"></div>
-            <h4>新增自定义模型通道</h4>
+            <h4>新增自定义外部模型通道</h4>
             <div class="form-grid mt-8">
               <label>通道 ID（英文）<input id="newProvId" type="text" placeholder="如：my-relay" /></label>
               <label>显示名称<input id="newProvName" type="text" placeholder="如：我的中转站" /></label>
-              <label>Base URL<input id="newProvUrl" type="text" placeholder="https://api.example.com/v1" /></label>
+              <label>协议格式
+                <select id="newProvProtocol">
+                  <option value="openai-chat">OpenAI 兼容 (/chat/completions)</option>
+                  <option value="gemini-native">Google Gemini 原生</option>
+                  <option value="anthropic">Anthropic Claude 原生</option>
+                </select>
+              </label>
               <label>模型名<input id="newProvModel" type="text" placeholder="deepseek-chat" /></label>
+              <label class="span-2">Base URL<input id="newProvUrl" type="text" placeholder="https://api.example.com/v1" /></label>
+              <label class="span-2">API Key（可选，加密存 secrets.local.json）<input id="newProvApiKey" type="password" placeholder="sk-... 或留空后在下方保存" /></label>
             </div>
-            <button class="btn btn-ghost mt-8" id="btnAddProvider">+ 添加通道</button>
+            <div class="row wrap gap-12 mt-8">
+              <label class="check-label"><input type="checkbox" id="newProvVision" /> 支持识图</label>
+              <button class="btn btn-ghost" id="btnAddProvider">+ 添加通道</button>
+            </div>
           </div>
+        </div>
+
+        <div class="card mt-12">
+          <div class="row between wrap gap-8">
+            <h3>四大能力外部 API 独立接入与分开导入</h3>
+            <span class="muted">识图 / 思考 / 迭代 / 记忆管理各自独立存储与导入，互不覆盖；密钥仅脱敏保存。</span>
+          </div>
+          <div id="capabilitiesGrid" class="grid-2 mt-12"></div>
         </div>
 
         <div class="card mt-12">
@@ -503,7 +547,15 @@
           <div class="card">
             <div class="row between wrap gap-8">
               <h3>🧠 第一层：认知复盘与经验沉淀</h3>
-              <span class="pill pill-ok" id="evoModelPill">专用思考：Gemini 4 Neon Medium</span>
+              <div class="row gap-8" style="align-items:center;">
+                <span class="pill pill-ok" id="evoModelPill">专用思考：gemini-4-hydrogen-xhigh</span>
+                <select id="evoModelSelect" title="切换自我迭代专用模型">
+                  <option value="antigravity-hydrogen-xhigh|gemini-4-hydrogen-xhigh">氢 · 极高 (Hydrogen XHigh)</option>
+                  <option value="antigravity-neon-medium|gemini-4-neon-medium">氖 · 中 (Neon Medium)</option>
+                  <option value="antigravity-neon-low|gemini-4-neon-low">氖 · 低 (Neon Low)</option>
+                  <option value="antigravity-hydrogen-low|gemini-4-hydrogen-low">氢 · 低 (Hydrogen Low)</option>
+                </select>
+              </div>
             </div>
             <p class="muted mt-4">经验笔记与兴趣权重自动沉淀；若小鲸觉得需要微调 <code>IDENTITY.md</code>，会生成 Diff 提案由你一键批准，绝不静默覆盖原件。</p>
             <div class="row gap-8 mt-8">
@@ -612,6 +664,7 @@
   </div>
 
   <script src="/app.js"></script>
+  <script src="/capabilities.js"></script>
   <script src="/evolution.js"></script>
   <script src="/verify.js"></script>
 </body>

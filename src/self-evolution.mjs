@@ -9,9 +9,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertAllowedCodeTarget, verifyCodeProposalInSandbox } from './evolution-guard.mjs';
 import { createEvolutionStore } from './evolution-store.mjs';
+import { stripReasoningTags } from './api-adapters.mjs';
+import { resolveRoleTarget } from './capability-router.mjs';
 
 function extractJsonBlock(text) {
-  const s = String(text || '').trim();
+  const s = stripReasoningTags(text).text.trim();
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(s);
   const candidate = fenced ? fenced[1].trim() : s;
   const start = candidate.indexOf('{');
@@ -34,17 +36,8 @@ export function createSelfEvolutionEngine({
   const store = createEvolutionStore({ appRoot, dataDir, configStore, personaEngine, traceHub });
 
   function resolveEvolutionProviderId() {
-    const cfg = configStore.load();
-    const evoModel = String(cfg.evolution?.model || 'gemini-4-neon-medium').trim();
-    const providers = cfg.llm?.providers || [];
-    const exact = providers.find((p) => p.model === evoModel);
-    if (exact) return { providerId: exact.id, model: exact.model };
-    const agyBase = providers.find((p) => p.transport === 'agy-cli');
-    if (agyBase && evoModel) {
-      // 动态临时 providerId：优先使用配置里已注册的 evolution 专用通道，否则回退当前激活通道
-      return { providerId: cfg.evolution?.providerId || agyBase.id, model: agyBase.model };
-    }
-    return { providerId: cfg.llm?.activeProviderId || '', model: '' };
+    const resolved = resolveRoleTarget(configStore, 'evolution');
+    return { providerId: resolved.mode === 'external' ? '' : (resolved.provider?.id || ''), model: resolved.provider?.model || '' };
   }
 
   function collectRecentDiagnostics(limit = 25) {
@@ -89,6 +82,7 @@ export function createSelfEvolutionEngine({
 
       const res = await llmEngine.chat({
         channel: 'autonomous',
+        role: 'evolution',
         providerId,
         system: '你是严谨、克制且真诚的自我复盘助手，严格按要求的 JSON 格式返回，绝不编造不存在的报错。',
         messages: [{ role: 'user', content: prompt }],
@@ -185,6 +179,7 @@ export function createSelfEvolutionEngine({
     const { providerId } = resolveEvolutionProviderId();
     const res = await llmEngine.chat({
       channel: 'autonomous',
+      role: 'evolution',
       providerId,
       system: '你是小鲸的技能设计师，只能设计纯提示词与只读检索策略技能，绝不包含系统命令或删文件操作。只输出 JSON。',
       messages: [{
@@ -219,6 +214,7 @@ export function createSelfEvolutionEngine({
 
       const res = await llmEngine.chat({
         channel: 'autonomous',
+        role: 'evolution',
         providerId,
         system: '你是小鲸客户端的自我升级工程师。禁止触碰 guards.mjs/密钥/IDENTITY.md。请只做最小精准修改，严格输出 JSON。',
         messages: [{
@@ -256,8 +252,16 @@ export function createSelfEvolutionEngine({
 
   function overview() {
     const cfg = configStore.load();
+    const resolved = resolveRoleTarget(configStore, 'evolution');
     return {
-      evolutionConfig: cfg.evolution || { enabled: true, model: 'gemini-4-neon-medium' },
+      evolutionConfig: cfg.evolution || { enabled: true, model: 'gemini-4-hydrogen-xhigh' },
+      resolvedTarget: {
+        mode: resolved.mode,
+        protocol: resolved.provider?.protocol || 'openai-chat',
+        baseURL: resolved.provider?.baseURL || '',
+        model: resolved.provider?.model || '',
+      },
+      providers: (cfg.llm?.providers || []).map((p) => ({ id: p.id, name: p.name, model: p.model, protocol: p.protocol || p.transport || 'openai-chat' })),
       proposals: store.listProposals(),
       snapshots: store.listSnapshots(),
       skills: selfSkills.listSkills(),
