@@ -231,7 +231,7 @@ export function probeAgyModels(provider, { spawnImpl = spawn } = {}) {
         resolve({ ok: false, latencyMs, errorMessage: redactSensitiveText(errOut.trim() || out.trim() || `agy models 退出码 ${code}`).slice(0, 300) });
         return;
       }
-      const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const lines = out.split(/\r?\n/).map((l) => l.trim().split(/\s+/)[0]).filter((s) => s && !/^Fetching/i.test(s));
       const found = out.toLowerCase().includes(targetModel.toLowerCase());
       resolve({
         ok: true,

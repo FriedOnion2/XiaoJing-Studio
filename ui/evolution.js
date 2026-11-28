@@ -130,7 +130,16 @@
       if ($('evoProtocolSelect') && ec.protocol) $('evoProtocolSelect').value = ec.protocol;
       if ($('evoModelInput')) $('evoModelInput').value = mode === 'inherit' ? activeModel : (ec.model || rt.model || '');
       if ($('evoBaseUrlInput')) $('evoBaseUrlInput').value = ec.baseURL || (mode === 'external' ? (rt.baseURL || '') : '');
-      fillEvoDatalist(evoProvidersCache.map((p) => p.model));
+      fillEvoDatalist([
+        ...evoProvidersCache.map((p) => p.model),
+        'gemini-4-neon-high',
+        'gemini-4-neon-xhigh',
+        'gemini-4-neon-medium',
+        'gemini-4-neon-low',
+        'gemini-4-hydrogen-xhigh',
+        'gemini-4-hydrogen-high',
+        'gemini-4-hydrogen-low',
+      ]);
       syncEvoModeVisibility(mode);
       if ($('evoLearningsBox')) {
         $('evoLearningsBox').textContent = data.recentLearnings || '暂无复盘笔记，点击「一键深度复盘」开始第一次自我总结。';

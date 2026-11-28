@@ -212,6 +212,18 @@ export function createDefaultConfig(dataDir) {
           outputPricePer1MCNY: 0,
         },
         {
+          id: 'antigravity-neon-high',
+          name: 'Antigravity 官方 CLI (Gemini 4 Neon High)',
+          transport: 'agy-cli',
+          baseURL: 'agy-cli://local',
+          cliPath: '',
+          model: 'gemini-4-neon-high',
+          apiKeyEnv: '',
+          supportsVision: false,
+          inputPricePer1MCNY: 0,
+          outputPricePer1MCNY: 0,
+        },
+        {
           id: 'default-openai',
           name: 'OpenAI 兼容接口（方案1待定 · DeepSeek / 中转）',
           transport: 'openai',
