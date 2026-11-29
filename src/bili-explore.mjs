@@ -134,6 +134,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
       video: {
         ...mapVideoCard(d),
         aid: Number(d.aid || 0) || 0,
+        cid: Number(d.cid || d.pages?.[0]?.cid || 0) || 0,
         pic: String(d.pic || '').trim(),
         durationSec: Number(d.duration || 0) || 0,
         desc: String(d.desc || '').trim().slice(0, 1000),
@@ -168,7 +169,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     let hotComments = [];
     if (v.aid) {
       try {
-        const rpRes = await fetchImpl(`https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(String(v.aid))}&sort=2&ps=6`, {
+        const rpRes = await fetchImpl(`https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(String(v.aid))}&sort=2&ps=10`, {
           headers: acc.headers,
           signal: AbortSignal.timeout(8000),
         });
@@ -176,9 +177,53 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
           const rp = await rpRes.json().catch(() => ({}));
           if (rp?.code === 0 && Array.isArray(rp?.data?.replies)) {
             hotComments = rp.data.replies
-              .slice(0, 5)
-              .map((r) => String(r?.content?.message || '').replace(/\s+/g, ' ').trim().slice(0, 120))
+              .slice(0, 6)
+              .map((r) => String(r?.content?.message || '').replace(/\s+/g, ' ').trim().slice(0, 140))
               .filter(Boolean);
+          }
+        }
+      } catch {}
+    }
+
+    let danmakuSample = [];
+    if (v.cid) {
+      try {
+        const dmRes = await fetchImpl(`https://comment.bilibili.com/${encodeURIComponent(String(v.cid))}.xml`, {
+          headers: acc.headers,
+          signal: AbortSignal.timeout(6000),
+        });
+        if (dmRes.ok) {
+          const xml = await dmRes.text().catch(() => '');
+          const seenDm = new Set();
+          for (const m of xml.matchAll(/<d\b[^>]*>([^<]{3,60})<\/d>/gi)) {
+            const txt = decodeHtmlText(m[1]).replace(/\s+/g, ' ').trim();
+            if (!txt || /^[\d.\s!！?？]+$/.test(txt) || seenDm.has(txt)) continue;
+            seenDm.add(txt);
+            danmakuSample.push(txt);
+            if (danmakuSample.length >= 12) break;
+          }
+        }
+      } catch {}
+    }
+
+    let transcriptSnippet = '';
+    if (v.cid && v.bvid) {
+      try {
+        const plRes = await fetchImpl(`https://api.bilibili.com/x/player/wbi/v2?bvid=${encodeURIComponent(v.bvid)}&cid=${encodeURIComponent(String(v.cid))}`, {
+          headers: acc.headers,
+          signal: AbortSignal.timeout(6000),
+        });
+        if (plRes.ok) {
+          const pl = await plRes.json().catch(() => ({}));
+          const subUrlRaw = pl?.data?.subtitle?.subtitles?.[0]?.subtitle_url || '';
+          const subUrl = subUrlRaw.startsWith('//') ? `https:${subUrlRaw}` : subUrlRaw;
+          if (/^https:\/\//i.test(subUrl)) {
+            const subRes = await fetchImpl(subUrl, { headers: acc.headers, signal: AbortSignal.timeout(6000) });
+            if (subRes.ok) {
+              const subJson = await subRes.json().catch(() => ({}));
+              const lines = Array.isArray(subJson?.body) ? subJson.body.map((b) => String(b?.content || '').trim()).filter(Boolean) : [];
+              transcriptSnippet = lines.join('，').replace(/\s+/g, ' ').slice(0, 500);
+            }
           }
         }
       } catch {}
@@ -191,7 +236,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
       const vis = await visionEngine.describeImages({
         urls: mediaUrls,
         headers: { referer: 'https://www.bilibili.com/' },
-        prompt: `你正在帮小鲸看 B 站视频《${v.title}》（UP:${v.author}）。第 1 张通常是视频封面，后面是按时间顺序排列的 10x10 视频多帧画面雪碧图（从头到尾覆盖整段视频）。请按时间顺序简洁概括视频实际展示了哪些画面、镜头/场景变化、屏幕里的关键文字或内容看点（220字以内，纯文本，不要编造看不清的字）。`,
+        prompt: `你正在帮小鲸看 B 站视频《${v.title}》（UP:${v.author}）。第 1 张通常是封面，后面是覆盖整段视频的多帧画面雪碧图。别按时间线报流水账：请直接抓视频想表达的核心主题或情绪氛围、最抓眼球的细节/反差或槽点、以及屏幕里的关键文字（220字以内，纯文本，看不清绝不编造）。`,
         channel,
         correlationId,
       });
@@ -207,6 +252,8 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
         ...v,
         storyboardCount: storyboardUrls.length,
         hotComments,
+        danmakuSample,
+        transcriptSnippet,
         visualSummary,
         visionModel,
       },

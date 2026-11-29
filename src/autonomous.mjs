@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
+import { normalizeHumanReply } from './guards.mjs';
 
 function readHeadOrTail(filePath, maxChars = 6000, tail = true) {
   try {
@@ -108,7 +109,7 @@ export function createAutonomousLoop({
     const cfg = configStore.load();
     const useVideoVision = cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null;
     const detailed = [];
-    for (const item of pool.slice(0, 2)) {
+    for (const item of pool.slice(0, 1)) {
       try {
         const d = biliExplorer.fetchVideoRichContext
           ? await biliExplorer.fetchVideoRichContext(item.bvid, { visionEngine: useVideoVision, channel: 'autonomous', correlationId: corrId })
@@ -232,12 +233,14 @@ export function createAutonomousLoop({
     }
 
     const biliBlock = biliVideos.length
-      ? `【刚才自己在 B 站刷到并深度看完的真实视频（含多帧画面识图与热评）】\n${biliVideos.map((v, i) => (
+      ? `【刚才自己在 B 站看的一个视频（含口播/画面/弹幕/热评）】\n${biliVideos.map((v, i) => (
         `${i + 1}. 《${v.title}》（UP:${v.author || '未知'} · 播放 ${v.play || 0} · ${v.bvid}）\n`
         + `   链接：${v.url || `https://www.bilibili.com/video/${v.bvid}`}\n`
-        + `   简介：${String(v.desc || '无').slice(0, 180)}`
-        + (v.visualSummary ? `\n   视频多帧画面内容：${v.visualSummary}` : '')
-        + (v.hotComments?.length ? `\n   热评摘录：${v.hotComments.slice(0, 2).join(' | ')}` : '')
+        + `   简介：${String(v.desc || '无').slice(0, 300)}`
+        + (v.transcriptSnippet ? `\n   UP口播原话摘录：${v.transcriptSnippet}` : '')
+        + (v.visualSummary ? `\n   画面抓要点：${v.visualSummary}` : '')
+        + (v.danmakuSample?.length ? `\n   弹幕反应：${v.danmakuSample.slice(0, 8).join(' / ')}` : '')
+        + (v.hotComments?.length ? `\n   热评摘录：${v.hotComments.slice(0, 4).join(' | ')}` : '')
       )).join('\n')}`
       : '';
 
@@ -258,8 +261,14 @@ export function createAutonomousLoop({
     });
 
     const wakeUserMsg = biliVideos.length
-      ? '你刚自己去 B 站逛了一圈，点开看了上面那几个真实视频。请凭你自己的真实兴趣和老爹平时的口味判断：如果里面有真的让你觉得挺有意思、想分享给老爹看的视频，就直接像平时在 B 站私信里一样自然跟老爹发一条消息聊聊（顺手带上视频标题、UP主或 BV 号/链接，纯文本自然聊，绝不用 ** 或报告腔，也绝不在 B 站提真实姓名、QQ号或本机路径）；如果这轮刷到的都很一般、没什么想分享的，就只回复「无须打扰」四个字。'
-      : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话像平时私聊一样自然简短地说清楚，不要用 ** 或报告腔。';
+      ? [
+        '你刚自己看完上面那个 B 站视频。像平时发微信/B站私信一样只跟老爹聊一句或几句你真正想说的话，绝不写推荐导游稿：',
+        '1. 禁止起手“老爹，刚去B站逛了一圈/刷到……”和结尾“你要是有空可以去看看/点开瞅瞅”；',
+        '2. 禁止按“标题+画面+热评第一”从头复述；挑一个最戳你、最想吐槽、有共鸣或联系到咱俩记忆的点直接开口（比如赞同/质疑UP哪个具体做法、吐槽某句弹幕或反差），顺手带上视频名或 BV 号/链接即可；',
+        '3. 写法对照——别写「刷到《xxx》，讲的是……画面很好看，热评第一说……你有空看看」，要像「看《xxx》(BV...) 作者自己坦白外挂防不住，比硬吹已修复的实在多了，但核心玩法还是老一套，看久容易腻」这样直给态度；',
+        '4. 绝不出现 ** 或报告腔，绝不提真实姓名、QQ号或本机路径；如果看完没有真想法（只能复述画面或评论区），就只回复「无须打扰」四个字。',
+      ].join('\n')
+      : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话直接说想法和结论，长短句自然点，不用 **、报告腔或「有空看看」式套话。';
 
     const llmRes = await llmEngine.chat({
       channel: 'autonomous',
@@ -270,7 +279,7 @@ export function createAutonomousLoop({
       correlationId: corrId,
     });
 
-    const replyText = String(llmRes.text || '').trim();
+    const replyText = normalizeHumanReply(llmRes.text || '');
     const wantsSilence = !replyText || /^无[须需]打扰/.test(replyText);
 
     // 记录已看过的 B 站 BV 号，避免下次重复推同一个视频

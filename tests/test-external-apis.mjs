@@ -17,6 +17,8 @@ import { createSelfEvolutionEngine } from '../src/self-evolution.mjs';
 import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from '../src/capability-import.mjs';
 import { importMemoriesIncremental } from '../src/memory-import.mjs';
 import { createXiaoJingApp } from '../src/server.mjs';
+import { normalizeHumanReply } from '../src/guards.mjs';
+import { createBiliExplorer } from '../src/bili-explore.mjs';
 
 function makeIsoStore(dir) {
   const store = createConfigStore({ dataDir: dir });
@@ -237,5 +239,30 @@ export async function registerExternalApiTests(test) {
       if (app) await app.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  await test('anti-slop & bili: 清洗 AI 套话起止句、抓取弹幕与口播字幕', async () => {
+    const cleaned = normalizeHumanReply('综上所述，这个做法确实省事。\n\n值得注意的是，旧缓存没清。希望对你有帮助！');
+    assert.equal(cleaned, '这个做法确实省事。\n\n旧缓存没清。');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-bili-rich-'));
+    try {
+      const trace = createTraceHub({ dataDir: tmp });
+      const bili = createBiliExplorer(trace, {
+        home: tmp,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('/view?')) return Response.json({ code: 0, data: { aid: 11, cid: 2233, bvid: 'BV1AbCdEfGh9', title: '测试视频', owner: { name: 'UP' }, pic: '', desc: '简介', stat: { view: 100 } } });
+          if (u.includes('comment.bilibili.com/2233.xml')) return new Response('<i><d p="1">真敢说啊</d><d p="2">笑死我了</d></i>', { status: 200 });
+          if (u.includes('/player/wbi/v2')) return Response.json({ code: 0, data: { subtitle: { subtitles: [{ subtitle_url: '//aisubtitle.hdslb.com/s.json' }] } } });
+          if (u.includes('aisubtitle.hdslb.com/s.json')) return Response.json({ body: [{ content: '今天咱们不吹牛，直接实测到底行不行。' }] });
+          return Response.json({ code: 0, data: {} });
+        },
+      });
+      const rich = await bili.fetchVideoRichContext('BV1AbCdEfGh9');
+      assert.equal(rich.video.cid, 2233);
+      assert.deepEqual(rich.video.danmakuSample, ['真敢说啊', '笑死我了']);
+      assert.ok(rich.video.transcriptSnippet.includes('直接实测到底行不行'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 }

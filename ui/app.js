@@ -708,7 +708,7 @@
           <div><strong>${esc(v.title)}</strong> <code>${esc(v.bvid)}</code></div>
           <div class="row gap-8">
             <button class="btn btn-ghost btn-sm" data-bili-detail="${esc(v.bvid)}">详情</button>
-            <button class="btn btn-primary btn-sm" data-bili-chat="${esc(`我们聊聊这个 B 站视频吧：《${v.title}》（UP：${v.author}，${v.bvid}）\n简介：${v.desc || '无'}`)}">带入聊</button>
+            <button class="btn btn-primary btn-sm" data-bili-chat="${esc(`看下这个 B 站视频《${v.title}》（UP：${v.author}，${v.bvid}）：\n简介：${v.desc || '无'}\n\n别光介绍内容，说说你看完最真实的看法或槽点：`)}">带入聊</button>
           </div>
         </div>
         <div class="muted mt-8">UP：${esc(v.author || '--')} · 播放：${v.play || 0} · 弹幕：${v.danmaku || 0}${v.tname ? ` · ${esc(v.tname)}` : ''}</div>
