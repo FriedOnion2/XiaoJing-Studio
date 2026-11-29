@@ -167,7 +167,7 @@ export function createXiaoJingApp({
     traceHub,
   });
   const autonomousLoop = createAutonomousLoop({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, traceHub,
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, traceHub,
   });
 
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');

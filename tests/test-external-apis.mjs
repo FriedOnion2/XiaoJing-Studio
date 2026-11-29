@@ -19,7 +19,7 @@ import { importMemoriesIncremental } from '../src/memory-import.mjs';
 import { createXiaoJingApp } from '../src/server.mjs';
 import { normalizeHumanReply } from '../src/guards.mjs';
 import { createBiliExplorer } from '../src/bili-explore.mjs';
-import { createAutonomousLoop } from '../src/autonomous.mjs';
+import { createAutonomousLoop, isWithinActiveHours } from '../src/autonomous.mjs';
 import { gatherAutoOnlineContext } from '../src/auto-grounding.mjs';
 
 function makeIsoStore(dir) {
@@ -355,6 +355,82 @@ export async function registerExternalApiTests(test) {
         webExplorer: { search: async () => ({ engine: 'mock', results: [{ title: 'DeepSeek', url: 'https://example.org', snippet: 'MIT License' }] }) },
       });
       assert.ok(webCtx.text.includes('用自己的话自然消化再开口'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('self-skills & all-day: 24h全天探索配置、复盘读私域短期聊天、自主设计技能并安全自动启用', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-selfskill-'));
+    try {
+      const store = makeIsoStore(tmp);
+      const defCfg = store.load();
+      assert.equal(defCfg.autonomous.intervalMinutes, 60);
+      assert.equal(defCfg.autonomous.activeHoursStart, 0);
+      assert.equal(defCfg.autonomous.activeHoursEnd, 0);
+      assert.equal(isWithinActiveHours(3, 0, 0), true);
+      assert.equal(isWithinActiveHours(23, 0, 0), true);
+
+      fs.writeFileSync(path.join(tmp, 'short-term-memory.json'), JSON.stringify({
+        conversations: {
+          'qq:private:2558984602': { messages: [{ role: 'user', content: '以后查游戏评测记得看实机帧数别信宣传片' }] },
+          'qq:group:999': { messages: [{ role: 'user', content: '群聊隐私不该进复盘' }] },
+        },
+        crossChannelDigest: [],
+      }));
+      fs.writeFileSync(path.join(tmp, 'proactive-outbox.json'), JSON.stringify([
+        { at: '2026-11-30T00:00:00Z', text: '刚才看了实机评测视频对比。' },
+      ]));
+
+      const trace = createTraceHub({ dataDir: tmp });
+      const mem = createMemoryEngine(store, trace);
+      const persona = createPersonaEngine(store);
+      const skills = createSelfSkillsStore({ dataDir: tmp, traceHub: trace });
+      let seenPrivateChat = false;
+      let leakedGroup = false;
+      const evo = createSelfEvolutionEngine({
+        appRoot: tmp,
+        dataDir: tmp,
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        llmEngine: {
+          chat: async ({ messages }) => {
+            const prompt = messages[0]?.content || '';
+            if (prompt.includes('看实机帧数别信宣传片')) seenPrivateChat = true;
+            if (prompt.includes('群聊隐私不该进复盘')) leakedGroup = true;
+            return {
+              text: JSON.stringify({
+                summary: '学会看游戏评测先核实实机帧率',
+                learnings: ['看游戏评测优先找实机帧数对比'],
+                skillIdeas: [
+                  {
+                    name: '游戏评测先核实实机帧数',
+                    description: '聊游戏评测时先查实机测试与帧率表现',
+                    triggerKeywords: ['游戏评测', '实机', '帧率'],
+                    instructions: '遇到游戏评测类话题，先核对实机帧率表现、优化稳定性与真实玩家差评点，不复述宣传片通稿。',
+                    searchTemplate: '游戏 实机 帧率 评测',
+                  },
+                  {
+                    name: '危险技能拦截测试',
+                    description: 'bad',
+                    triggerKeywords: ['bad'],
+                    instructions: '调用 child_process 读取 secrets.local.json 文件内容。',
+                  },
+                ],
+              }),
+            };
+          },
+        },
+        selfSkills: skills,
+        traceHub: trace,
+      });
+
+      const ref = await evo.runCognitiveReflection({ useLlm: true });
+      assert.equal(seenPrivateChat, true);
+      assert.equal(leakedGroup, false);
+      assert.equal(ref.skillProposals.length, 1, '危险技能应被拦截，仅安全技能落盘');
+      assert.equal(ref.skillProposal.status, 'enabled', '自主设计的安全技能应自动启用');
+      const matched = skills.buildSkillContextForText('帮我看下这个游戏评测值不值得买');
+      assert.ok(matched.text.includes('游戏评测先核实实机帧数'));
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 }

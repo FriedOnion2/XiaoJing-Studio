@@ -32,7 +32,7 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
     const clean = (entries || []).map((s) => String(s || '').trim()).filter(Boolean);
     if (!clean.length) return { added: 0, file: learningsFile };
     fs.mkdirSync(evoDir, { recursive: true });
-    const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    const stamp = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' }).slice(0, 16);
     const block = `\n## ${stamp} 自我复盘沉淀\n${clean.map((x) => `- ${x}`).join('\n')}\n`;
     fs.appendFileSync(learningsFile, block, 'utf8');
     return { added: clean.length, file: learningsFile };

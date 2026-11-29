@@ -567,9 +567,9 @@
     const autoPill = $('autoRunPill');
     autoPill.textContent = auto.running ? '定时运行中' : '待机';
     autoPill.className = `pill ${auto.running ? 'pill-ok' : 'pill-muted'}`;
-    $('autoInterval').value = autoCfg.intervalMinutes ?? 75;
-    $('autoStartH').value = autoCfg.activeHoursStart ?? 13;
-    $('autoEndH').value = autoCfg.activeHoursEnd ?? 23;
+    $('autoInterval').value = autoCfg.intervalMinutes ?? 60;
+    $('autoStartH').value = autoCfg.activeHoursStart ?? 0;
+    $('autoEndH').value = autoCfg.activeHoursEnd ?? 0;
     $('chkAutoUseLlm').checked = Boolean(autoCfg.useLlmOnWake);
 
     const outbox = auto.outbox || [];
@@ -1034,13 +1034,16 @@
     });
 
     on('btnSaveAutoCfg', 'click', async () => {
+      const ivRaw = Number($('autoInterval').value);
+      const startRaw = Number($('autoStartH').value);
+      const endRaw = Number($('autoEndH').value);
       await api('/api/config', {
         method: 'POST',
         body: {
           autonomous: {
-            intervalMinutes: Number($('autoInterval').value) || 75,
-            activeHoursStart: Number($('autoStartH').value) || 13,
-            activeHoursEnd: Number($('autoEndH').value) || 23,
+            intervalMinutes: Number.isFinite(ivRaw) && ivRaw >= 5 ? ivRaw : 60,
+            activeHoursStart: Number.isFinite(startRaw) ? startRaw : 0,
+            activeHoursEnd: Number.isFinite(endRaw) ? endRaw : 0,
             useLlmOnWake: $('chkAutoUseLlm').checked,
           },
         },

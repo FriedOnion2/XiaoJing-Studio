@@ -58,6 +58,7 @@ export function createAutonomousLoop({
   visionEngine = null,
   qqService = null,
   selfEvolution = null,
+  selfSkills = null,
   traceHub,
 }) {
   let timer = null;
@@ -300,9 +301,11 @@ export function createAutonomousLoop({
       viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] },
       maxChars: 1400,
     });
+    const skillSeed = [biliVideos[0]?.title, browseResult?.topic, local.wakeCard.slice(0, 200)].filter(Boolean).join(' ');
+    const skillCtx = selfSkills?.buildSkillContextForText?.(skillSeed) || { text: '' };
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'autonomous',
-      memoryBlock: recalled.text,
+      memoryBlock: [recalled.text, skillCtx.text].filter(Boolean).join('\n\n'),
       extraContext: [
         biliDmBlock,
         biliBlock,

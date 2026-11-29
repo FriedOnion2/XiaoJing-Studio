@@ -47,6 +47,7 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
     instructions = '',
     searchTemplate = '',
     author = 'xiaojing',
+    autoEnable = false,
   }) {
     const cleanName = String(name || '').trim().slice(0, 48);
     const cleanDesc = String(description || '').trim().slice(0, 200);
@@ -66,6 +67,9 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
     const all = readAll();
     const now = new Date().toISOString();
     const existing = all.find((s) => s.name === cleanName);
+    const nextStatus = (autoEnable && existing?.status !== 'rejected' && existing?.status !== 'disabled')
+      ? 'enabled'
+      : 'pending';
     const skill = {
       id: existing?.id || `sk-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
       name: cleanName,
@@ -74,7 +78,7 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
       instructions: cleanInst,
       searchTemplate: cleanTpl,
       author,
-      status: 'pending',
+      status: nextStatus,
       safetyReport: { ok: true, checkedAt: now },
       createdAt: existing?.createdAt || now,
       updatedAt: now,
@@ -85,8 +89,10 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
     traceHub?.record({
       channel: 'system',
       stage: 'info',
-      summary: `小鲸提交自建技能提案「${cleanName}」（待老爹批准启用）`,
-      meta: { skillId: skill.id, keywords },
+      summary: nextStatus === 'enabled'
+        ? `小鲸自主设计自建技能「${cleanName}」（已通过安全扫描并自动启用）`
+        : `小鲸提交自建技能提案「${cleanName}」（待老爹批准启用）`,
+      meta: { skillId: skill.id, status: nextStatus, keywords },
     });
     return skill;
   }

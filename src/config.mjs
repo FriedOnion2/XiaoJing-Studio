@@ -283,9 +283,9 @@ export function createDefaultConfig(dataDir) {
     },
     autonomous: {
       enabled: false,
-      intervalMinutes: 75,
-      activeHoursStart: 9,
-      activeHoursEnd: 23,
+      intervalMinutes: 60,
+      activeHoursStart: 0,
+      activeHoursEnd: 0,
       softWeightDailyBudget: 15,
       useLlmOnWake: false,
       autoBrowseOnWake: true,
@@ -328,6 +328,7 @@ export function createDefaultConfig(dataDir) {
     },
     evolution: {
       enabled: true,
+      autoEnableSafeSkills: true,
       mode: 'provider',
       providerId: 'antigravity-hydrogen-xhigh',
       protocol: 'openai-chat',
