@@ -139,6 +139,21 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
     saveShortTerm(state);
   }
 
+  function recordCrossChannelNote(channel, note) {
+    const clean = String(note ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!channel || !clean) return;
+    const state = loadShortTerm();
+    state.crossChannelDigest.push({
+      channel: String(channel),
+      at: new Date().toISOString(),
+      note: clean,
+    });
+    if (state.crossChannelDigest.length > 6) {
+      state.crossChannelDigest = state.crossChannelDigest.slice(-6);
+    }
+    saveShortTerm(state);
+  }
+
   function buildCrossChannelDigest({ excludeChannel = '', maxChars = 280 } = {}) {
     const state = loadShortTerm();
     const nowMs = Date.now();
@@ -330,6 +345,7 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
     getConversationContext,
     appendConversationTurn,
     clearConversation,
+    recordCrossChannelNote,
     buildCrossChannelDigest,
     ingestChatTurn,
     consolidateStaging,

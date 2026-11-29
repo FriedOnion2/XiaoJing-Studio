@@ -346,5 +346,58 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     return { ok: true, msgKey: j?.data?.msg_key || '', chars: clean.length };
   }
 
-  return { status, fetchPopular, searchVideos, fetchVideoDetail, fetchVideoRichContext, fetchMyDynamics, sendOwnerDm };
+  async function fetchOwnerDmHistory({ size = 10 } = {}) {
+    const acc = loadBiliAccountReadOnly(home);
+    if (!acc.hasCredentials || !acc.mid) {
+      return { ok: false, messages: [], error: '未检测到本地只读 B 站凭据或 self.mid' };
+    }
+    if (!/^\d{4,20}$/.test(acc.ownerMid)) {
+      return { ok: false, messages: [], error: '未在 bili.config.json 中配置有效的专属对象 owner.mid' };
+    }
+    const qs = new URLSearchParams({
+      talker_id: acc.ownerMid,
+      session_type: '1',
+      size: String(Math.max(1, Math.min(30, Number(size) || 10))),
+      sender_device_id: '1',
+      build: '0',
+      mobi_app: 'web',
+    });
+    const res = await fetchImpl(`https://api.vc.bilibili.com/svr_sync/v1/svr_sync/fetch_session_msgs?${qs.toString()}`, {
+      headers: acc.headers,
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`B 站私信记录 HTTP ${res.status}`);
+    const j = await res.json();
+    if (j?.code !== 0) throw new Error(`B 站私信记录返回 code=${j?.code}`);
+    const raw = Array.isArray(j?.data?.messages) ? j.data.messages : [];
+    const messages = raw
+      .filter((m) => m && (m.msg_status === undefined || Number(m.msg_status) === 0))
+      .map((m) => {
+        const msgType = Number(m.msg_type || 0);
+        let text = '';
+        try {
+          const parsed = typeof m.content === 'string' ? JSON.parse(m.content) : (m.content || {});
+          if (msgType === 1) text = String(parsed?.content || '').trim();
+          else if (msgType === 2) text = '[图片]';
+        } catch {
+          if (msgType === 1) text = String(m.content || '').trim();
+        }
+        return {
+          msgKey: String(m.msg_key || ''),
+          seqno: String(m.msg_seqno || ''),
+          senderUid: String(m.sender_uid || ''),
+          fromOwner: String(m.sender_uid || '') === String(acc.ownerMid),
+          fromSelf: String(m.sender_uid || '') === String(acc.mid),
+          msgType,
+          text: text.slice(0, 300),
+          timestamp: Number(m.timestamp || 0),
+          at: m.timestamp ? new Date(Number(m.timestamp) * 1000).toISOString() : '',
+        };
+      })
+      .filter((m) => m.text)
+      .sort((a, b) => a.timestamp - b.timestamp || a.seqno.localeCompare(b.seqno));
+    return { ok: true, selfMid: acc.mid, ownerMid: acc.ownerMid, messages };
+  }
+
+  return { status, fetchPopular, searchVideos, fetchVideoDetail, fetchVideoRichContext, fetchMyDynamics, fetchOwnerDmHistory, sendOwnerDm };
 }

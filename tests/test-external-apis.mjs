@@ -19,6 +19,8 @@ import { importMemoriesIncremental } from '../src/memory-import.mjs';
 import { createXiaoJingApp } from '../src/server.mjs';
 import { normalizeHumanReply } from '../src/guards.mjs';
 import { createBiliExplorer } from '../src/bili-explore.mjs';
+import { createAutonomousLoop } from '../src/autonomous.mjs';
+import { gatherAutoOnlineContext } from '../src/auto-grounding.mjs';
 
 function makeIsoStore(dir) {
   const store = createConfigStore({ dataDir: dir });
@@ -263,6 +265,96 @@ export async function registerExternalApiTests(test) {
       assert.equal(rich.video.cid, 2233);
       assert.deepEqual(rich.video.danmakuSample, ['真敢说啊', '笑死我了']);
       assert.ok(rich.video.transcriptSnippet.includes('直接实测到底行不行'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('bili-dm & memory-bridge & daily-reflect & web-tone: 私信收件读取、短期记忆打通、夜间复盘与网页去答题腔', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-bridge-'));
+    try {
+      fs.mkdirSync(path.join(tmp, '.dsh', 'surfcore', 'bili'), { recursive: true });
+      fs.writeFileSync(path.join(tmp, '.dsh', 'surfcore', 'bili.config.json'), JSON.stringify({
+        self: { mid: '10001' },
+        owner: { mid: '20002' },
+      }));
+      fs.writeFileSync(path.join(tmp, '.dsh', 'surfcore', 'bili', 'credentials.json'), JSON.stringify({
+        sessdata: 's', bili_jct: 'csrf1', buvid3: 'b3',
+      }));
+      fs.writeFileSync(path.join(tmp, 'IDENTITY.md'), '# 我是谁\n我是小鲸，主人老爹。\n');
+      const store = makeIsoStore(tmp);
+      store.save({ qq: { enabled: false, ownerQQ: '99887766' }, autonomous: { autoReflectDaily: true } });
+      const trace = createTraceHub({ dataDir: tmp });
+      const mem = createMemoryEngine(store, trace);
+      const lifecycle = createMemoryLifecycle({ configStore: store, memoryEngine: mem, traceHub: trace });
+      const persona = createPersonaEngine(store);
+
+      const bili = createBiliExplorer(trace, {
+        home: tmp,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('fetch_session_msgs')) {
+            return Response.json({
+              code: 0,
+              data: {
+                messages: [
+                  { msg_key: 'k1', msg_seqno: '101', sender_uid: 20002, msg_type: 1, content: JSON.stringify({ content: '那视频后面测得怎么样' }), timestamp: 1700000100, msg_status: 0 },
+                  { msg_key: 'k0', msg_seqno: '100', sender_uid: 10001, msg_type: 1, content: JSON.stringify({ content: '我先去看看' }), timestamp: 1700000050, msg_status: 0 },
+                ],
+              },
+            });
+          }
+          if (u.includes('send_msg')) return Response.json({ code: 0, data: { msg_key: 'k2' } });
+          return Response.json({ code: 0, data: {} });
+        },
+      });
+      const dmHist = await bili.fetchOwnerDmHistory({ size: 5 });
+      assert.equal(dmHist.ok, true);
+      assert.equal(dmHist.messages.length, 2);
+      assert.equal(dmHist.messages[1].fromOwner, true);
+      assert.equal(dmHist.messages[1].text, '那视频后面测得怎么样');
+
+      let reflectCount = 0;
+      let seenDmContext = false;
+      const loop = createAutonomousLoop({
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        memoryLifecycle: lifecycle,
+        llmEngine: {
+          chat: async ({ extraContext, system }) => {
+            if (`${extraContext || ''}${system || ''}`.includes('那视频后面测得怎么样')) seenDmContext = true;
+            return { text: '测了，后半段帧率掉得厉害，不建议升级。', model: 'mock' };
+          },
+        },
+        biliExplorer: {
+          fetchOwnerDmHistory: bili.fetchOwnerDmHistory,
+          sendOwnerDm: bili.sendOwnerDm,
+          fetchPopular: async () => ({ items: [{ bvid: 'BV1TestBridge1', title: '测试衔接视频', author: 'UP', play: 10 }] }),
+          fetchVideoRichContext: async () => ({ video: { bvid: 'BV1TestBridge1', title: '测试衔接视频', author: 'UP', play: 10, desc: '测试' } }),
+        },
+        selfEvolution: {
+          runCognitiveReflection: async () => {
+            reflectCount += 1;
+            return { summary: 'nightly ok' };
+          },
+        },
+        traceHub: trace,
+      });
+
+      const res = await loop.runWakeOnce({ withLlm: true, withBrowse: false, withBili: true, forceReflect: true });
+      assert.equal(seenDmContext, true, '唤醒应读取 B 站私信往来');
+      assert.equal(res.biliDmPushed, true);
+      assert.equal(reflectCount, 1, '应执行夜间复盘');
+      const directCtx = lifecycle.getConversationContext('direct');
+      assert.ok(directCtx.messages.some((m) => m.content.includes('那视频后面测得怎么样')), 'B站私信回复应进短期对话');
+      assert.ok(directCtx.messages.some((m) => m.content.includes('帧率掉得厉害')), '主动发出的B站私信应进短期对话');
+      assert.ok(lifecycle.buildCrossChannelDigest({ excludeChannel: 'qq_private' }).includes('帧率掉得厉害'));
+
+      const webCtx = await gatherAutoOnlineContext({
+        text: '查一下 DeepSeek R1 开源协议',
+        forceSearch: true,
+        webExplorer: { search: async () => ({ engine: 'mock', results: [{ title: 'DeepSeek', url: 'https://example.org', snippet: 'MIT License' }] }) },
+      });
+      assert.ok(webCtx.text.includes('用自己的话自然消化再开口'));
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 }

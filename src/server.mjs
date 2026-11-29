@@ -155,9 +155,6 @@ export function createXiaoJingApp({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, visionEngine, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
   });
-  const autonomousLoop = createAutonomousLoop({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, traceHub,
-  });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,
     dataDir,
@@ -168,6 +165,9 @@ export function createXiaoJingApp({
     interestLoop,
     selfSkills,
     traceHub,
+  });
+  const autonomousLoop = createAutonomousLoop({
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, traceHub,
   });
 
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
@@ -900,6 +900,11 @@ export function createXiaoJingApp({
       }
       if (req.method === 'GET' && pathname === '/api/bili/dynamics') {
         sendJson(res, 200, await biliExplorer.fetchMyDynamics());
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/api/bili/dm-history') {
+        const size = Number(urlObj.searchParams.get('size') || 12);
+        sendJson(res, 200, await biliExplorer.fetchOwnerDmHistory({ size }));
         return;
       }
 

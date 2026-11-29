@@ -94,7 +94,7 @@ export async function gatherAutoOnlineContext({
 
     if (intent.kind === 'web_url' && webExplorer) {
       const page = await webExplorer.readPage({ url: intent.url, renderJs: false, maxChars: 1300 });
-      const block = `【本轮已为你实时抓取的网页正文】\n标题：${page.title}\n网址：${page.url}\n正文摘录：${page.text}`.slice(0, 1400);
+      const block = `【本轮已为你实时抓取的网页正文（消化成你自己的看法与人话再聊，别照抄原文结构或列清单复述，未出现的细节勿编造）】\n标题：${page.title}\n网址：${page.url}\n正文摘录：${page.text}`.slice(0, 1400);
       traceHub?.record({ correlationId, channel, stage: 'recall', summary: `自动抓取网页正文：${page.title.slice(0, 30)}` });
       return { text: block, info: { engine: `web_read:${page.mode}`, count: 1 } };
     }
@@ -102,7 +102,7 @@ export async function gatherAutoOnlineContext({
     if (intent.kind === 'web_search' && webExplorer) {
       const sr = await webExplorer.search({ query: intent.query, maxResults: 5 });
       const lines = (sr.results || []).map((r, i) => `${i + 1}. ${r.title} (${r.url})\n   ${r.snippet}`);
-      const block = `【本轮已为你实时联网检索到的参考资料 · 引擎:${sr.engine}（请自然结合事实回答，勿编造未出现的内容）】\n${lines.join('\n')}`.slice(0, 1400);
+      const block = `【本轮已为你实时联网检索到的参考资料 · 引擎:${sr.engine}（用自己的话自然消化再开口，别像百科或客服按编号一条条复述，未出现的事实勿编造）】\n${lines.join('\n')}`.slice(0, 1400);
       traceHub?.record({ correlationId, channel, stage: 'recall', summary: `自动联网搜索 (${sr.engine}) 命中 ${sr.results.length} 条` });
       return { text: block, info: { engine: sr.engine, count: sr.results.length } };
     }

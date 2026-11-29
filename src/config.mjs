@@ -294,6 +294,8 @@ export function createDefaultConfig(dataDir) {
       pushToOwnerQQ: true,
       maxDailyQqPush: 5,
       minPushIntervalMinutes: 90,
+      autoReflectDaily: true,
+      reflectHourStart: 22,
     },
     explore: {
       enabled: true,
