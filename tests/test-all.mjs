@@ -39,7 +39,7 @@ import {
 import { assertAllowedCodeTarget, scanCodeSafety } from '../src/evolution-guard.mjs';
 import { createSelfSkillsStore } from '../src/self-skills.mjs';
 import { createSelfEvolutionEngine } from '../src/self-evolution.mjs';
-import { createAutonomousLoop } from '../src/autonomous.mjs';
+import { createAutonomousLoop, isWithinActiveHours } from '../src/autonomous.mjs';
 import { createHumanVerifyService } from '../src/human-verify.mjs';
 import { createVisionEngine, extractHtmlImageUrls } from '../src/vision.mjs';
 import { registerExternalApiTests } from './test-external-apis.mjs';
@@ -964,6 +964,40 @@ await test('autonomous: 自主逛 B 站看视频详情并在 B 站私信老爹�
     assert.equal(r2.biliDmPushed, false);
     assert.equal(r2.qqPushed, false);
     assert.equal(sentBiliDms.length, 1);
+
+    // 跨夜活跃时段边界测试（如 23 点到次日 7 点、白天 9-23 点、全天相等）
+    assert.equal(isWithinActiveHours(23, 23, 7), true);
+    assert.equal(isWithinActiveHours(2, 23, 7), true);
+    assert.equal(isWithinActiveHours(7, 23, 7), true);
+    assert.equal(isWithinActiveHours(12, 23, 7), false);
+    assert.equal(isWithinActiveHours(22, 9, 23), true);
+    assert.equal(isWithinActiveHours(15, 0, 0), true);
+
+    // 兴趣探索队列空时自动续好奇心（RSS/LLM 续添 + 直接探索完成，不报错跳过）
+    const emptyLoop = createInterestLoop({
+      configStore: cfg,
+      webExplorer: {
+        readRss: async () => ({ items: [{ title: '深海热液生命最新进展', url: 'https://example.org/hydrothermal' }] }),
+        readPage: async ({ url }) => ({ title: '深海热液生命', url, text: '热液喷口周围存在不依赖光合作用的化能自养生态系统。'.repeat(10), links: [], images: [] }),
+        search: async () => ({ engine: 'mock', results: [] }),
+      },
+      authorityExplorer: {
+        query: async () => ({
+          items: [{ source: 'arxiv', title: '自主演化AI记忆架构论文', url: 'https://arxiv.org/abs/2606.99999', snippet: '探讨 AI 长期记忆自主演化与睡眠期整合框架。'.repeat(2) }],
+        }),
+      },
+      egoExplorer: { exploreInteractive: async () => ({ ok: false }) },
+      exploreCache: createExploreCache(tmp),
+      memoryEngine: mem,
+      llmEngine: { chat: async () => ({ text: '[{"topic":"自主演化AI记忆架构","sourceHint":"arxiv"}]' }) },
+      traceHub,
+    });
+    const initG = emptyLoop.loadGraph();
+    initG.topics.forEach((t) => { t.status = 'done'; });
+    fs.writeFileSync(path.join(tmp, 'interest-graph.json'), JSON.stringify(initG, null, 2));
+    const rep = await emptyLoop.runCuriosityCycle({ useLlm: true, saveToMemory: true });
+    assert.equal(rep.ok, true);
+    assert.ok(rep.topic.length >= 2);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
@@ -1117,6 +1151,81 @@ await test('vision: 专用 3.8 识图（失败自动降级4）、QQ提图、B站
     assert.equal(egoRes.mode, 'ego_browser_fallback');
     assert.equal(egoRes.usedEgo, true);
     assert.ok(egoRes.text.includes('自动兜底渲染'));
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+await test('interest-verify-self-awareness: 同步真实兴趣权重、验证完成即读入记忆且不泄入群聊', async () => {
+  const tmp = makeTempDir();
+  const autoDir = path.join(tmp, 'autonomous');
+  fs.mkdirSync(autoDir, { recursive: true });
+  try {
+    fs.writeFileSync(path.join(autoDir, 'interest-state.json'), JSON.stringify({
+      topics: [
+        { label: 'ado', weight: 1.7 },
+        { label: '大肥鱼', weight: 1.35 },
+        { label: '特摄', weight: 1.0 },
+      ],
+      candidates: [
+        { id: 'c1', url: 'https://www.bilibili.com/opus/907912990687232003', title: '特殊效果——渡边忠昭访谈', status: 'pending', retryAfterAt: '2026-12-05T00:00:00Z' },
+      ],
+      verificationRequests: [
+        { id: 'v1', candidateId: 'c1', url: 'https://www.bilibili.com/opus/907912990687232003', domain: 'www.bilibili.com', title: '特殊效果——渡边忠昭访谈', reasonCode: 'login_required', status: 'pending' },
+      ],
+    }, null, 2));
+    fs.writeFileSync(path.join(autoDir, 'DAILY-BROWSE-2026-11-29.md'), '# 今日上网记录\n\n## 看完的内容\n\n1. [Mili专访](https://example.org/mili)\n\n## 需要你帮忙验证\n\n- [特殊效果——渡边忠昭访谈](https://www.bilibili.com/opus/907912990687232003)\n', 'utf8');
+
+    const cfg = testConfig(tmp);
+    cfg.save({ paths: { autonomousDir: autoDir }, qq: { ownerQQ: '10001', allowedGroups: ['20002'], groupRequireMention: true } });
+    const traceHub = createTraceHub({ dataDir: tmp });
+    const mem = createMemoryEngine(cfg, { fetchImpl: async () => { throw new Error('offline'); } });
+    const cache = createExploreCache(tmp);
+    const loop = createInterestLoop({ configStore: cfg, webExplorer: null, authorityExplorer: null, egoExplorer: null, exploreCache: cache, memoryEngine: mem, llmEngine: null, traceHub });
+    const g = loop.loadGraph();
+    assert.ok(g.topics.some((t) => t.topic === 'ado'));
+    assert.ok(!g.topics.some((t) => t.id === 't-ocean'));
+    const summary = loop.getInterestSummaryText();
+    assert.ok(summary.includes('ado(权重1.7)') && summary.includes('特摄'));
+
+    const mockWeb = {
+      readPage: async ({ url }) => ({
+        ok: true,
+        url,
+        mode: 'http_bili_auth',
+        title: '特殊效果——渡边忠昭访谈',
+        text: '渡边忠昭在访谈中详细回顾了奥特曼系列与特摄光学合成、云台爆破与实拍烟火特效的制作细节，讲了很多现场经验。'.repeat(3),
+        links: [],
+      }),
+    };
+    const hv = createHumanVerifyService({ configStore: cfg, traceHub, webExplorer: mockWeb, memoryEngine: mem, exploreCache: cache });
+    const res = await hv.resolveAndRead({ id: 'v1', source: 'daemon', userAction: 'login' });
+    assert.equal(res.immediateRead.ok, true);
+    assert.equal(res.immediateRead.status, 'completed');
+    const stAfter = JSON.parse(fs.readFileSync(path.join(autoDir, 'interest-state.json'), 'utf8'));
+    assert.equal(stAfter.verificationRequests[0].status, 'completed');
+    assert.equal(stAfter.candidates[0].status, 'read');
+    assert.equal(stAfter.candidates[0].retryAfterAt, null);
+
+    const recalled = await mem.recall({ query: '渡边忠昭 验证', viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] } });
+    assert.ok(recalled.items.length >= 1 && recalled.text.includes('渡边忠昭') && recalled.text.includes('奥特曼'));
+    const digest = hv.buildBrowseAndVerifyDigest();
+    assert.ok(digest.includes('Mili专访') && digest.includes('老爹帮我验证且我已读完'));
+
+    const capturedSystems = [];
+    const persona = createPersonaEngine(cfg);
+    const mockLlm = {
+      chat: async ({ system }) => {
+        capturedSystems.push(system);
+        return { text: '记得呀', tokensUsed: 10 };
+      },
+    };
+    const qqSvc = createQqOneBotService({
+      configStore: cfg, personaEngine: persona, memoryEngine: mem, llmEngine: mockLlm,
+      traceHub, interestLoop: loop, humanVerify: hv, fetchImpl: async () => new Response('{"status":"ok"}', { status: 200 }),
+    });
+    await qqSvc.handleOneBotEvent({ post_type: 'message', message_type: 'private', user_id: 10001, self_id: 999, message: [{ type: 'text', data: { text: '渡边那条你记得吗' } }] });
+    await qqSvc.handleOneBotEvent({ post_type: 'message', message_type: 'group', group_id: 20002, user_id: 88888, self_id: 999, message: [{ type: 'at', data: { qq: '999' } }, { type: 'text', data: { text: ' 你喜欢什么' } }] });
+    assert.ok(capturedSystems[0].includes('ado(权重1.7)') && capturedSystems[0].includes('老爹帮我验证且我已读完'));
+    assert.ok(!capturedSystems[1].includes('ado(权重1.7)') && !capturedSystems[1].includes('最近夜班上网日报'));
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 

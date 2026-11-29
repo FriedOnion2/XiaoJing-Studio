@@ -77,6 +77,8 @@ export function createQqOneBotService({
   biliExplorer = null,
   visionEngine = null,
   selfSkills = null,
+  interestLoop = null,
+  humanVerify = null,
   fetchImpl = globalThis.fetch,
   WebSocketImpl = globalThis.WebSocket,
 }) {
@@ -279,7 +281,9 @@ export function createQqOneBotService({
       const skillCtx = selfSkills?.buildSkillContextForText?.(plainText) || { text: '', matched: [] };
       const semanticObs = isOwnerPrivate ? memoryVault?.loadSemanticObservations({ maxChars: cfg.memory?.semanticCoreChars ?? 750 }) : null;
       const crossDigest = isOwnerPrivate ? memoryLifecycle?.buildCrossChannelDigest({ excludeChannel: 'qq_private' }) : '';
-      const combinedMemoryBlock = [semanticObs?.text, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
+      const interestSelf = isOwnerPrivate ? (interestLoop?.getInterestSummaryText?.() || '') : '';
+      const browseDigest = isOwnerPrivate ? (humanVerify?.buildBrowseAndVerifyDigest?.() || '') : '';
+      const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
 
       const { result } = await runChatWithProactiveSearch({
         llmEngine,

@@ -138,8 +138,12 @@
     const okId = t.getAttribute('data-vf-ok');
     if (okId) {
       try {
-        await api('/api/verify/resolve', { method: 'POST', body: JSON.stringify({ id: okId, source: t.getAttribute('data-vf-src') || '', userAction: t.getAttribute('data-vf-act') || 'verification' }) });
-        showMsg('已标记为验证完成，小鲸下次会带着 Cookie 自动重读这篇内容！');
+        const res = await api('/api/verify/resolve', { method: 'POST', body: JSON.stringify({ id: okId, source: t.getAttribute('data-vf-src') || '', userAction: t.getAttribute('data-vf-act') || 'verification' }) });
+        if (res?.immediateRead?.ok) {
+          showMsg(`验证成功！已立刻读完《${res.immediateRead.title || '正文'}》并写入小鲸共享记忆 (${res.immediateRead.mode || 'web'})`);
+        } else {
+          showMsg(`已标记验证完成${res?.immediateRead?.reason ? `（${res.immediateRead.reason}）` : '，并写入记忆排队重读'}`);
+        }
         await refreshVerify();
       } catch (err) { showMsg(`更新失败：${err.message}`, true); }
       return;

@@ -399,11 +399,11 @@
                 <h3>独立自主唤醒循环</h3>
                 <span class="pill pill-muted" id="autoRunPill">待机</span>
               </div>
-              <p class="muted">按 <code>LOOP.md</code> 顺序本地唤醒，替代 DSH 定时任务。</p>
+              <p class="muted">按 <code>LOOP.md</code> 本地定时唤醒 + 自主逛 B 站/上网（使用<strong>本机北京时间 0–23 点</strong>，支持跨夜如 <code>23</code> 到 <code>7</code>，起止相同为全天）。</p>
               <div class="form-grid mt-8">
                 <label>间隔（分钟）<input id="autoInterval" type="number" min="5" max="720" /></label>
-                <label>活跃时段起（时）<input id="autoStartH" type="number" min="0" max="23" /></label>
-                <label>活跃时段止（时）<input id="autoEndH" type="number" min="0" max="23" /></label>
+                <label>活跃时段起（北京时间 0-23）<input id="autoStartH" type="number" min="0" max="23" /></label>
+                <label>活跃时段止（北京时间 0-23）<input id="autoEndH" type="number" min="0" max="23" /></label>
                 <label class="check-label align-end"><input type="checkbox" id="chkAutoUseLlm" /> 定时唤醒调用模型</label>
               </div>
               <div class="row wrap gap-8 mt-12">

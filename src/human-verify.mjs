@@ -45,7 +45,22 @@ export function resolveProfileDirForUrl(autonomousDir, rawUrl) {
   return { host: u.hostname.toLowerCase(), profileDir: path.join(base, 'browser-profiles', safeHost) };
 }
 
-export function createHumanVerifyService({ configStore, traceHub = null, spawnImpl = spawn, lookupImpl = undefined }) {
+function looksStillBlocked(page) {
+  const txt = String(page?.text || '').trim();
+  if (!page?.ok || txt.length < 120) return true;
+  if (txt.length < 500 && /(安全验证|人机验证|请完成验证|登录后查看更多|captcha|verify you are human)/i.test(txt)) return true;
+  return false;
+}
+
+export function createHumanVerifyService({
+  configStore,
+  traceHub = null,
+  webExplorer = null,
+  memoryEngine = null,
+  exploreCache = null,
+  spawnImpl = spawn,
+  lookupImpl = undefined,
+}) {
   const studioQueueFile = path.join(configStore.dataDir, 'human-verify-queue.json');
   const overridesFile = path.join(configStore.dataDir, 'human-verify-overrides.json');
 
@@ -288,10 +303,121 @@ export function createHumanVerifyService({ configStore, traceHub = null, spawnIm
     return { ok: true, request: req, syncedToDaemon };
   }
 
+  function markCompletedAfterRead(id, source, { userAction = 'verification', pageTitle = '', mode = '' } = {}) {
+    const now = new Date().toISOString();
+    if (source === 'studio' || String(id).startsWith('st-')) {
+      const queue = readStudioQueue();
+      const item = queue.find((x) => x.id === String(id));
+      if (item) {
+        item.status = 'completed';
+        item.completedAt = now;
+        item.lastSeenAt = now;
+        writeStudioQueue(queue);
+      }
+      return;
+    }
+    writeOverride(id, { status: 'completed', userAction, updatedAt: now, completedAt: now, pageTitle });
+    const statePath = getDaemonStatePath();
+    const st = readJsonSafe(statePath, null);
+    if (st && Array.isArray(st.verificationRequests)) {
+      const req = st.verificationRequests.find((x) => String(x.id) === String(id));
+      if (req) {
+        req.status = 'completed';
+        req.resolvedAt = now;
+        req.lastSeenAt = now;
+        const cand = Array.isArray(st.candidates) ? st.candidates.find((c) => String(c.id) === String(req.candidateId)) : null;
+        if (cand) {
+          cand.status = 'read';
+          cand.readAt = now;
+          cand.retryAfterAt = null;
+          if (mode) cand.lastMode = mode;
+        }
+        st.updatedAt = now;
+        try { atomicWriteFile(statePath, `${JSON.stringify(st, null, 2)}\n`, { mode: 0o644 }); } catch {}
+      }
+    }
+  }
+
+  async function resolveAndRead({ id, source = '', userAction = 'verification' } = {}) {
+    const base = updateRequestStatus({ id, source, action: 'resolve', userAction });
+    const target = base.item || base.request;
+    const effSource = source || (target?.source === 'studio' || String(id).startsWith('st-') ? 'studio' : 'daemon');
+    if (!target?.url || !webExplorer?.readPage) {
+      return { ...base, immediateRead: { ok: false, reason: '未配置实时网页阅读器，已排队重读' } };
+    }
+    let page = null;
+    try { page = await webExplorer.readPage({ url: target.url, renderJs: true, maxChars: 6000 }); } catch {}
+    if (looksStillBlocked(page)) {
+      try {
+        const directPage = await webExplorer.readPage({ url: target.url, renderJs: false, maxChars: 6000 });
+        if (!looksStillBlocked(directPage)) page = directPage;
+      } catch {}
+    }
+    const title = String(page?.title || target.title || target.domain || '').trim();
+    if (!looksStillBlocked(page)) {
+      exploreCache?.spillAndSummarize?.({
+        title, url: target.url, source: `verified:${page.mode || 'web'}`, rawText: page.text, links: page.links || [],
+      });
+      memoryEngine?.addMemory?.({
+        title: `老爹帮我验证并读完：${title.slice(0, 60)}`,
+        text: `老爹帮我完成了验证/登录，我立刻读完了《${title}》(${target.url})。\n正文要点：${page.text.slice(0, 650)}`,
+        quote: page.text.slice(0, 180),
+        evidence: target.url,
+        visibility: 'private',
+        platform: 'cross',
+        scopeKey: 'pet',
+        sourceKind: 'human_verify',
+        importance: 82,
+        tags: ['human_verify', '老爹验证', target.domain].filter(Boolean),
+      });
+      markCompletedAfterRead(id, effSource, { userAction, pageTitle: title, mode: page.mode });
+      traceHub?.record({ channel: 'system', stage: 'info', summary: `验证后已立刻读完并写入记忆：《${title.slice(0, 36)}》(${page.mode})` });
+      return { ...base, immediateRead: { ok: true, mode: page.mode, title, chars: page.text.length, status: 'completed' } };
+    }
+    memoryEngine?.addMemory?.({
+      title: `老爹帮我点过验证：${(target.title || target.domain).slice(0, 60)}`,
+      text: `老爹反馈已完成《${target.title || target.url}》的验证(${target.url})，但刚才重抓仍被挡，已标为 ready_to_retry 等专属窗口登录态生效再读。`,
+      evidence: target.url,
+      visibility: 'private',
+      platform: 'cross',
+      scopeKey: 'pet',
+      sourceKind: 'human_verify',
+      importance: 68,
+      tags: ['human_verify', target.domain].filter(Boolean),
+    });
+    return { ...base, immediateRead: { ok: false, reason: page?.error || '页面仍提示需要登录或验证码，已记入共享记忆并标为待重读', chars: page?.text?.length || 0 } };
+  }
+
+  function buildBrowseAndVerifyDigest({ maxChars = 480 } = {}) {
+    const autoDir = getAutonomousDir();
+    const lines = [];
+    try {
+      const files = fs.readdirSync(autoDir).filter((f) => /^DAILY-BROWSE-\d{4}-\d{2}-\d{2}\.md$/i.test(f)).sort().reverse();
+      if (files[0]) {
+        const date = files[0].slice('DAILY-BROWSE-'.length, -3);
+        const md = fs.readFileSync(path.join(autoDir, files[0]), 'utf8');
+        const readSec = md.split(/^##\s+看完的内容/m)[1]?.split(/^##\s+/m)[0] || '';
+        const readTitles = [...readSec.matchAll(/^\d+\.\s+\[(.+?)\]\(https?:\/\/[^)]+\)/gm)].map((m) => m[1].trim()).slice(0, 4);
+        if (readTitles.length) lines.push(`- ${date} 夜班已读完：${readTitles.join('；')}`);
+      }
+    } catch {}
+    const { items } = listRequests({ includeBlocked: false, includeCompleted: true });
+    const done = items.filter((x) => x.status === 'completed').slice(0, 3).map((x) => `《${x.title}》`);
+    const retry = items.filter((x) => x.status === 'ready_to_retry').slice(0, 3).map((x) => `《${x.title}》`);
+    const pending = items.filter((x) => ACTIVE_STATUSES.has(x.status)).slice(0, 3).map((x) => `《${x.title}》`);
+    if (done.length) lines.push(`- 老爹帮我验证且我已读完：${done.join('、')}`);
+    if (retry.length) lines.push(`- 老爹已点完成、待重读：${retry.join('、')}`);
+    if (pending.length) lines.push(`- 仍卡验证/登录墙待老爹处理：${pending.join('、')}`);
+    if (!lines.length) return '';
+    return `【最近夜班上网日报与协助验证记录】\n${lines.join('\n')}`.slice(0, maxChars);
+  }
+
   return {
     listRequests,
     recordStudioNeedHuman,
     openVerifyWindow,
     updateRequestStatus,
+    resolveAndRead,
+    buildBrowseAndVerifyDigest,
   };
 }

@@ -35,6 +35,16 @@ function readHeadOrTail(filePath, maxChars = 6000, tail = true) {
   }
 }
 
+export function isWithinActiveHours(hour, startH, endH) {
+  const h = ((Number(hour) % 24) + 24) % 24;
+  const s = ((Number(startH) % 24) + 24) % 24;
+  const e = ((Number(endH) % 24) + 24) % 24;
+  if (s === e) return true; // 起止相同代表全天 24 小时
+  if (s < e) return h >= s && h <= e;
+  // 跨夜窗口（例如 23 点到次日 7 点）
+  return h >= s || h <= e;
+}
+
 export function createAutonomousLoop({
   configStore,
   personaEngine,
@@ -362,15 +372,19 @@ export function createAutonomousLoop({
     timer = setInterval(() => {
       const c = configStore.load();
       const hour = new Date().getHours();
-      const startH = Number(c.autonomous?.activeHoursStart ?? 13);
+      const startH = Number(c.autonomous?.activeHoursStart ?? 9);
       const endH = Number(c.autonomous?.activeHoursEnd ?? 23);
-      if (hour >= startH && hour <= endH) {
+      if (isWithinActiveHours(hour, startH, endH)) {
         void runWakeOnce({ fromTimer: true }).catch((e) => {
           traceHub.record({ channel: 'autonomous', stage: 'llm_error', level: 'error', summary: String(e?.message || e) });
         });
       }
     }, mins * 60 * 1000);
-    traceHub.record({ channel: 'autonomous', stage: 'info', summary: `独立自主定时循环已启动（每 ${mins} 分钟）` });
+    traceHub.record({
+      channel: 'autonomous',
+      stage: 'info',
+      summary: `独立自主定时循环已启动（每 ${mins} 分钟 · 本地活跃时段 ${cfg.autonomous?.activeHoursStart ?? 9}:00–${cfg.autonomous?.activeHoursEnd ?? 23}:59）`,
+    });
     return status();
   }
 

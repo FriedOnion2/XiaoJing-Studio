@@ -117,15 +117,15 @@ export function createXiaoJingApp({
     ...(lookupImpl ? { lookupImpl } : {}),
   });
   const selfSkills = createSelfSkillsStore({ dataDir, traceHub });
-  const qqService = createQqOneBotService({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub, webExplorer, biliExplorer, visionEngine, selfSkills, fetchImpl, WebSocketImpl,
-  });
   const ttsClient = createTtsClient(configStore, { fetchImpl });
   const exploreCache = createExploreCache(dataDir);
   const authorityExplorer = createAuthorityExplorer(traceHub, { fetchImpl });
   const humanVerify = createHumanVerifyService({
     configStore,
     traceHub,
+    webExplorer,
+    memoryEngine,
+    exploreCache,
     ...(spawnImpl ? { spawnImpl } : {}),
     ...(lookupImpl ? { lookupImpl } : {}),
   });
@@ -150,6 +150,10 @@ export function createXiaoJingApp({
     llmEngine,
     visionEngine,
     traceHub,
+  });
+  const qqService = createQqOneBotService({
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
+    webExplorer, biliExplorer, visionEngine, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
   });
   const autonomousLoop = createAutonomousLoop({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, traceHub,
@@ -345,6 +349,14 @@ export function createXiaoJingApp({
       if (req.method === 'POST' && pathname === '/api/config') {
         const body = await readJsonBody(req);
         const updated = configStore.save(body);
+        if (body.autonomous && typeof body.autonomous === 'object') {
+          if (updated.autonomous?.enabled) {
+            autonomousLoop.stop();
+            autonomousLoop.start();
+          } else if (body.autonomous.enabled === false) {
+            autonomousLoop.stop();
+          }
+        }
         traceHub.record({ channel: 'system', stage: 'info', summary: '运行配置已更新（自动备份并热生效）' });
         sendJson(res, 200, { ok: true, config: updated, secrets: configStore.getMaskedSecretsSummary(updated) });
         return;
@@ -617,7 +629,9 @@ export function createXiaoJingApp({
         const skillCtx = selfSkills.buildSkillContextForText(userText);
         const semanticObs = memoryVault.loadSemanticObservations({ maxChars: cfg.memory?.semanticCoreChars ?? 750 });
         const crossDigest = memoryLifecycle.buildCrossChannelDigest({ excludeChannel: 'direct' });
-        const combinedMemory = [semanticObs.text, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
+        const interestSelf = interestLoop.getInterestSummaryText();
+        const browseDigest = humanVerify.buildBrowseAndVerifyDigest();
+        const combinedMemory = [semanticObs.text, interestSelf, browseDigest, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
         const promptPack = personaEngine.buildSystemPrompt({
           channel: 'direct',
           memoryBlock: combinedMemory,
@@ -908,10 +922,9 @@ export function createXiaoJingApp({
       }
       if (req.method === 'POST' && pathname === '/api/verify/resolve') {
         const body = await readJsonBody(req);
-        sendJson(res, 200, humanVerify.updateRequestStatus({
+        sendJson(res, 200, await humanVerify.resolveAndRead({
           id: body.id,
           source: body.source || '',
-          action: 'resolve',
           userAction: body.userAction || 'verification',
         }));
         return;

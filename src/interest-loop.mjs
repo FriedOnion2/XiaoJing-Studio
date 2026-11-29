@@ -55,18 +55,83 @@ export function createInterestLoop({
   const graphFile = path.join(configStore.dataDir, 'interest-graph.json');
   const cardsFile = path.join(configStore.dataDir, 'knowledge-cards.md');
 
+  function readDaemonTopics() {
+    const autoDir = configStore.load()?.paths?.autonomousDir || '';
+    if (!autoDir) return [];
+    const fp = path.join(autoDir, 'interest-state.json');
+    try {
+      if (!fs.existsSync(fp)) return [];
+      const raw = JSON.parse(fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, ''));
+      if (!Array.isArray(raw?.topics)) return [];
+      return raw.topics
+        .map((t) => {
+          const label = String(t?.label || t?.topic || '').trim().slice(0, 120);
+          if (!label) return null;
+          const weight = Number(t?.weight ?? 1) || 1;
+          return {
+            id: `dm-${crypto.createHash('sha1').update(label.toLowerCase()).digest('hex').slice(0, 8)}`,
+            topic: label,
+            weight: Number(weight.toFixed(2)),
+            sourceHint: 'auto',
+            priority: Math.max(10, Math.min(100, Math.round(weight * 58))),
+            status: 'queued',
+            lastExploredAt: null,
+            cardSummary: '',
+          };
+        })
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  function syncDaemonTopics(graph) {
+    const daemonTopics = readDaemonTopics();
+    if (!daemonTopics.length) return graph;
+    const SEED_IDS = new Set(['t-ocean', 't-ai-mem', 't-anime']);
+    const byName = new Map();
+    const nextTopics = [];
+    for (const t of graph.topics || []) {
+      const untouchedSeed = SEED_IDS.has(t.id) && t.status === 'queued' && !t.lastExploredAt;
+      if (untouchedSeed) continue;
+      const key = String(t.topic || '').trim().toLowerCase();
+      if (key) byName.set(key, t);
+      nextTopics.push(t);
+    }
+    let changed = nextTopics.length !== (graph.topics || []).length;
+    for (const dt of daemonTopics) {
+      const existing = byName.get(dt.topic.toLowerCase());
+      if (existing) {
+        if (existing.weight !== dt.weight || existing.priority < dt.priority) {
+          existing.weight = dt.weight;
+          existing.priority = Math.max(existing.priority || 0, dt.priority);
+          changed = true;
+        }
+      } else {
+        nextTopics.push(dt);
+        changed = true;
+      }
+    }
+    if (!changed) return graph;
+    const synced = { ...graph, topics: nextTopics.sort((a, b) => (b.priority || 0) - (a.priority || 0)) };
+    atomicWriteFile(graphFile, `${JSON.stringify(synced, null, 2)}\n`, { mode: 0o600 });
+    return synced;
+  }
+
   function loadGraph() {
+    let base;
     try {
       const raw = JSON.parse(fs.readFileSync(graphFile, 'utf8'));
-      return {
+      base = {
         qualityAllowlist: Array.isArray(raw.qualityAllowlist) ? raw.qualityAllowlist : DEFAULT_GRAPH.qualityAllowlist,
         lowQualityDenylist: Array.isArray(raw.lowQualityDenylist) ? raw.lowQualityDenylist : DEFAULT_GRAPH.lowQualityDenylist,
         topics: Array.isArray(raw.topics) ? raw.topics : DEFAULT_GRAPH.topics,
       };
     } catch {
-      atomicWriteFile(graphFile, `${JSON.stringify(DEFAULT_GRAPH, null, 2)}\n`, { mode: 0o600 });
-      return structuredClone(DEFAULT_GRAPH);
+      base = structuredClone(DEFAULT_GRAPH);
+      atomicWriteFile(graphFile, `${JSON.stringify(base, null, 2)}\n`, { mode: 0o600 });
     }
+    return syncDaemonTopics(base);
   }
 
   function saveGraph(next) {
@@ -105,33 +170,141 @@ export function createInterestLoop({
     return saveGraph(g);
   }
 
+  async function replenishCuriosityQueue({ useLlm = false } = {}) {
+    const g = loadGraph();
+    const existingSet = new Set(g.topics.map((t) => String(t.topic || '').trim().toLowerCase()));
+    const added = [];
+    const cfg = configStore.load();
+
+    // 1) 若开启模型：结合近期记忆与已探索主题，自己想出 2 个新的好奇方向（去重）
+    if (useLlm && llmEngine) {
+      try {
+        const recentMems = memoryEngine?.listItems?.({ viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] }, status: 'active', limit: 6 }) || [];
+        const memHints = recentMems.map((m) => String(m.payload?.title || m.payload?.text || '').slice(0, 40)).filter(Boolean);
+        const doneTopics = g.topics.slice(0, 10).map((t) => t.topic);
+        const res = await llmEngine.chat({
+          channel: 'autonomous',
+          role: cfg.thinking?.applyToInterest !== false ? 'thinking' : 'chat',
+          system: '你是小鲸。请输出严格的 JSON 数组，不要多余解释。',
+          messages: [{
+            role: 'user',
+            content: `结合你最近记住的事（${memHints.join('、') || '海洋生物、动画制作、AI记忆'}）以及你已经看过的主题（${doneTopics.join('、') || '无'}），自己挑 2 个真正好奇、具体、适合去查百科/论文/GitHub/番组的新主题。格式：[{"topic":"具体关键词","sourceHint":"wikipedia|arxiv|github|bangumi|auto"}]`,
+          }],
+          stream: false,
+        });
+        const m = /\[[\s\S]*\]/.exec(String(res?.text || ''));
+        if (m) {
+          const parsed = JSON.parse(m[0]);
+          if (Array.isArray(parsed)) {
+            for (const row of parsed.slice(0, 3)) {
+              const title = String(row?.topic || '').trim().slice(0, 100);
+              if (!title || existingSet.has(title.toLowerCase())) continue;
+              existingSet.add(title.toLowerCase());
+              added.push(addTopic({ topic: title, sourceHint: row?.sourceHint || 'auto', priority: 72 }));
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // 2) 从已配置的 RSS 订阅源抓取未读头条作为好奇主题（零模型费用）
+    const feeds = Array.isArray(cfg.explore?.rssFeeds) ? cfg.explore.rssFeeds : [];
+    if (webExplorer?.readRss && feeds.length) {
+      for (const feed of feeds.slice(0, 3)) {
+        if (!feed?.url || added.length >= 4) break;
+        try {
+          const r = await webExplorer.readRss({ url: feed.url, limit: 4 });
+          for (const it of (r.items || [])) {
+            const title = String(it?.title || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+            if (!title || existingSet.has(title.toLowerCase())) continue;
+            existingSet.add(title.toLowerCase());
+            const gNow = loadGraph();
+            const item = {
+              id: `t-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+              topic: title,
+              sourceHint: 'web',
+              ...(it.url ? { seedUrl: it.url } : {}),
+              priority: 65,
+              status: 'queued',
+              lastExploredAt: null,
+              cardSummary: '',
+            };
+            gNow.topics.unshift(item);
+            saveGraph(gNow);
+            added.push(item);
+            break;
+          }
+        } catch {}
+      }
+    }
+
+    // 3) 若完全离线无 RSS，则把超过 72 小时未重访的最老主题重新排入队列
+    if (!added.length) {
+      const gNow = loadGraph();
+      const stale = gNow.topics
+        .filter((t) => t.status === 'done' && (!t.lastExploredAt || (Date.now() - Date.parse(t.lastExploredAt)) > 72 * 3_600_000))
+        .sort((a, b) => Date.parse(a.lastExploredAt || 0) - Date.parse(b.lastExploredAt || 0))[0];
+      if (stale) {
+        stale.status = 'queued';
+        saveGraph(gNow);
+        added.push(stale);
+      }
+    }
+
+    if (added.length) {
+      traceHub?.record({
+        channel: 'autonomous',
+        stage: 'info',
+        summary: `自动续添 ${added.length} 个新好奇主题：${added.map((x) => `「${x.topic.slice(0, 20)}」`).join('、')}`,
+      });
+    }
+    return added;
+  }
+
   async function runCuriosityCycle({
     topic = '',
     sourceHint = '',
     useLlm = false,
     useEgo = false,
     saveToMemory = true,
+    autoReplenish = true,
   } = {}) {
-    const g = loadGraph();
+    let g = loadGraph();
     let chosen = null;
     if (topic.trim()) {
       chosen = { id: '', topic: topic.trim(), sourceHint: sourceHint || 'auto' };
     } else {
-      const queued = g.topics.filter((t) => t.status === 'queued').sort((a, b) => (b.priority || 0) - (a.priority || 0));
+      let queued = g.topics.filter((t) => t.status === 'queued').sort((a, b) => (b.priority || 0) - (a.priority || 0));
       chosen = queued[0];
-      if (!chosen) throw new Error('兴趣探索队列已空，请先添加新的好奇主题');
+      if (!chosen && autoReplenish) {
+        await replenishCuriosityQueue({ useLlm });
+        g = loadGraph();
+        queued = g.topics.filter((t) => t.status === 'queued').sort((a, b) => (b.priority || 0) - (a.priority || 0));
+        chosen = queued[0];
+      }
+      if (!chosen) throw new Error('兴趣探索队列已空，且未能自动续添新主题');
     }
 
     const hint = sourceHint || chosen.sourceHint || 'auto';
     const isAuthSource = ['wikipedia', 'arxiv', 'openalex', 'github', 'bangumi'].includes(hint);
 
-    // 1. 搜 3 条（权威源优先，或通用免费搜索 + 质量过滤）
+    // 1. 搜 3 条（若自带 RSS seedUrl 则直接进入质量评分，否则权威源或免费搜索 + 质量过滤）
     let rawHits = [];
     let usedChannel = hint;
-    if (isAuthSource) {
+    if (chosen.seedUrl) {
+      rawHits = [{ title: chosen.topic, url: chosen.seedUrl, snippet: chosen.topic }];
+      usedChannel = 'rss:feed';
+    } else if (isAuthSource) {
       const res = await authorityExplorer.query({ source: hint, query: chosen.topic, limit: 5 });
       rawHits = res.items || [];
       usedChannel = `authority:${hint}`;
+      if (!rawHits.length && webExplorer?.search) {
+        try {
+          const fb = await webExplorer.search({ query: chosen.topic, maxResults: 6 });
+          rawHits = fb.results || [];
+          usedChannel = `web:${fb.engine}`;
+        } catch {}
+      }
     } else {
       const res = await webExplorer.search({ query: chosen.topic, maxResults: 6 });
       rawHits = res.results || [];
@@ -260,5 +433,19 @@ export function createInterestLoop({
     };
   }
 
-  return { loadGraph, addTopic, removeTopic, updateFilters, runCuriosityCycle, cardsFile };
+  function getInterestSummaryText({ maxChars = 360 } = {}) {
+    const g = loadGraph();
+    const isSeed = (t) => ['t-ocean', 't-ai-mem', 't-anime'].includes(t.id);
+    const sorted = [...(g.topics || [])]
+      .sort((a, b) => (b.weight || (isSeed(b) ? 0.1 : b.priority / 58) || 0) - (a.weight || (isSeed(a) ? 0.1 : a.priority / 58) || 0));
+    if (!sorted.length) return '';
+    const labels = sorted.map((t) => {
+      const w = Number(t.weight || 0);
+      return w > 1.05 ? `${t.topic}(权重${w.toFixed(1)})` : t.topic;
+    });
+    const text = `【我自己的兴趣偏好】\n我平时喜欢并主动关注的话题：${labels.join('、')}。当被问起“你喜欢什么/对什么感兴趣/昨晚想看啥方向”时直接按这个回答，不要说不知道。`;
+    return text.slice(0, maxChars);
+  }
+
+  return { loadGraph, addTopic, removeTopic, updateFilters, replenishCuriosityQueue, runCuriosityCycle, getInterestSummaryText, cardsFile };
 }
