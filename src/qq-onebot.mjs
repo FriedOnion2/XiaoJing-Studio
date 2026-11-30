@@ -23,6 +23,7 @@ import {
 } from './guards.mjs';
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
+import { hasImageSourceIntent } from './image-source.mjs';
 
 function readOneBotAccountFiles(homeDir) {
   const candidates = [];
@@ -76,6 +77,7 @@ export function createQqOneBotService({
   webExplorer = null,
   biliExplorer = null,
   visionEngine = null,
+  imageSourceFinder = null,
   selfSkills = null,
   interestLoop = null,
   humanVerify = null,
@@ -91,6 +93,7 @@ export function createQqOneBotService({
   let lastEventAt = null;
   let lastError = '';
   const recentHistory = new Map(); // convKey -> [{role, content}]
+  const recentImages = new Map(); // convKey -> { urls: string[], at: number }
   const stats = { received: 0, filtered: 0, replied: 0, blockedByGuard: 0, errors: 0 };
 
   function pushHistory(convKey, role, content) {
@@ -188,6 +191,7 @@ export function createQqOneBotService({
         });
         return;
       }
+      if (imageUrls.length) recentImages.set(convKey, { urls: imageUrls, at: Date.now() });
       const policy = evaluateGroupReadPolicy(event, { requireMention: qq.groupRequireMention !== false });
       if (!policy.allow) {
         stats.filtered += 1;
@@ -213,6 +217,7 @@ export function createQqOneBotService({
         });
         return;
       }
+      if (imageUrls.length) recentImages.set(convKey, { urls: imageUrls, at: Date.now() });
     }
 
     if (!plainText && !imageUrls.length) return;
@@ -253,6 +258,34 @@ export function createQqOneBotService({
         }
       }
 
+      // 2.45 以图搜图“找来源”（仅在明确要出处/图源/番名/画师时触发）
+      let imageSourceContext = '';
+      if (imageSourceFinder && hasImageSourceIntent(plainText)) {
+        let targetImgUrl = imageUrls[0] || '';
+        if (!targetImgUrl && Array.isArray(event.message)) {
+          const replySeg = event.message.find((s) => s?.type === 'reply' && s?.data?.id);
+          if (replySeg) {
+            try {
+              const refMsg = await callOneBotHttp('get_msg', { message_id: Number(replySeg.data.id) || replySeg.data.id });
+              const refImgs = extractImageUrlsFromOneBotMessage(refMsg?.message);
+              if (refImgs[0]) targetImgUrl = refImgs[0];
+            } catch {}
+          }
+        }
+        if (!targetImgUrl) {
+          const cached = recentImages.get(convKey);
+          if (cached?.urls?.[0] && (Date.now() - cached.at) <= 15 * 60 * 1000) {
+            targetImgUrl = cached.urls[0];
+          }
+        }
+        if (targetImgUrl) {
+          const srcRes = await imageSourceFinder.findSource({ imageUrl: targetImgUrl, channel: 'qq', correlationId: corrId });
+          if (srcRes?.contextText) imageSourceContext = srcRes.contextText;
+        } else {
+          imageSourceContext = '【对方想找图片来源，但当前消息及最近15分钟聊天里没有可用图片。请自然提示对方附带图片或引用那张图再来问。】';
+        }
+      }
+
       // 2.5 自动联网/网页/B站只读感知（仅直达目标前置秒查，普通问题交由小鲸先理解再搜）
       const online = cfg.explore?.enabled !== false
         ? await gatherAutoOnlineContext({
@@ -266,7 +299,7 @@ export function createQqOneBotService({
         })
         : { text: '', info: null };
       const initialOnlineMerged = {
-        text: [imageContext, online.text].filter(Boolean).join('\n\n'),
+        text: [imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
         info: online.info,
       };
 

@@ -36,6 +36,7 @@ import { createSelfSkillsStore } from './self-skills.mjs';
 import { createSelfEvolutionEngine } from './self-evolution.mjs';
 import { createHumanVerifyService } from './human-verify.mjs';
 import { createVisionEngine } from './vision.mjs';
+import { createImageSourceFinder, hasImageSourceIntent } from './image-source.mjs';
 import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from './capability-import.mjs';
 import { importMemoriesIncremental } from './memory-import.mjs';
 import { CAPABILITY_ROLES, resolveRoleTarget } from './capability-router.mjs';
@@ -151,9 +152,10 @@ export function createXiaoJingApp({
     visionEngine,
     traceHub,
   });
+  const imageSourceFinder = createImageSourceFinder({ traceHub });
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
-    webExplorer, biliExplorer, visionEngine, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
+    webExplorer, biliExplorer, visionEngine, imageSourceFinder, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
   });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,
@@ -171,6 +173,7 @@ export function createXiaoJingApp({
   });
 
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
+  let lastDirectImages = { urls: [], at: 0 };
 
   function readDirectHistory() {
     try {
@@ -595,7 +598,11 @@ export function createXiaoJingApp({
           limit: cfg.memory?.recallLimit ?? 8,
         });
         let directImageContext = '';
+        let directSourceContext = '';
         let visionInfo = null;
+        if (images.length > 0) {
+          lastDirectImages = { urls: images.slice(0, 3), at: Date.now() };
+        }
         if (images.length > 0 && cfg.vision?.enabled !== false && cfg.vision?.enableInDirect !== false) {
           const vis = await visionEngine.describeImages({
             dataUrls: images,
@@ -606,6 +613,15 @@ export function createXiaoJingApp({
           if (vis?.ok && vis.description) {
             directImageContext = `【老爹刚发的图片内容（视觉模型 ${vis.model} 识别）】\n${vis.description}`;
             visionInfo = { model: vis.model, count: vis.count };
+          }
+        }
+        if (hasImageSourceIntent(userText)) {
+          const targetDataUrl = images[0] || ((Date.now() - lastDirectImages.at) <= 15 * 60 * 1000 ? lastDirectImages.urls[0] : '');
+          if (targetDataUrl) {
+            const srcRes = await imageSourceFinder.findSource({ dataUrl: targetDataUrl, channel: 'direct', correlationId: corrId });
+            if (srcRes?.contextText) directSourceContext = srcRes.contextText;
+          } else {
+            directSourceContext = '【老爹想找图片来源，但当前消息及最近15分钟对话里没有图片。请提示老爹附上图片再来找。】';
           }
         }
         const online = (body.withWebSearch || cfg.explore?.enabled !== false)
@@ -621,7 +637,7 @@ export function createXiaoJingApp({
           })
           : { text: '', info: null };
         const mergedOnline = {
-          text: [directImageContext, online.text].filter(Boolean).join('\n\n'),
+          text: [directImageContext, directSourceContext, online.text].filter(Boolean).join('\n\n'),
           info: online.info,
         };
         const webContext = mergedOnline.text;
@@ -905,6 +921,17 @@ export function createXiaoJingApp({
       if (req.method === 'GET' && pathname === '/api/bili/dm-history') {
         const size = Number(urlObj.searchParams.get('size') || 12);
         sendJson(res, 200, await biliExplorer.fetchOwnerDmHistory({ size }));
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/image/source') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, await imageSourceFinder.findSource({
+          imageUrl: body.imageUrl || '',
+          dataUrl: body.dataUrl || '',
+          filePath: body.filePath || '',
+          only: Array.isArray(body.only) ? body.only : undefined,
+          channel: 'direct',
+        }));
         return;
       }
 

@@ -1,0 +1,128 @@
+/**
+ * 以图搜图（找图片来源）适配层：复用 F:\鱼\tools\找来源.mjs 的 SauceNAO / IQDB / trace.moe / Yandex / Lens 多引擎能力。
+ *
+ * 与 vision.mjs 的职责分工：
+ *   - vision.mjs：看懂“图里有什么”（日常对话读图、B 站多帧）
+ *   - image-source.mjs：查找“这张图出自哪里”（仅在对方明确要求找来源/出处/哪部番/画师/搜图时触发）
+ */
+import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const DEFAULT_SCRIPT = 'F:\\鱼\\tools\\找来源.mjs';
+
+const SOURCE_INTENT_RE = /(?:找|查|问|求)[^。！？\n]{0,6}(?:来源|出处)|(?:图片?|这张|那张)[^。！？\n]{0,6}(?:来源|出处|哪来的|哪里来的)|出处(?:是|在)|图源|原图|出自哪|哪部番|什么番|哪一集|画师|作者是谁|以图搜图|搜一下图|搜图|reverse\s*image|saucenao|trace\.moe|iqdb|yandex/i;
+
+export function hasImageSourceIntent(text) {
+  return SOURCE_INTENT_RE.test(String(text || '').trim());
+}
+
+export function dataUrlToImageInput(dataUrl) {
+  const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || '').trim());
+  if (!m) return null;
+  return {
+    字节: Buffer.from(m[2].replace(/\s+/g, ''), 'base64'),
+    类型: m[1].toLowerCase(),
+  };
+}
+
+function formatReport(report, formatFn) {
+  if (typeof formatFn === 'function') return String(formatFn(report) || '').trim();
+  const hits = Array.isArray(report?.结果) ? report.结果 : [];
+  if (!hits.length) {
+    const errs = (report?.失败 || []).map((x) => `${x.引擎}:${x.原因}`).join('；');
+    return `没查到明确来源。${errs ? `（失败引擎：${errs}）` : ''}`;
+  }
+  const lines = [];
+  const links = [];
+  for (const r of hits.slice(0, 6)) {
+    const sim = r.相似度 ? ` (${r.相似度})` : '';
+    const detail = r.详情 ? ` — ${r.详情}` : '';
+    lines.push(`- [${r.引擎}${sim}] ${r.标题 || '未知标题'}${detail}`);
+    for (const u of (r.链接 || [])) {
+      if (links.length < 4 && !links.includes(u)) links.push(u);
+    }
+  }
+  return `${lines.join('\n')}${links.length ? `\n参考链接：\n${links.join('\n')}` : ''}`;
+}
+
+export function createImageSourceFinder({
+  scriptPath = DEFAULT_SCRIPT,
+  traceHub = null,
+  finderFn = null,
+  formatFn = null,
+} = {}) {
+  let cachedMod = null;
+
+  async function loadModule() {
+    if (finderFn) return { 找来源: finderFn, 说人话: formatFn };
+    if (cachedMod) return cachedMod;
+    if (!fs.existsSync(scriptPath)) {
+      throw new Error(`未找到找来源工具：${scriptPath}`);
+    }
+    cachedMod = await import(pathToFileURL(scriptPath).href);
+    return cachedMod;
+  }
+
+  async function findSource({
+    imageUrl = '',
+    dataUrl = '',
+    filePath = '',
+    only = undefined,
+    channel = 'direct',
+    correlationId = '',
+    timeoutMs = 50000,
+  } = {}) {
+    const input = dataUrl ? dataUrlToImageInput(dataUrl) : (imageUrl || filePath);
+    if (!input) {
+      return { ok: false, error: 'missing_image', results: [], contextText: '' };
+    }
+    const started = Date.now();
+    try {
+      const mod = await loadModule();
+      const opts = Array.isArray(only) && only.length ? { only } : {};
+      let timer;
+      const report = await Promise.race([
+        mod.找来源(input, opts),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`以图搜图超时 (${timeoutMs}ms)`)), timeoutMs);
+        }),
+      ]).finally(() => clearTimeout(timer));
+
+      const results = Array.isArray(report?.结果) ? report.结果 : [];
+      const enginesOk = Array.isArray(report?.成功) ? report.成功 : [];
+      const enginesFail = Array.isArray(report?.失败) ? report.失败 : [];
+      const formatted = formatReport(report, mod.说人话);
+      const contextText = [
+        '【本轮以图搜图“找来源”实测结果（请只依据下方命中条目、相似度与链接用人话回复，没查到就直说没查到，绝不瞎猜编造）】',
+        formatted,
+      ].join('\n').slice(0, 1800);
+
+      traceHub?.record({
+        correlationId,
+        channel,
+        stage: 'recall',
+        summary: `以图搜图找来源完成（${Date.now() - started}ms）：命中 ${results.length} 条 · 成功 ${enginesOk.join('/') || '无'}`,
+        meta: { hits: results.length, enginesOk, failCount: enginesFail.length },
+      });
+
+      return { ok: true, results, enginesOk, enginesFail, summary: formatted, contextText };
+    } catch (err) {
+      const msg = String(err?.message || err).slice(0, 140);
+      traceHub?.record({
+        correlationId,
+        channel,
+        stage: 'info',
+        level: 'warn',
+        summary: `以图搜图找来源失败：${msg}`,
+      });
+      return {
+        ok: false,
+        error: msg,
+        results: [],
+        contextText: `【以图搜图“找来源”尝试失败：${msg}。请如实告知对方当前没查成，不要凭猜测编造画师或番名。】`,
+      };
+    }
+  }
+
+  return { findSource, hasImageSourceIntent };
+}

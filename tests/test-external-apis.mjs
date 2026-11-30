@@ -23,6 +23,8 @@ import { createAutonomousLoop, isWithinActiveHours } from '../src/autonomous.mjs
 import { gatherAutoOnlineContext } from '../src/auto-grounding.mjs';
 import { createInterestLoop } from '../src/interest-loop.mjs';
 import { createExploreCache } from '../src/explore-cache.mjs';
+import { createImageSourceFinder, dataUrlToImageInput, hasImageSourceIntent } from '../src/image-source.mjs';
+import { createQqOneBotService } from '../src/qq-onebot.mjs';
 
 function makeIsoStore(dir) {
   const store = createConfigStore({ dataDir: dir });
@@ -489,6 +491,69 @@ export async function registerExternalApiTests(test) {
       assert.equal(r2.biliCount, 0, '第二轮应轮换到网页分享，不被B站盖住');
       assert.ok(r2.entry?.browseTopic, '收件箱应记录本轮网页探索主题');
       assert.equal(qqSent.length, 1, '网页分享轮应允许推送到 QQ 私聊');
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('image-source: 找图片来源意图识别、dataUrl解码与QQ缓存图片接力找源', async () => {
+    assert.equal(hasImageSourceIntent('帮我找来源'), true);
+    assert.equal(hasImageSourceIntent('这张是哪部番？'), true);
+    assert.equal(hasImageSourceIntent('帮我看看图里写了什么字'), false);
+
+    const parsed = dataUrlToImageInput('data:image/png;base64,aGVsbG8=');
+    assert.equal(parsed.类型, 'image/png');
+    assert.equal(parsed.字节.toString('utf8'), 'hello');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-imgsrc-'));
+    try {
+      const store = makeIsoStore(tmp);
+      store.save({ qq: { enabled: true, ownerQQ: '2000', allowedGroups: ['9001'], groupRequireMention: true } });
+      const trace = createTraceHub({ dataDir: tmp });
+      const mem = createMemoryEngine(store, trace);
+      const persona = createPersonaEngine(store);
+      let foundUrl = '';
+      const finder = createImageSourceFinder({
+        traceHub: trace,
+        finderFn: async (input) => {
+          foundUrl = String(input);
+          return {
+            成功: ['SauceNAO', 'trace.moe'],
+            失败: [],
+            结果: [{ 引擎: 'SauceNAO', 相似度: '96.5%', 标题: '利兹与青鸟', 详情: '画师: 测试', 链接: ['https://www.pixiv.net/artworks/12345'] }],
+          };
+        },
+      });
+      const sentMsgs = [];
+      let sawSourceInSystem = false;
+      const qq = createQqOneBotService({
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        llmEngine: {
+          chat: async ({ system }) => {
+            if (system.includes('SauceNAO') && system.includes('96.5%') && system.includes('pixiv.net/artworks/12345')) sawSourceInSystem = true;
+            return { text: '查到了，是《利兹与青鸟》的图，Pixiv id 12345。', model: 'mock' };
+          },
+        },
+        traceHub: trace,
+        imageSourceFinder: finder,
+        fetchImpl: async (url, opts) => {
+          if (String(url).includes('send_group_msg')) sentMsgs.push(JSON.parse(opts.body));
+          return Response.json({ status: 'ok', retcode: 0, data: {} });
+        },
+      });
+
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 9001, user_id: 3001, self_id: 9999,
+        message: [{ type: 'image', data: { url: 'https://img.example.com/recent.png' } }],
+      });
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 9001, user_id: 3001, self_id: 9999,
+        message: [{ type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: ' 刚才那张图出处是哪' } }],
+      });
+      assert.equal(foundUrl, 'https://img.example.com/recent.png');
+      assert.equal(sawSourceInSystem, true);
+      assert.equal(sentMsgs.length, 1);
+      assert.ok(sentMsgs[0].message.includes('利兹与青鸟'));
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 }
