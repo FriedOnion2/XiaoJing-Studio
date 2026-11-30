@@ -70,7 +70,7 @@ export async function gatherAutoOnlineContext({
       const visLine = v.visualSummary ? `\n画面观感（视觉识图）：${v.visualSummary}` : '';
       const dmLine = v.danmakuSample?.length ? `\n弹幕反应：${v.danmakuSample.slice(0, 8).join(' / ')}` : '';
       const cmtLine = v.hotComments?.length ? `\n评论摘录：${v.hotComments.slice(0, 4).join(' | ')}` : '';
-      const block = `【本轮已看完的 B 站视频（回应时先说你自己的看法/吐槽/联想，别像百科或导游一样复述简介和画面）】\n标题：${v.title} (${v.bvid})\nUP主：${v.author} · 播放 ${v.play} · 弹幕 ${v.danmaku}\n简介：${(v.desc || '无').slice(0, 320)}${subLine}${visLine}${dmLine}${cmtLine}\n链接：${v.url}`.slice(0, 1800);
+      const block = `【本轮已看完的 B 站视频（只挑最戳你的点直接说看法或质疑，别像流水账逐项复述简介/画面/弹幕/热评）】\n标题：${v.title} (${v.bvid})\nUP主：${v.author} · 播放 ${v.play} · 弹幕 ${v.danmaku}\n简介：${(v.desc || '无').slice(0, 320)}${subLine}${visLine}${dmLine}${cmtLine}\n链接：${v.url}`.slice(0, 1800);
       traceHub?.record({ correlationId, channel, stage: 'recall', summary: `深度读取 B 站视频 ${v.bvid}：${v.title.slice(0, 28)}${v.visualSummary ? '（含多帧识图）' : ''}` });
       return { text: block, info: { engine: 'bili_video', count: 1, hasVision: Boolean(v.visualSummary) } };
     }

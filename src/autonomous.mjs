@@ -301,6 +301,16 @@ export function createAutonomousLoop({
       viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] },
       maxChars: 1400,
     });
+    const recentOutbox = biliVideos.length
+      ? readOutbox()
+        .filter((x) => x?.text && !/^无[须需]打扰/.test(String(x.text).trim()))
+        .slice(-2)
+        .map((x, idx) => `${idx + 1}. ${String(x.text).replace(/BV[0-9A-Za-z]{10}/g, 'BV...').replace(/\s+/g, ' ').slice(0, 120)}`)
+      : [];
+    const recentSentBlock = recentOutbox.length
+      ? `【你最近刚发过的私信（严禁沿用相似开头、弹幕+热评流水账结构或相同收尾腔）】\n${recentOutbox.join('\n')}`
+      : '';
+
     const skillSeed = [biliVideos[0]?.title, browseResult?.topic, local.wakeCard.slice(0, 200)].filter(Boolean).join(' ');
     const skillCtx = selfSkills?.buildSkillContextForText?.(skillSeed) || { text: '' };
     const promptPack = personaEngine.buildSystemPrompt({
@@ -309,6 +319,7 @@ export function createAutonomousLoop({
       extraContext: [
         biliDmBlock,
         biliBlock,
+        recentSentBlock,
         local.wakeCard ? `【交接卡 WAKE-CARD】\n${local.wakeCard.slice(0, 1400)}` : '',
         local.dailyBrowse ? `【今日上网日报】\n${local.dailyBrowse.slice(0, 800)}` : '',
         browseResult?.ok ? `【刚才自主上网刚看到的新内容】\n主题：${browseResult.topic}\n标题：${browseResult.picked?.title || ''}\n摘录：${String(browseResult.cardText || '').slice(0, 700)}` : '',
@@ -317,11 +328,11 @@ export function createAutonomousLoop({
 
     const wakeUserMsg = biliVideos.length
       ? [
-        '你刚自己看完上面那个 B 站视频。像平时发微信/B站私信一样只跟老爹聊一句或几句你真正想说的话，绝不写推荐导游稿：',
-        '1. 禁止起手“老爹，刚去B站逛了一圈/刷到……”和结尾“你要是有空可以去看看/点开瞅瞅”；',
-        '2. 禁止按“标题+画面+热评第一”从头复述；挑一个最戳你、最想吐槽、有共鸣或联系到咱俩记忆的点直接开口（比如赞同/质疑UP哪个具体做法、吐槽某句弹幕或反差），顺手带上视频名或 BV 号/链接即可；',
-        '3. 写法对照——别写「刷到《xxx》，讲的是……画面很好看，热评第一说……你有空看看」，要像「看《xxx》(BV...) 作者自己坦白外挂防不住，比硬吹已修复的实在多了，但核心玩法还是老一套，看久容易腻」这样直给态度；',
-        '4. 若 B 站私信里老爹刚回过你，留意别重复发撞车的话头；绝不出现 ** 或报告腔，绝不提真实姓名、QQ号或本机路径；如果看完没有真想法（只能复述画面或评论区），就只回复「无须打扰」四个字。',
+        '你刚看完上面那个视频。只发 1～3 句跟老爹随口吐槽或聊你真正动脑子想到的那 1 个点，绝不写视频总结或流水账：',
+        '1. 禁止起手用“看《xxx》/刚才看《xxx》/刚顺手点开/刷到……”报菜名式开头；直接聊事情本身或你的想法，片名或 BV 号自然带一句在句子中间/末尾括号即可；',
+        '2. 禁止“视频讲了A → 弹幕都在刷B → 热评吐槽C → 一句感叹收尾”的三段流水账！弹幕和热评只帮你了解背景，除非某句正好惹你想反驳或笑出声，否则提都别提弹幕/评论区；',
+        '3. 写法对照——别写「看那个《xxx》(BV...)挺乐的，UP讲了…弹幕全在…评论区…比正片还乐」，要像「今天碰到个吹插件的视频(BV...)，其实新版早自带那功能了，好多UP光抄旧清单不自己实测一遍，跟风装反倒白折腾」或「真遇上那种操纵狂(BV...)，普通人哪绷得住全靠冷暴力，真要管用还是得把难题直接踢回去」这样直说判断、质疑或联想；',
+        '4. 禁止结尾套一句感叹升华（如“确实是真本事/纯属白折腾/图啥呢/拉满了/有意思多了”）；不出现 ** 或报告腔，若只能复述别人说过的话而没自己的念头，只回复「无须打扰」四个字。',
       ].join('\n')
       : (newOwnerDmKeys.length
         ? '老爹刚在 B 站私信回了你消息（见上方最近来往）。顺着他的话自然接茬回他，短句口语化，不用 ** 或套话。'

@@ -366,6 +366,8 @@ export async function registerExternalApiTests(test) {
       assert.equal(defCfg.autonomous.intervalMinutes, 60);
       assert.equal(defCfg.autonomous.activeHoursStart, 0);
       assert.equal(defCfg.autonomous.activeHoursEnd, 0);
+      assert.equal(defCfg.thinking.mode, 'provider');
+      assert.equal(defCfg.thinking.providerId, 'antigravity-hydrogen-medium');
       assert.equal(isWithinActiveHours(3, 0, 0), true);
       assert.equal(isWithinActiveHours(23, 0, 0), true);
 
