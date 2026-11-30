@@ -385,10 +385,31 @@ export function createInterestLoop({
       } catch {}
     }
 
-    // 4. 落盘 knowledge-cards.md 与共享记忆库
+    // 4. 落盘 knowledge-cards.md、DAILY-BROWSE-YYYY-MM-DD.md 与共享记忆库
     const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
     const mdLine = `- [${stamp} | ${usedChannel} | 可信度 ${confidence}] **${chosen.topic}** → ${cardText}（来源：${top.url || '无'} · 缓存：${digest.cacheFile}）\n`;
     fs.appendFileSync(cardsFile, mdLine, 'utf8');
+
+    try {
+      const autoDir = configStore.load()?.paths?.autonomousDir || '';
+      if (autoDir) {
+        fs.mkdirSync(autoDir, { recursive: true });
+        const todayKey = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+        const hhmm = new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit' });
+        const dailyFile = path.join(autoDir, `DAILY-BROWSE-${todayKey}.md`);
+        if (!fs.existsSync(dailyFile)) {
+          fs.writeFileSync(dailyFile, `# 今日上网记录（${todayKey}）\n\n## 看完的内容\n\n`, 'utf8');
+        }
+        let curMd = fs.readFileSync(dailyFile, 'utf8');
+        if (!/^##\s+看完的内容/m.test(curMd)) curMd = `${curMd.trimEnd()}\n\n## 看完的内容\n\n`;
+        const idx = (curMd.match(/^\d+\.\s+\[/gm) || []).length + 1;
+        const safeTitle = String(top.title || chosen.topic).replace(/[\[\]\r\n]+/g, ' ').trim().slice(0, 90);
+        const safeUrl = /^https?:\/\//i.test(top.url || '') ? top.url : `https://www.bing.com/search?q=${encodeURIComponent(chosen.topic)}`;
+        const oneLineCard = cardText.replace(/\s+/g, ' ').trim().slice(0, 180);
+        const entry = `${idx}. [${safeTitle}](${safeUrl})\n   ${hhmm} · 主题：${chosen.topic} · 方式：${usedChannel}\n   摘录：${oneLineCard}\n`;
+        fs.writeFileSync(dailyFile, `${curMd.replace(/\s*$/, '\n')}${entry}`, 'utf8');
+      }
+    } catch {}
 
     let memorySaved = null;
     if (saveToMemory && memoryEngine) {
@@ -423,6 +444,7 @@ export function createInterestLoop({
     return {
       ok: true,
       topic: chosen.topic,
+      picked: { title: top.title || chosen.topic, url: top.url || '' },
       channel: usedChannel,
       candidates: filtered,
       digest,

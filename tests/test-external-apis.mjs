@@ -21,6 +21,8 @@ import { normalizeHumanReply } from '../src/guards.mjs';
 import { createBiliExplorer } from '../src/bili-explore.mjs';
 import { createAutonomousLoop, isWithinActiveHours } from '../src/autonomous.mjs';
 import { gatherAutoOnlineContext } from '../src/auto-grounding.mjs';
+import { createInterestLoop } from '../src/interest-loop.mjs';
+import { createExploreCache } from '../src/explore-cache.mjs';
 
 function makeIsoStore(dir) {
   const store = createConfigStore({ dataDir: dir });
@@ -433,6 +435,60 @@ export async function registerExternalApiTests(test) {
       assert.equal(ref.skillProposal.status, 'enabled', '自主设计的安全技能应自动启用');
       const matched = skills.buildSkillContextForText('帮我看下这个游戏评测值不值得买');
       assert.ok(matched.text.includes('游戏评测先核实实机帧数'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('daily-browse & alternate-spotlight: 同步日报与逛网页/看B站错开分享', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-daily-'));
+    try {
+      const store = makeIsoStore(tmp);
+      store.save({ qq: { enabled: true, ownerQQ: '99887766' }, autonomous: { autoBrowseOnWake: true, autoBiliOnWake: true, minPushIntervalMinutes: 10 } });
+      const trace = createTraceHub({ dataDir: tmp });
+      const mem = createMemoryEngine(store, trace);
+      const persona = createPersonaEngine(store);
+      const il = createInterestLoop({
+        configStore: store,
+        webExplorer: {
+          search: async () => ({ engine: 'mock', results: [{ title: '热液管虫新发现', url: 'https://example.org/riftia', snippet: '深海热液口生态。' }] }),
+          readPage: async ({ url }) => ({ title: '热液管虫新发现', url, text: '热液口不靠阳光也能靠化能自养撑起完整食物链。'.repeat(6), links: [], images: [] }),
+          readRss: async () => ({ items: [] }),
+        },
+        authorityExplorer: { query: async () => ({ items: [{ title: '深海热液生命', url: 'https://en.wikipedia.org/wiki/Riftia', snippet: '深海热液生态' }] }) },
+        egoExplorer: { exploreInteractive: async () => ({ ok: false }) },
+        exploreCache: createExploreCache(tmp),
+        memoryEngine: mem,
+        llmEngine: { chat: async () => ({ text: '不靠太阳也能养活一整片生态链，深海真神奇。' }) },
+        traceHub: trace,
+      });
+
+      const qqSent = [];
+      let biliCalls = 0;
+      const loop = createAutonomousLoop({
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        interestLoop: il,
+        llmEngine: { chat: async () => ({ text: '刚才看那篇深海管虫资料挺有意思，不靠阳光全靠化能自养。', model: 'mock' }) },
+        biliExplorer: {
+          fetchPopular: async () => ({ items: [{ bvid: `BV1AltTest${++biliCalls}0`, title: '测试B站', author: 'UP', play: 10 }] }),
+          fetchVideoRichContext: async (bvid) => ({ video: { bvid, title: '测试B站', author: 'UP', play: 10, desc: '简介' } }),
+          sendOwnerDm: async () => ({ ok: true }),
+        },
+        qqService: { sendOwnerMessage: async (text) => { qqSent.push(text); return { ok: true }; } },
+        traceHub: trace,
+      });
+
+      const r1 = await loop.runWakeOnce({ withLlm: true, fromTimer: true });
+      assert.equal(r1.biliCount, 1);
+      const todayKey = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+      const dailyPath = path.join(tmp, `DAILY-BROWSE-${todayKey}.md`);
+      assert.equal(fs.existsSync(dailyPath), true, '应生成 DAILY-BROWSE 日报');
+      assert.ok(fs.readFileSync(dailyPath, 'utf8').includes('## 看完的内容'));
+
+      const r2 = await loop.runWakeOnce({ withLlm: true, fromTimer: true, forcePush: true });
+      assert.equal(r2.biliCount, 0, '第二轮应轮换到网页分享，不被B站盖住');
+      assert.ok(r2.entry?.browseTopic, '收件箱应记录本轮网页探索主题');
+      assert.equal(qqSent.length, 1, '网页分享轮应允许推送到 QQ 私聊');
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 }

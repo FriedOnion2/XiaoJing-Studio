@@ -76,9 +76,10 @@ export function createAutonomousLoop({
         pushes: Array.isArray(data?.pushes) ? data.pushes : [],
         seenDmKeys: Array.isArray(data?.seenDmKeys) ? data.seenDmKeys : [],
         lastReflectDay: typeof data?.lastReflectDay === 'string' ? data.lastReflectDay : '',
+        lastShareKind: typeof data?.lastShareKind === 'string' ? data.lastShareKind : '',
       };
     } catch {
-      return { seenBvids: [], pushes: [], seenDmKeys: [], lastReflectDay: '' };
+      return { seenBvids: [], pushes: [], seenDmKeys: [], lastReflectDay: '', lastShareKind: '' };
     }
   }
 
@@ -88,6 +89,7 @@ export function createAutonomousLoop({
       pushes: (state.pushes || []).slice(-40),
       seenDmKeys: (state.seenDmKeys || []).slice(-40),
       lastReflectDay: state.lastReflectDay || '',
+      lastShareKind: state.lastShareKind || '',
     }, null, 2)}\n`, { mode: 0o600 });
   }
 
@@ -174,12 +176,15 @@ export function createAutonomousLoop({
     });
 
     const useLlm = withLlm === null ? Boolean(cfg.autonomous?.useLlmOnWake) : Boolean(withLlm);
+    const autoBrowseAllowed = cfg.autonomous?.autoBrowseOnWake !== false && cfg.explore?.enabled !== false;
+    const autoBiliAllowed = cfg.autonomous?.autoBiliOnWake !== false && cfg.explore?.enabled !== false;
+    const isWebSpotlight = withBili === null && withBrowse === null && useLlm && autoBrowseAllowed && autoBiliAllowed && readBiliSeen().lastShareKind === 'bili';
     const shouldBrowse = withBrowse !== null
       ? Boolean(withBrowse)
-      : Boolean(fromTimer && cfg.autonomous?.autoBrowseOnWake !== false && cfg.explore?.enabled !== false);
-    const shouldBili = withBili !== null
+      : Boolean((fromTimer || isWebSpotlight) && autoBrowseAllowed);
+    let shouldBili = withBili !== null
       ? Boolean(withBili)
-      : Boolean((fromTimer || useLlm) && cfg.autonomous?.autoBiliOnWake !== false && cfg.explore?.enabled !== false);
+      : Boolean((fromTimer || useLlm) && autoBiliAllowed && !isWebSpotlight);
 
     let browseResult = null;
     if (shouldBrowse && interestLoop?.runCuriosityCycle) {
@@ -205,6 +210,9 @@ export function createAutonomousLoop({
       }
     }
 
+    if (isWebSpotlight && !browseResult?.ok && autoBiliAllowed) {
+      shouldBili = true;
+    }
     const biliVideos = shouldBili ? await browseBiliCandidates(corrId) : [];
 
     async function finishWake(result) {
@@ -336,7 +344,9 @@ export function createAutonomousLoop({
       ].join('\n')
       : (newOwnerDmKeys.length
         ? '老爹刚在 B 站私信回了你消息（见上方最近来往）。顺着他的话自然接茬回他，短句口语化，不用 ** 或套话。'
-        : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话直接说想法和结论，长短句自然点，不用 **、报告腔或「有空看看」式套话。');
+        : (browseResult?.ok
+          ? `你刚自己上网看了上面那篇资料（主题「${browseResult.topic}」）。像平时跟老爹随口聊天一样，只挑 1 个最让你意外、有启发、想吐槽或联系到咱俩话题的点说 1～3 句真话（可自然带上标题或链接）；别写成百科科普或读书报告，不用 ** 和列表；如果纯粹例行记录没啥想聊的，只回复「无须打扰」。`
+          : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话直接说想法和结论，长短句自然点，不用 **、报告腔或「有空看看」式套话。'));
 
     const llmRes = await llmEngine.chat({
       channel: 'autonomous',
@@ -358,6 +368,8 @@ export function createAutonomousLoop({
     for (const k of newOwnerDmKeys) {
       if (k && !seenState.seenDmKeys.includes(k)) seenState.seenDmKeys.push(k);
     }
+    if (biliVideos.length > 0) seenState.lastShareKind = 'bili';
+    else if (browseResult?.ok) seenState.lastShareKind = 'web';
 
     // 分流发送：逛 B 站看的视频走「B 站专属私信」，其余非 B 站发现才按配置走 QQ 私信（均带每日上限与冷却防刷屏）
     let biliDmPushed = false;
@@ -445,6 +457,7 @@ export function createAutonomousLoop({
       qqPushed,
       pushSkipReason,
       biliBvids: biliVideos.map((v) => v.bvid).filter(Boolean),
+      ...(browseResult?.ok ? { browseTopic: browseResult.topic, browseTitle: browseResult.picked?.title || '', browseUrl: browseResult.picked?.url || '' } : {}),
     };
     const box = readOutbox();
     box.push(entry);
