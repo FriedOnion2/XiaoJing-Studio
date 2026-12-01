@@ -655,12 +655,18 @@ export async function registerExternalApiTests(test) {
       const events = app.traceHub.list({ channel: 'autonomous' });
       assert.ok(events.some((e) => String(e.summary).includes('全天 24 小时')));
       const info = await app.listen(0, '127.0.0.1');
-      const pngRes = await fetch(`${info.url}/character/idle.png`);
-      assert.equal(pngRes.status, 200);
-      assert.equal(pngRes.headers.get('content-type'), 'image/png');
+      const htmlRes = await fetch(`${info.url}/`);
+      assert.equal(htmlRes.status, 200);
+      const htmlText = await htmlRes.text();
+      assert.ok(htmlText.includes('/character/idle-loop.mp4'));
+      assert.ok(!htmlText.includes('btnToggleStage') && !htmlText.includes('stagePoses'));
       const mp4Res = await fetch(`${info.url}/character/idle-loop.mp4`);
       assert.equal(mp4Res.status, 200);
       assert.equal(mp4Res.headers.get('content-type'), 'video/mp4');
+      const oldPngRes = await fetch(`${info.url}/character/idle.png`, {
+        headers: { 'x-xj-token': app.configStore.consoleToken },
+      });
+      assert.equal(oldPngRes.status, 404);
     } finally {
       await app.close();
       fs.rmSync(tmp, { recursive: true, force: true });

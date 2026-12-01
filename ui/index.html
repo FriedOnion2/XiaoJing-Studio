@@ -64,7 +64,6 @@
             <label class="check-label"><input type="checkbox" id="chkChatVoice" /> 语音回复 (voxd)</label>
           </div>
           <div class="row gap-8">
-            <button class="btn btn-ghost btn-sm" id="btnToggleStage">立绘舞台</button>
             <button class="btn btn-ghost btn-sm" id="btnToggleInspector">透视面板</button>
             <button class="btn btn-danger-ghost btn-sm" id="btnClearChat">清空对话</button>
           </div>
@@ -90,19 +89,8 @@
           </div>
 
           <aside class="chat-stage card" id="chatStage">
-            <div class="row space-between" style="align-items:center;">
-              <span class="pill pill-ok" id="stageStateBadge">待机</span>
-              <button class="btn btn-ghost btn-sm" id="btnStageMotion" type="button">呼吸动效</button>
-            </div>
-            <div class="stage-frame" id="stageFrame" data-mood="idle">
-              <img id="stagePortrait" class="stage-portrait" src="/character/idle.png" alt="小鲸立绘" />
-              <video id="stageVideo" class="stage-portrait hidden" src="/character/idle-loop.mp4" autoplay loop muted playsinline></video>
-            </div>
-            <div class="stage-poses" id="stagePoses">
-              <button class="stage-pose-btn active" type="button" data-pose="idle">待机</button>
-              <button class="stage-pose-btn" type="button" data-pose="speaking">说话</button>
-              <button class="stage-pose-btn" type="button" data-pose="sleepy">犯困</button>
-              <button class="stage-pose-btn" type="button" data-pose="pushback">顶回去</button>
+            <div class="stage-frame" id="stageFrame">
+              <video id="stageVideo" class="stage-portrait" src="/character/idle-loop.mp4" autoplay loop muted playsinline></video>
             </div>
           </aside>
 

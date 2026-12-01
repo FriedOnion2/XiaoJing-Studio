@@ -58,8 +58,7 @@ const MIME_TYPES = {
 const STATIC_UI_FILES = new Set([
   '/', '/index.html', '/styles.css', '/app.js', '/capabilities.js', '/evolution.js', '/verify.js',
   '/xiaojing.png', '/xiaojing.ico', '/favicon.ico',
-  '/character/idle.png', '/character/idle2.png', '/character/speaking.png',
-  '/character/sleepy.png', '/character/pushback.png', '/character/idle-loop.mp4',
+  '/character/idle-loop.mp4',
 ]);
 
 function isLoopbackOrigin(origin) {
