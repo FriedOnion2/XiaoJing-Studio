@@ -67,11 +67,40 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
   const shortTermFile = path.join(dataDir, 'short-term-memory.json');
   const stagingFile = path.join(dataDir, 'memory-staging.json');
 
+  const OPEN_LOOP_USER_RE = /提醒我|别忘了?|晚点(?:再|去|换)|改天再|明天(?:要|有|去)|后天(?:要|有|去)|下周(?:要|有|去)|面试|预约|帮我盯着/;
+  const OPEN_LOOP_AI_RE = /晚点(?:换|再|接着|去)|回头再(?:查|看)|这条线[^。！？\n]{0,16}(?:接着查|再查)/;
+
   function loadShortTerm() {
-    const raw = readJsonSafe(shortTermFile, { version: 1, conversations: {}, crossChannelDigest: [] });
+    const raw = readJsonSafe(shortTermFile, { version: 1, conversations: {}, crossChannelDigest: [], openLoops: [] });
     if (!raw.conversations || typeof raw.conversations !== 'object') raw.conversations = {};
     if (!Array.isArray(raw.crossChannelDigest)) raw.crossChannelDigest = [];
+    if (!Array.isArray(raw.openLoops)) raw.openLoops = [];
     return raw;
+  }
+
+  function appendOpenLoopToState(state, { text, source = 'chat', ref = '' }) {
+    const clean = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (clean.length < 4) return null;
+    const nowMs = Date.now();
+    state.openLoops = (state.openLoops || []).filter((it) => {
+      if (it.status === 'done') return (nowMs - Date.parse(it.updatedAt || it.createdAt || 0)) <= 48 * 3_600_000;
+      return (nowMs - Date.parse(it.createdAt || 0)) <= 7 * 24 * 3_600_000;
+    });
+    const norm = clean.slice(0, 24).toLowerCase();
+    const dup = state.openLoops.find((it) => it.status === 'open' && it.text.slice(0, 24).toLowerCase() === norm);
+    if (dup) { dup.updatedAt = new Date(nowMs).toISOString(); if (ref) dup.ref = String(ref).slice(0, 160); return dup; }
+    const item = {
+      id: `lp-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+      text: clean,
+      source: String(source || 'chat'),
+      ref: String(ref || '').slice(0, 160),
+      status: 'open',
+      createdAt: new Date(nowMs).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    state.openLoops.unshift(item);
+    state.openLoops = state.openLoops.slice(0, 16);
+    return item;
   }
 
   function saveShortTerm(state) {
@@ -118,7 +147,7 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
     conv.updatedAt = nowIso;
     state.conversations[convKey] = conv;
 
-    // 仅主人私域通道（direct / qq_owner_private）更新跨通道近况便签，严禁群聊混入
+    // 仅主人私域通道（direct / qq_owner_private）更新跨通道近况便签与未完待续悬念，严禁群聊混入
     if (ownerChannel && userContent && !LOW_SIGNAL_RE.test(String(userContent).trim())) {
       state.crossChannelDigest.push({
         channel: ownerChannel,
@@ -128,9 +157,56 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
       if (state.crossChannelDigest.length > 6) {
         state.crossChannelDigest = state.crossChannelDigest.slice(-6);
       }
+      if (OPEN_LOOP_USER_RE.test(String(userContent))) {
+        appendOpenLoopToState(state, { text: `老爹待办/交代：${String(userContent)}`, source: ownerChannel });
+      }
+    }
+    if ((ownerChannel || convKey === 'direct') && assistantContent && OPEN_LOOP_AI_RE.test(String(assistantContent))) {
+      appendOpenLoopToState(state, { text: `我承诺跟进：${String(assistantContent)}`, source: ownerChannel || convKey });
     }
     saveShortTerm(state);
     return { summary: conv.summary, count: conv.messages.length };
+  }
+
+  function listOpenLoops({ status = 'open' } = {}) {
+    const nowMs = Date.now();
+    return (loadShortTerm().openLoops || []).filter((it) => {
+      if (status && it.status !== status) return false;
+      return it.status !== 'open' || (nowMs - Date.parse(it.createdAt || 0)) <= 7 * 24 * 3_600_000;
+    });
+  }
+
+  function addOpenLoop({ text, source = 'manual', ref = '' }) {
+    const state = loadShortTerm();
+    const item = appendOpenLoopToState(state, { text, source, ref });
+    if (item) saveShortTerm(state);
+    return item;
+  }
+
+  function resolveOpenLoop(idOrKeyword) {
+    const q = String(idOrKeyword || '').trim().toLowerCase();
+    if (!q) return null;
+    const state = loadShortTerm();
+    const hit = (state.openLoops || []).find((it) => it.status === 'open' && (it.id === idOrKeyword || it.text.toLowerCase().includes(q)));
+    if (!hit) return null;
+    hit.status = 'done';
+    hit.updatedAt = new Date().toISOString();
+    saveShortTerm(state);
+    return hit;
+  }
+
+  function buildOpenLoopsBlock({ maxChars = 320 } = {}) {
+    const open = listOpenLoops({ status: 'open' }).slice(0, 5);
+    if (!open.length) return '';
+    const lines = ['【未完待续 / 悬念备忘（合适时机可自然接续，完成后别再重复提）】'];
+    let used = lines[0].length;
+    for (const it of open) {
+      const line = `- ${it.text}${it.ref ? ` (${it.ref})` : ''}`;
+      if (used + line.length + 1 > maxChars) break;
+      lines.push(line);
+      used += line.length + 1;
+    }
+    return lines.length > 1 ? lines.join('\n') : '';
   }
 
   function clearConversation(convKey) {
@@ -347,6 +423,10 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
     clearConversation,
     recordCrossChannelNote,
     buildCrossChannelDigest,
+    listOpenLoops,
+    addOpenLoop,
+    resolveOpenLoop,
+    buildOpenLoopsBlock,
     ingestChatTurn,
     consolidateStaging,
     status,

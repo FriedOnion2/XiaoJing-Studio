@@ -147,11 +147,11 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     return `agy:${m}`;
   }
 
-  function isQuotaOrRateLimitError(err) {
+  function isRetryableFallbackError(err) {
     if (!err || err.code === 'BUDGET_BLOCKED') return false;
     if (err.diagnostics?.httpStatus === 429) return true;
     const msg = String(err.message || err);
-    return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection/i.test(msg);
+    return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection|响应超时|timeout|ETIMEDOUT|aborted/i.test(msg);
   }
 
   function isInCooldown(provider, now = Date.now()) {
@@ -161,9 +161,11 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
   }
 
   function markCooldown(provider, err) {
+    const msg = String(err?.message || '');
+    const isQuota = err?.diagnostics?.httpStatus === 429 || /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests/i.test(msg);
+    if (!isQuota) return; // 单次超时不拉黑整条通道或家族，仅本次请求切备选重试
     const until = Date.now() + COOLDOWN_MS;
     if (provider?.id) cooldownUntil.set(provider.id, until);
-    const msg = String(err?.message || '');
     if (/Individual quota reached|RESOURCE_EXHAUSTED/i.test(msg)) {
       cooldownUntil.set(modelFamilyKey(provider), until);
     }
@@ -296,17 +298,18 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         });
       } catch (err) {
         lastErr = err;
-        const canRetry = !emitted && idx < queue.length - 1 && isQuotaOrRateLimitError(err);
+        const canRetry = !emitted && idx < queue.length - 1 && isRetryableFallbackError(err);
         if (!canRetry) throw err;
         markCooldown(target.provider, err);
         const next = queue[idx + 1].provider;
+        const reasonTag = /超时|timeout|ETIMEDOUT|aborted/i.test(String(err?.message || '')) ? '超时' : '429/限额';
         traceHub.record({
           correlationId,
           channel,
           stage: 'info',
           level: 'warn',
-          summary: `通道 ${target.provider.model} 触发 429/限额，自动切换备选：${next.model}`,
-          meta: { failedId: target.provider.id, nextId: next.id },
+          summary: `通道 ${target.provider.model} 触发 ${reasonTag}，自动切换备选：${next.model}`,
+          meta: { failedId: target.provider.id, nextId: next.id, reason: reasonTag },
         });
       }
     }

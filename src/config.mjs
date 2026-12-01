@@ -332,6 +332,9 @@ export function createDefaultConfig(dataDir) {
       minPushIntervalMinutes: 90,
       autoReflectDaily: true,
       reflectHourStart: 22,
+      quietHoursStart: 1,
+      quietHoursEnd: 7,
+      biliDmPollMinutes: 3,
     },
     explore: {
       enabled: true,

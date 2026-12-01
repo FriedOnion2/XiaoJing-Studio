@@ -22,12 +22,41 @@ function extractJsonBlock(text) {
   return JSON.parse(candidate.slice(start, end + 1));
 }
 
+export function auditRecentStyleSlop(texts = []) {
+  const clean = (texts || []).map((t) => String(t || '').trim()).filter((t) => t && !/^无[须需]打扰/.test(t));
+  if (!clean.length) return { checked: 0, issues: [], summary: '暂无足够近期外发样本' };
+  const issues = [];
+  const openerCounts = new Map();
+  let slopHits = 0;
+  let boldHits = 0;
+  let danmakuRecapHits = 0;
+  const SLOP_RE = /综上所述|总而言之|值得注意的是|不难发现|首先|其次|最后|有空可以看看|希望能帮到你/;
+  for (const t of clean) {
+    const lead = t.replace(/^[“"「【(]+/, '').slice(0, 4);
+    if (lead.length >= 2) openerCounts.set(lead, (openerCounts.get(lead) || 0) + 1);
+    if (SLOP_RE.test(t)) slopHits += 1;
+    if (/\*\*/.test(t)) boldHits += 1;
+    if (/弹幕.*(?:热评|评论区)|(?:热评|评论区).*弹幕/.test(t)) danmakuRecapHits += 1;
+  }
+  const repeatedLead = [...openerCounts.entries()].filter(([, n]) => n >= 2).map(([k, n]) => `「${k}」×${n}`);
+  if (repeatedLead.length) issues.push(`句首套话重复(${repeatedLead.join('、')})`);
+  if (slopHits > 0) issues.push(`命中AI路标或导游收尾(${slopHits}/${clean.length}条)`);
+  if (boldHits > 0) issues.push(`含Markdown加粗(${boldHits}条)`);
+  if (danmakuRecapHits >= 2) issues.push(`弹幕+热评三段流水账(${danmakuRecapHits}/${clean.length}条)`);
+  return {
+    checked: clean.length,
+    issues,
+    summary: issues.length ? `近${clean.length}条外发风格告警：${issues.join('；')}` : `近${clean.length}条外发风格自然，未见明显AI腔/复读`,
+  };
+}
+
 export function createSelfEvolutionEngine({
   appRoot,
   dataDir,
   configStore,
   personaEngine,
   memoryEngine,
+  memoryLifecycle = null,
   llmEngine,
   interestLoop = null,
   selfSkills,
@@ -70,13 +99,17 @@ export function createSelfEvolutionEngine({
         }
       }
     } catch {}
+    const outboxTexts = [];
     try {
       const outboxFile = path.join(dataDir, 'proactive-outbox.json');
       if (fs.existsSync(outboxFile)) {
         const box = JSON.parse(fs.readFileSync(outboxFile, 'utf8'));
         if (Array.isArray(box)) {
-          for (const it of box.filter((x) => x?.text && !/^无[须需]打扰/.test(x.text)).slice(-5)) {
-            recentChats.push(`[主动浏览] 小鲸: ${String(it.text).slice(0, 140)}`);
+          for (const it of box.filter((x) => x?.text && !/^无[须需]打扰/.test(x.text)).slice(-8)) {
+            outboxTexts.push(String(it.text));
+          }
+          for (const txt of outboxTexts.slice(-5)) {
+            recentChats.push(`[主动浏览] 小鲸: ${txt.slice(0, 140)}`);
           }
         }
       }
@@ -84,6 +117,7 @@ export function createSelfEvolutionEngine({
     return {
       errorLines: errors.map((e) => `[${e.channel}/${e.stage}] ${e.summary}`),
       recentChats: recentChats.slice(-18),
+      styleAudit: auditRecentStyleSlop(outboxTexts),
     };
   }
 
@@ -91,22 +125,28 @@ export function createSelfEvolutionEngine({
     const diag = collectRecentDiagnostics();
     const graph = interestLoop?.loadGraph?.() || { topics: [], denylist: [] };
     const existingSkills = selfSkills?.listSkills?.() || [];
+    const openLoops = memoryLifecycle?.listOpenLoops?.({ status: 'open' }) || [];
     const { providerId: _ignore } = resolveEvolutionProviderId();
 
     let parsed;
     if (useLlm) {
       const prompt = [
-        '你是小鲸，正在执行【第一层自我复盘与认知迭代】。请结合近期聊天、报错追踪、兴趣图谱与已有技能，只输出一个 JSON 对象（不要输出多余解释）：',
+        '你是小鲸，正在执行【第一层自我复盘与认知迭代】。请结合近期聊天、外发风格体检、未完待续清单、报错追踪与已有技能，只输出一个 JSON 对象（不要输出多余解释）：',
         '{',
         '  "summary": "本次复盘一句话总结",',
-        '  "learnings": ["沉淀的经验/新认知/老爹偏好（1~4条，简短具体）"],',
+        '  "learnings": ["沉淀的经验/新认知/老爹偏好/表达避坑（1~4条，简短具体）"],',
+        '  "supersededFacts": [0~2个对象，当旧事实/工具/偏好明显过时时：{ "oldQuery": "旧事实检索词", "title": "新事实标题", "newFact": "最新准确事实" }],',
+        '  "resolvedLoops": ["已完成的未完待续关键词或id（0~3个）"],',
+        '  "newLoops": ["需要继续记着跟进的新事项（0~2个）"],',
         '  "interestAddTopics": ["值得关注的新兴趣主题（0~2个）"],',
         '  "interestAddDenylist": ["应屏蔽的低质域名（0~2个）"],',
         '  "personaProposal": null 或 { "title": "提案名", "reason": "为何微调", "originalSnippet": "IDENTITY.md中精确原句", "proposedSnippet": "修改后句子" },',
         '  "skillIdeas": [0~2个对象，{ "name": "技能名", "description": "简述", "triggerKeywords": ["词1","词2"], "instructions": "具体执行规范(30~400字)", "searchTemplate": "可选检索词模板" }]',
         '}',
-        '提示：当你从近期对话、B站逛片或排错告警里发现值得长期复用的好习惯、查证套路或避坑规范，而【已有自建技能】里还没有覆盖时，主动在 skillIdeas 里给自己设计新 Skill（纯提示词/只读检索策略，安全扫描通过会自动启用；已有同类则不重复建）。',
+        '提示：若【外发风格体检】报出句首重复或流水账/AI腔，在 learnings 记一条具体避坑；若发现值得复用的好习惯、查证套路且【已有自建技能】未覆盖，主动在 skillIdeas 里设计新 Skill。',
         focus ? `本次老爹特别关注点：${focus}` : '',
+        `外发风格体检：${diag.styleAudit.summary}`,
+        `当前未完待续(${openLoops.length}条)：${openLoops.map((l) => `${l.id}:${l.text}`).join('；') || '无'}`,
         `近期告警与报错(${diag.errorLines.length}条)：\n${diag.errorLines.join('\n') || '无'}`,
         `近期对话与主动浏览摘要(${diag.recentChats.length}条)：\n${diag.recentChats.join('\n') || '无'}`,
         `当前兴趣主题：${(graph.topics || []).map((t) => t.topic).slice(0, 10).join('、') || '无'}`,
@@ -134,14 +174,18 @@ export function createSelfEvolutionEngine({
       };
     }
 
-    // 1) 低风险自动生效：写 learnings.md + 共享记忆库 + 兴趣图谱微调
-    const learningsRes = store.appendLearnings(parsed.learnings || []);
+    // 1) 低风险自动生效：写 learnings.md + 共享记忆库 + 双时间线替代 + 未完待续 + 兴趣图谱微调
+    const baseLearnings = [...(Array.isArray(parsed.learnings) ? parsed.learnings : [])];
+    if (diag.styleAudit?.issues?.length && !baseLearnings.some((x) => /套话|流水账|重复|风格/.test(x))) {
+      baseLearnings.push(diag.styleAudit.summary);
+    }
+    const learningsRes = store.appendLearnings(baseLearnings);
     let memorySaved = null;
-    if (Array.isArray(parsed.learnings) && parsed.learnings.length && memoryEngine) {
+    if (baseLearnings.length && memoryEngine) {
       try {
         memorySaved = memoryEngine.addMemory({
           title: '小鲸自我复盘沉淀',
-          text: parsed.learnings.join('；').slice(0, 500),
+          text: baseLearnings.join('；').slice(0, 500),
           scopeKey: 'pet',
           importance: 72,
           evidence: '提炼',
@@ -150,6 +194,36 @@ export function createSelfEvolutionEngine({
           tags: ['self-evolution', 'reflection'],
         });
       } catch {}
+    }
+
+    let supersededCount = 0;
+    if (memoryEngine && Array.isArray(parsed.supersededFacts)) {
+      for (const sf of parsed.supersededFacts.slice(0, 3)) {
+        const oldQ = String(sf?.oldQuery || '').trim();
+        const newFact = String(sf?.newFact || '').trim();
+        if (!oldQ || !newFact) continue;
+        try {
+          const hits = await memoryEngine.recall({ query: oldQ, viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] }, limit: 3, maxChars: 900 });
+          const oldIds = (hits.items || []).filter((it) => it.status === 'active').map((it) => it.id);
+          memoryEngine.addMemory({
+            title: String(sf.title || `事实更新：${oldQ.slice(0, 24)}`).slice(0, 60),
+            text: newFact.slice(0, 400),
+            scopeKey: 'pet',
+            importance: 76,
+            evidence: '提炼',
+            sourceKind: 'self_reflection',
+            visibility: 'private',
+            supersedes: oldIds,
+            tags: ['self-evolution', 'supersede'],
+          });
+          if (oldIds.length) supersededCount += oldIds.length;
+        } catch {}
+      }
+    }
+
+    if (memoryLifecycle) {
+      for (const k of (parsed.resolvedLoops || []).slice(0, 4)) memoryLifecycle.resolveOpenLoop?.(k);
+      for (const nl of (parsed.newLoops || []).slice(0, 2)) memoryLifecycle.addOpenLoop?.({ text: nl, source: 'reflection' });
     }
 
     let interestUpdated = false;
@@ -204,6 +278,8 @@ export function createSelfEvolutionEngine({
       ok: true,
       summary: parsed.summary || '复盘完成',
       learningsAdded: learningsRes.added,
+      supersededCount,
+      styleAudit: diag.styleAudit,
       memorySaved,
       interestUpdated,
       personaProposal,

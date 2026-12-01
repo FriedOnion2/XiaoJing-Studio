@@ -375,12 +375,26 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
       .map((m) => {
         const msgType = Number(m.msg_type || 0);
         let text = '';
+        let sharedBvid = '';
         try {
           const parsed = typeof m.content === 'string' ? JSON.parse(m.content) : (m.content || {});
-          if (msgType === 1) text = String(parsed?.content || '').trim();
-          else if (msgType === 2) text = '[图片]';
+          const rawStr = typeof m.content === 'string' ? m.content : JSON.stringify(parsed || {});
+          const bvHit = /(BV[0-9A-Za-z]{10})/.exec(rawStr);
+          if (bvHit) sharedBvid = bvHit[1];
+          if (msgType === 1) {
+            text = String(parsed?.content || '').trim();
+          } else if (msgType === 2) {
+            text = '[图片]';
+          } else if (sharedBvid || parsed?.title || parsed?.attach_msg?.title || parsed?.source) {
+            const cardTitle = String(parsed?.title || parsed?.attach_msg?.title || parsed?.desc || '').trim();
+            text = sharedBvid
+              ? `[分享视频${cardTitle ? `《${cardTitle}》` : ''} (${sharedBvid})]`
+              : `[分享内容：${cardTitle || String(parsed?.url || '').slice(0, 80)}]`;
+          }
         } catch {
           if (msgType === 1) text = String(m.content || '').trim();
+          const bvHit = /(BV[0-9A-Za-z]{10})/.exec(String(m.content || ''));
+          if (bvHit) sharedBvid = bvHit[1];
         }
         return {
           msgKey: String(m.msg_key || ''),
@@ -389,6 +403,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
           fromOwner: String(m.sender_uid || '') === String(acc.ownerMid),
           fromSelf: String(m.sender_uid || '') === String(acc.mid),
           msgType,
+          sharedBvid,
           text: text.slice(0, 300),
           timestamp: Number(m.timestamp || 0),
           at: m.timestamp ? new Date(Number(m.timestamp) * 1000).toISOString() : '',

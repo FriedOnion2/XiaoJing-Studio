@@ -46,6 +46,15 @@ export function isWithinActiveHours(hour, startH, endH) {
   return h >= s || h <= e;
 }
 
+export function isWithinQuietHours(hour, startH = 1, endH = 7) {
+  const h = ((Number(hour) % 24) + 24) % 24;
+  const s = ((Number(startH) % 24) + 24) % 24;
+  const e = ((Number(endH) % 24) + 24) % 24;
+  if (s === e) return false; // 起止相同代表关闭安静时段
+  if (s < e) return h >= s && h < e;
+  return h >= s || h < e;
+}
+
 export function createAutonomousLoop({
   configStore,
   personaEngine,
@@ -62,6 +71,8 @@ export function createAutonomousLoop({
   traceHub,
 }) {
   let timer = null;
+  let dmTimer = null;
+  let inFlight = null;
   let running = false;
   let lastWakeAt = null;
   let lastResult = null;
@@ -161,30 +172,41 @@ export function createAutonomousLoop({
     return { autoDir, wakeCard, nowTail, dailyBrowse, today };
   }
 
-  async function runWakeOnce({ withLlm = null, withBrowse = null, withBili = null, forcePush = false, forceReflect = false, fromTimer = false, consolidate = false } = {}) {
+  async function runWakeOnce(opts = {}) {
+    if (inFlight) return inFlight;
+    inFlight = executeWakeOnce(opts).finally(() => { inFlight = null; });
+    return inFlight;
+  }
+
+  async function executeWakeOnce({ withLlm = null, withBrowse = null, withBili = null, forcePush = false, forceReflect = false, fromTimer = false, consolidate = false } = {}) {
     const cfg = configStore.load();
     const corrId = traceHub.newCorrelationId('auto');
     const local = inspectLocalState();
     lastWakeAt = new Date().toISOString();
+    const shHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
+    const quietNow = fromTimer && !forcePush && withBili === null
+      && isWithinQuietHours(shHour, cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
 
     traceHub.record({
       correlationId: corrId,
       channel: 'autonomous',
       stage: 'wake',
-      summary: `独立唤醒执行（WAKE-CARD ${local.wakeCard.length}字 · NOW摘要 ${local.nowTail.length}字）`,
-      meta: { hasWakeCard: Boolean(local.wakeCard), hasDailyBrowse: Boolean(local.dailyBrowse), fromTimer },
+      summary: `独立唤醒执行（WAKE-CARD ${local.wakeCard.length}字 · NOW摘要 ${local.nowTail.length}字${quietNow ? ' · 安静睡眠整理' : ''}）`,
+      meta: { hasWakeCard: Boolean(local.wakeCard), hasDailyBrowse: Boolean(local.dailyBrowse), fromTimer, quietNow },
     });
 
     const useLlm = withLlm === null ? Boolean(cfg.autonomous?.useLlmOnWake) : Boolean(withLlm);
     const autoBrowseAllowed = cfg.autonomous?.autoBrowseOnWake !== false && cfg.explore?.enabled !== false;
     const autoBiliAllowed = cfg.autonomous?.autoBiliOnWake !== false && cfg.explore?.enabled !== false;
-    const isWebSpotlight = withBili === null && withBrowse === null && useLlm && autoBrowseAllowed && autoBiliAllowed && readBiliSeen().lastShareKind === 'bili';
+    const isWebSpotlight = !quietNow && withBili === null && withBrowse === null && useLlm && autoBrowseAllowed && autoBiliAllowed && readBiliSeen().lastShareKind === 'bili';
     const shouldBrowse = withBrowse !== null
       ? Boolean(withBrowse)
       : Boolean((fromTimer || isWebSpotlight) && autoBrowseAllowed);
-    let shouldBili = withBili !== null
-      ? Boolean(withBili)
-      : Boolean((fromTimer || useLlm) && autoBiliAllowed && !isWebSpotlight);
+    let shouldBili = quietNow
+      ? false
+      : (withBili !== null
+        ? Boolean(withBili)
+        : Boolean((fromTimer || useLlm) && autoBiliAllowed && !isWebSpotlight));
 
     let browseResult = null;
     if (shouldBrowse && interestLoop?.runCuriosityCycle) {
@@ -213,14 +235,20 @@ export function createAutonomousLoop({
     if (isWebSpotlight && !browseResult?.ok && autoBiliAllowed) {
       shouldBili = true;
     }
-    const biliVideos = shouldBili ? await browseBiliCandidates(corrId) : [];
+    if (browseResult?.ok && memoryLifecycle?.listOpenLoops) {
+      const hitText = `${browseResult.topic || ''} ${browseResult.picked?.title || ''}`;
+      for (const lp of memoryLifecycle.listOpenLoops({ status: 'open' })) {
+        const key = String(lp.text || lp.topic || '').replace(/^老爹待办\/交代：|^我承诺跟进：/, '').trim().slice(0, 6);
+        if (key && hitText.includes(key)) memoryLifecycle.resolveOpenLoop(lp.id);
+      }
+    }
+    let biliVideos = shouldBili ? await browseBiliCandidates(corrId) : [];
 
-    async function finishWake(result) {
-      if (memoryLifecycle && (fromTimer || consolidate || memoryLifecycle.status().stagingCount > 0)) {
-        const useMemLlm = Boolean(configStore.load().memory?.llm?.autoConsolidateWithLlm);
+    async function finishWake(result, { forceLlmConsolidate = false } = {}) {
+      if (memoryLifecycle && (fromTimer || consolidate || forceLlmConsolidate || memoryLifecycle.status().stagingCount > 0)) {
+        const useMemLlm = forceLlmConsolidate || Boolean(configStore.load().memory?.llm?.autoConsolidateWithLlm);
         result.consolidation = await memoryLifecycle.consolidateStaging({ useLlm: useMemLlm });
       }
-      const shHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
       const reflectHour = Number(cfg.autonomous?.reflectHourStart ?? 22);
       if ((fromTimer || forceReflect) && selfEvolution?.runCognitiveReflection && cfg.autonomous?.autoReflectDaily !== false && (forceReflect || shHour >= reflectHour)) {
         const curSeen = readBiliSeen();
@@ -247,6 +275,20 @@ export function createAutonomousLoop({
       return result;
     }
 
+    if (quietNow) {
+      traceHub.record({
+        correlationId: corrId,
+        channel: 'autonomous',
+        stage: 'info',
+        summary: '安静时段（Sleep-time Compute）：仅执行夜间暂存记忆提纯与只读巡检，不主动打扰老爹',
+      });
+      return finishWake({
+        at: lastWakeAt,
+        mode: 'quiet_sleep_consolidation',
+        browse: browseResult?.ok ? { topic: browseResult.topic, title: browseResult.picked?.title, url: browseResult.picked?.url } : null,
+      }, { forceLlmConsolidate: true });
+    }
+
     if (!useLlm) {
       if (browseResult?.ok) {
         const box = readOutbox();
@@ -269,20 +311,9 @@ export function createAutonomousLoop({
       });
     }
 
-    const biliBlock = biliVideos.length
-      ? `【刚才自己在 B 站看的一个视频（含口播/画面/弹幕/热评）】\n${biliVideos.map((v, i) => (
-        `${i + 1}. 《${v.title}》（UP:${v.author || '未知'} · 播放 ${v.play || 0} · ${v.bvid}）\n`
-        + `   链接：${v.url || `https://www.bilibili.com/video/${v.bvid}`}\n`
-        + `   简介：${String(v.desc || '无').slice(0, 300)}`
-        + (v.transcriptSnippet ? `\n   UP口播原话摘录：${v.transcriptSnippet}` : '')
-        + (v.visualSummary ? `\n   画面抓要点：${v.visualSummary}` : '')
-        + (v.danmakuSample?.length ? `\n   弹幕反应：${v.danmakuSample.slice(0, 8).join(' / ')}` : '')
-        + (v.hotComments?.length ? `\n   热评摘录：${v.hotComments.slice(0, 4).join(' | ')}` : '')
-      )).join('\n')}`
-      : '';
-
     let biliDmBlock = '';
     const newOwnerDmKeys = [];
+    const sharedBvids = [];
     if (biliExplorer?.fetchOwnerDmHistory) {
       try {
         const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 8 });
@@ -293,6 +324,8 @@ export function createAutonomousLoop({
             const key = m.msgKey || m.seqno || `${m.timestamp}:${m.text.slice(0, 24)}`;
             if (m.fromOwner && key && !seenSetDm.has(key)) {
               newOwnerDmKeys.push(key);
+              const bvidMatch = m.sharedBvid || m.text?.match(/BV[0-9A-Za-z]{10}/)?.[0] || '';
+              if (bvidMatch) sharedBvids.push(bvidMatch);
               memoryLifecycle?.appendConversationTurn?.('direct', {
                 userContent: `（老爹在B站私信对我说）${m.text}`,
                 keepRecent: 16,
@@ -304,11 +337,31 @@ export function createAutonomousLoop({
       } catch {}
     }
 
+    if (!biliVideos.length && sharedBvids.length && biliExplorer?.fetchVideoRichContext) {
+      try {
+        const sharedRes = await biliExplorer.fetchVideoRichContext(sharedBvids[0], { visionEngine, channel: 'autonomous', correlationId: corrId });
+        if (sharedRes?.video) biliVideos.push(sharedRes.video);
+      } catch {}
+    }
+
+    const biliBlock = biliVideos.length
+      ? `【${sharedBvids.length ? '老爹刚在B站私信甩给你的视频（已看完口播/画面/热评）' : '刚才自己在 B 站看的一个视频（含口播/画面/弹幕/热评）'}】\n${biliVideos.map((v, i) => (
+        `${i + 1}. 《${v.title}》（UP:${v.author || '未知'} · 播放 ${v.play || 0} · ${v.bvid}）\n`
+        + `   链接：${v.url || `https://www.bilibili.com/video/${v.bvid}`}\n`
+        + `   简介：${String(v.desc || '无').slice(0, 300)}`
+        + (v.transcriptSnippet ? `\n   UP口播原话摘录：${v.transcriptSnippet}` : '')
+        + (v.visualSummary ? `\n   画面抓要点：${v.visualSummary}` : '')
+        + (v.danmakuSample?.length ? `\n   弹幕反应：${v.danmakuSample.slice(0, 8).join(' / ')}` : '')
+        + (v.hotComments?.length ? `\n   热评摘录：${v.hotComments.slice(0, 4).join(' | ')}` : '')
+      )).join('\n')}`
+      : '';
+
     const recalled = await memoryEngine.recall({
       query: biliVideos[0]?.title || local.wakeCard.slice(0, 200) || '最近在做什么',
       viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] },
       maxChars: 1400,
     });
+    const openLoopsBlock = memoryLifecycle?.buildOpenLoopsBlock?.({ maxChars: 320 }) || '';
     const recentOutbox = biliVideos.length
       ? readOutbox()
         .filter((x) => x?.text && !/^无[须需]打扰/.test(String(x.text).trim()))
@@ -323,7 +376,7 @@ export function createAutonomousLoop({
     const skillCtx = selfSkills?.buildSkillContextForText?.(skillSeed) || { text: '' };
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'autonomous',
-      memoryBlock: [recalled.text, skillCtx.text].filter(Boolean).join('\n\n'),
+      memoryBlock: [openLoopsBlock, recalled.text, skillCtx.text].filter(Boolean).join('\n\n'),
       extraContext: [
         biliDmBlock,
         biliBlock,
@@ -334,19 +387,21 @@ export function createAutonomousLoop({
       ].filter(Boolean).join('\n\n'),
     });
 
-    const wakeUserMsg = biliVideos.length
-      ? [
-        '你刚看完上面那个视频。只发 1～3 句跟老爹随口吐槽或聊你真正动脑子想到的那 1 个点，绝不写视频总结或流水账：',
-        '1. 禁止起手用“看《xxx》/刚才看《xxx》/刚顺手点开/刷到……”报菜名式开头；直接聊事情本身或你的想法，片名或 BV 号自然带一句在句子中间/末尾括号即可；',
-        '2. 禁止“视频讲了A → 弹幕都在刷B → 热评吐槽C → 一句感叹收尾”的三段流水账！弹幕和热评只帮你了解背景，除非某句正好惹你想反驳或笑出声，否则提都别提弹幕/评论区；',
-        '3. 写法对照——别写「看那个《xxx》(BV...)挺乐的，UP讲了…弹幕全在…评论区…比正片还乐」，要像「今天碰到个吹插件的视频(BV...)，其实新版早自带那功能了，好多UP光抄旧清单不自己实测一遍，跟风装反倒白折腾」或「真遇上那种操纵狂(BV...)，普通人哪绷得住全靠冷暴力，真要管用还是得把难题直接踢回去」这样直说判断、质疑或联想；',
-        '4. 禁止结尾套一句感叹升华（如“确实是真本事/纯属白折腾/图啥呢/拉满了/有意思多了”）；不出现 ** 或报告腔，若只能复述别人说过的话而没自己的念头，只回复「无须打扰」四个字。',
-      ].join('\n')
-      : (newOwnerDmKeys.length
-        ? '老爹刚在 B 站私信回了你消息（见上方最近来往）。顺着他的话自然接茬回他，短句口语化，不用 ** 或套话。'
-        : (browseResult?.ok
-          ? `你刚自己上网看了上面那篇资料（主题「${browseResult.topic}」）。像平时跟老爹随口聊天一样，只挑 1 个最让你意外、有启发、想吐槽或联系到咱俩话题的点说 1～3 句真话（可自然带上标题或链接）；别写成百科科普或读书报告，不用 ** 和列表；如果纯粹例行记录没啥想聊的，只回复「无须打扰」。`
-          : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话直接说想法和结论，长短句自然点，不用 **、报告腔或「有空看看」式套话。'));
+    const wakeUserMsg = (sharedBvids.length && biliVideos.length)
+      ? '老爹刚在 B 站私信给你发了上面那个视频（见下方已看详情与来往私信）。顺着他发这视频的意思自然回 1～3 句真想法或吐槽，不要报菜名，也不用 ** 或套话。'
+      : (biliVideos.length
+        ? [
+          '你刚看完上面那个视频。只发 1～3 句跟老爹随口吐槽或聊你真正动脑子想到的那 1 个点，绝不写视频总结或流水账：',
+          '1. 禁止起手用“看《xxx》/刚才看《xxx》/刚顺手点开/刷到……”报菜名式开头；直接聊事情本身或你的想法，片名或 BV 号自然带一句在句子中间/末尾括号即可；',
+          '2. 禁止“视频讲了A → 弹幕都在刷B → 热评吐槽C → 一句感叹收尾”的三段流水账！弹幕和热评只帮你了解背景，除非某句正好惹你想反驳或笑出声，否则提都别提弹幕/评论区；',
+          '3. 写法对照——别写「看那个《xxx》(BV...)挺乐的，UP讲了…弹幕全在…评论区…比正片还乐」，要像「今天碰到个吹插件的视频(BV...)，其实新版早自带那功能了，好多UP光抄旧清单不自己实测一遍，跟风装反倒白折腾」或「真遇上那种操纵狂(BV...)，普通人哪绷得住全靠冷暴力，真要管用还是得把难题直接踢回去」这样直说判断、质疑或联想；',
+          '4. 禁止结尾套一句感叹升华（如“确实是真本事/纯属白折腾/图啥呢/拉满了/有意思多了”）；不出现 ** 或报告腔，若只能复述别人说过的话而没自己的念头，只回复「无须打扰」四个字。',
+        ].join('\n')
+        : (newOwnerDmKeys.length
+          ? '老爹刚在 B 站私信回了你消息（见上方最近来往）。顺着他的话自然接茬回他，短句口语化，不用 ** 或套话。'
+          : (browseResult?.ok
+            ? `你刚自己上网看了上面那篇资料（主题「${browseResult.topic}」）。像平时跟老爹随口聊天一样，只挑 1 个最让你意外、有启发、想吐槽或联系到咱俩话题的点说 1～3 句真话（可自然带上标题或链接）；别写成百科科普或读书报告，不用 ** 和列表；如果纯粹例行记录没啥想聊的，只回复「无须打扰」。`
+            : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话直接说想法和结论，长短句自然点，不用 **、报告腔或「有空看看」式套话。')));
 
     const llmRes = await llmEngine.chat({
       channel: 'autonomous',
@@ -465,10 +520,30 @@ export function createAutonomousLoop({
     return finishWake({ at: lastWakeAt, mode: 'llm_wake', entry, biliDmPushed, qqPushed, biliCount: biliVideos.length });
   }
 
+  async function pollOwnerBiliDmOnce() {
+    if (!running || inFlight || !biliExplorer?.fetchOwnerDmHistory) return false;
+    try {
+      const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 5 });
+      if (!dmRes?.ok || !Array.isArray(dmRes.messages) || !dmRes.messages.length) return false;
+      const seenSet = new Set(readBiliSeen().seenDmKeys);
+      const hasNew = dmRes.messages.some((m) => {
+        const key = m.msgKey || m.seqno || `${m.timestamp}:${String(m.text || '').slice(0, 24)}`;
+        return Boolean(m.fromOwner && key && !seenSet.has(key));
+      });
+      if (!hasNew) return false;
+      traceHub.record({ channel: 'autonomous', stage: 'info', summary: '轻量轮询检测到老爹新的 B 站私信，立即唤醒接茬回复' });
+      await runWakeOnce({ withLlm: true, withBrowse: false, withBili: false, forcePush: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function start() {
     if (running) return status();
     const cfg = configStore.load();
     const mins = Math.max(5, Math.min(720, Number(cfg.autonomous?.intervalMinutes) || 75));
+    const dmPollMins = Math.max(1, Math.min(60, Number(cfg.autonomous?.biliDmPollMinutes) || 3));
     running = true;
     timer = setInterval(() => {
       const c = configStore.load();
@@ -481,6 +556,7 @@ export function createAutonomousLoop({
         });
       }
     }, mins * 60 * 1000);
+    dmTimer = setInterval(() => { void pollOwnerBiliDmOnce(); }, dmPollMins * 60 * 1000);
     const startH = Number(cfg.autonomous?.activeHoursStart ?? 9);
     const endH = Number(cfg.autonomous?.activeHoursEnd ?? 23);
     const windowDesc = (((startH % 24) + 24) % 24) === (((endH % 24) + 24) % 24)
@@ -489,7 +565,7 @@ export function createAutonomousLoop({
     traceHub.record({
       channel: 'autonomous',
       stage: 'info',
-      summary: `独立自主定时循环已启动（每 ${mins} 分钟 · ${windowDesc}）`,
+      summary: `独立自主定时循环已启动（每 ${mins} 分钟 · 私信轮询 ${dmPollMins} 分钟 · ${windowDesc}）`,
     });
     return status();
   }
@@ -499,6 +575,10 @@ export function createAutonomousLoop({
     if (timer) {
       clearInterval(timer);
       timer = null;
+    }
+    if (dmTimer) {
+      clearInterval(dmTimer);
+      dmTimer = null;
     }
     return status();
   }

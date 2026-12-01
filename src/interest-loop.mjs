@@ -317,55 +317,69 @@ export function createInterestLoop({
     }).slice(0, 3);
 
     if (!filtered.length) throw new Error(`主题「${chosen.topic}」未找到通过质量筛选的结果`);
-    const top = filtered[0];
 
-    // 2. 精读第 1 条并走 Spill-to-Disk 落盘
-    let digest;
-    if (useEgo && top.url) {
-      const egoRes = await egoExplorer.exploreInteractive({ url: top.url, scrollSteps: 1, captureScreenshot: false });
-      if (egoRes.ok) digest = egoRes.digest;
-    }
-    if (!digest) {
-      let rawText = `${top.title}\n${top.snippet || ''}`;
-      let links = [];
-      let pageImages = [];
-      if (!isAuthSource && top.url) {
+    const looksBlockedOrThin = (txt) => {
+      const s = String(txt || '').trim();
+      if (s.length < 180) return true;
+      return s.length < 700 && /正在验证|验证成功，等待响应|verify you are human|just a moment|attention required|cf-chl|请开启\s*javascript/i.test(s);
+    };
+
+    // 2. 精读候选（第 1 条若撞安全验证/正文过短则自动顺延第 2/3 条）并走 Spill-to-Disk 落盘
+    let top = filtered[0];
+    let digest = null;
+    for (let ci = 0; ci < filtered.length; ci += 1) {
+      const cand = filtered[ci];
+      let candDigest = null;
+      if (useEgo && cand.url) {
         try {
-          const page = await webExplorer.readPage({ url: top.url, renderJs: false, maxChars: 6000 });
-          rawText = page.text || rawText;
-          links = page.links || [];
-          pageImages = Array.isArray(page.images) ? page.images : [];
+          const egoRes = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 1, captureScreenshot: false });
+          if (egoRes.ok) candDigest = egoRes.digest;
         } catch {}
-        // 若常规抓取拿到的正文过短（SPA/动态渲染页），自动降级用 Ego 多步滚动展开深挖（遇验证墙自动记入协助验证）
-        if (rawText.length < 300 && egoExplorer?.exploreInteractive) {
+      }
+      if (!candDigest) {
+        let rawText = `${cand.title}\n${cand.snippet || ''}`;
+        let links = [];
+        let pageImages = [];
+        if (!isAuthSource && cand.url) {
           try {
-            const egoFallback = await egoExplorer.exploreInteractive({ url: top.url, scrollSteps: 2, captureScreenshot: false });
-            if (egoFallback?.ok && egoFallback.digest) digest = egoFallback.digest;
+            const page = await webExplorer.readPage({ url: cand.url, renderJs: false, maxChars: 6000 });
+            rawText = page.text || rawText;
+            links = page.links || [];
+            pageImages = Array.isArray(page.images) ? page.images : [];
           } catch {}
+          if (rawText.length < 300 && egoExplorer?.exploreInteractive) {
+            try {
+              const egoFallback = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 2, captureScreenshot: false });
+              if (egoFallback?.ok && egoFallback.digest) candDigest = egoFallback.digest;
+            } catch {}
+          }
+        }
+        if (!candDigest) {
+          const cfg = configStore.load();
+          if (pageImages.length && visionEngine?.describeImages && cfg.vision?.enabled !== false && cfg.vision?.enableInBrowse !== false) {
+            try {
+              const vis = await visionEngine.describeImages({
+                urls: pageImages.slice(0, 2),
+                prompt: `这是网页《${cand.title || chosen.topic}》中的关键配图。请简明概括图里展示的核心信息、图表结论或视觉内容（140字内，纯文本）。`,
+                channel: 'autonomous',
+              });
+              if (vis?.ok && vis.description) {
+                rawText = `${rawText}\n\n【网页关键配图（${vis.model || '识图'}）】\n${vis.description}`;
+              }
+            } catch {}
+          }
+          candDigest = exploreCache.spillAndSummarize({
+            title: cand.title || chosen.topic,
+            url: cand.url || '',
+            source: usedChannel,
+            rawText,
+            links,
+          });
         }
       }
-      if (!digest) {
-        const cfg = configStore.load();
-        if (pageImages.length && visionEngine?.describeImages && cfg.vision?.enabled !== false && cfg.vision?.enableInBrowse !== false) {
-          try {
-            const vis = await visionEngine.describeImages({
-              urls: pageImages.slice(0, 2),
-              prompt: `这是网页《${top.title || chosen.topic}》中的关键配图。请简明概括图里展示的核心信息、图表结论或视觉内容（140字内，纯文本）。`,
-              channel: 'autonomous',
-            });
-            if (vis?.ok && vis.description) {
-              rawText = `${rawText}\n\n【网页关键配图（${vis.model || '识图'}）】\n${vis.description}`;
-            }
-          } catch {}
-        }
-        digest = exploreCache.spillAndSummarize({
-          title: top.title || chosen.topic,
-          url: top.url || '',
-          source: usedChannel,
-          rawText,
-          links,
-        });
-      }
+      const preview = `${candDigest?.coreSummary || ''} ${(candDigest?.keyFacts || []).join(' ')}`;
+      if (!digest) { top = cand; digest = candDigest; }
+      if (!looksBlockedOrThin(preview)) { top = cand; digest = candDigest; break; }
     }
 
     // 3. 提炼 ≤200 字知识卡片（可选调用模型，默认零费用结构化提炼）

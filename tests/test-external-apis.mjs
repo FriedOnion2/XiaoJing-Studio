@@ -13,13 +13,13 @@ import { createMemoryEngine } from '../src/memory.mjs';
 import { createMemoryLifecycle } from '../src/memory-lifecycle.mjs';
 import { createPersonaEngine } from '../src/persona.mjs';
 import { createSelfSkillsStore } from '../src/self-skills.mjs';
-import { createSelfEvolutionEngine } from '../src/self-evolution.mjs';
+import { auditRecentStyleSlop, createSelfEvolutionEngine } from '../src/self-evolution.mjs';
 import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from '../src/capability-import.mjs';
 import { importMemoriesIncremental } from '../src/memory-import.mjs';
 import { createXiaoJingApp } from '../src/server.mjs';
 import { normalizeHumanReply } from '../src/guards.mjs';
 import { createBiliExplorer } from '../src/bili-explore.mjs';
-import { createAutonomousLoop, isWithinActiveHours } from '../src/autonomous.mjs';
+import { createAutonomousLoop, isWithinActiveHours, isWithinQuietHours } from '../src/autonomous.mjs';
 import { gatherAutoOnlineContext } from '../src/auto-grounding.mjs';
 import { createInterestLoop } from '../src/interest-loop.mjs';
 import { createExploreCache } from '../src/explore-cache.mjs';
@@ -669,6 +669,170 @@ export async function registerExternalApiTests(test) {
       assert.equal(oldPngRes.status, 404);
     } finally {
       await app.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test('all7-part1: 超时切源不封杀Gemini + 上网防验证墙降级 + B站私信分享卡解析', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-all7a-'));
+    const origFetch = globalThis.fetch;
+    try {
+      const store = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const ledger = createBudgetLedger(store);
+      const calls = [];
+      let cliAttempt = 0;
+      const mockSpawn = (_bin, args) => {
+        const mIdx = args.indexOf('--model');
+        const model = mIdx >= 0 ? args[mIdx + 1] : '';
+        calls.push(model);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.stdin = { write: () => {}, end: () => {} };
+        child.kill = () => {};
+        setImmediate(() => {
+          if (/^gemini-4-/i.test(model) && cliAttempt === 0) {
+            cliAttempt += 1;
+            child.stderr.emit('data', Buffer.from('Antigravity CLI 响应超时 (55s) ETIMEDOUT'));
+            child.emit('close', 1);
+          } else {
+            child.stdout.emit('data', Buffer.from(/^gemini-4-/i.test(model) ? 'Gemini立刻恢复' : '兜底成功'));
+            child.emit('close', 0);
+          }
+        });
+        return child;
+      };
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('fetch_session_msgs')) {
+          return new Response(JSON.stringify({ code: 0, data: { messages: [{ msg_key: 'm7', sender_uid: 123, msg_type: 7, timestamp: 1700000000, content: JSON.stringify({ bvid: 'BV1xx411c7mD', title: '测试卡片视频' }) }] } }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('{}', { status: 404 });
+      };
+      const llm = createLlmEngine(store, trace, ledger, { spawnImpl: mockSpawn });
+      const r1 = await llm.chat({ channel: 'qq', role: 'chat', system: 'sys', messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(r1.text, '兜底成功');
+      const r2 = await llm.chat({ channel: 'qq', role: 'chat', system: 'sys', messages: [{ role: 'user', content: 'hi2' }] });
+      assert.equal(r2.text, 'Gemini立刻恢复');
+      assert.deepEqual(calls, ['gemini-4-hydrogen-low', 'claude-sonnet-5-5-low', 'gemini-4-hydrogen-low']);
+
+      const interest = createInterestLoop({
+        configStore: store,
+        traceHub: trace,
+        exploreCache: createExploreCache(tmp),
+        memoryEngine: { addMemory: async () => {} },
+        webExplorer: {
+          search: async () => ({ ok: true, results: [{ url: 'https://bad.local/1', title: '墙' }, { url: 'https://good.local/2', title: '好内容' }] }),
+          readPage: async ({ url }) => (String(url).includes('/1')
+            ? { ok: true, url, text: 'Verify you are human Cloudflare', title: '墙' }
+            : { ok: true, url, text: '这是一篇详细且完整的技术长文内容介绍。'.repeat(12), title: '好内容' }),
+        },
+      });
+      interest.addTopic({ topic: '测试主题', sourceHint: 'web', priority: 99 });
+      const cyc = await interest.runCuriosityCycle({ useLlm: false, saveToMemory: false });
+      assert.equal(cyc.ok, true);
+      assert.equal(cyc.picked.url, 'https://good.local/2');
+
+      const cookiePath = path.join(tmp, 'bili.json');
+      fs.writeFileSync(cookiePath, JSON.stringify({ SESSDATA: 's', bili_jct: 'j', DedeUserID: '999' }));
+      store.save({ explore: { bilibili: { enabled: true, cookieFile: cookiePath, ownerUid: '123' } } });
+      const bili = createBiliExplorer(store, trace);
+      const dm = await bili.fetchOwnerDmHistory({ size: 5 });
+      assert.equal(dm.ok, true);
+      assert.equal(dm.messages[0].sharedBvid, 'BV1xx411c7mD');
+      assert.ok(dm.messages[0].text.includes('测试卡片视频'));
+    } finally {
+      globalThis.fetch = origFetch;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test('all7-part2: 未完待续追踪 + 安静睡眠判断 + 风格自检与记忆替代 + B站私信视频自动看', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-all7b-'));
+    try {
+      const store = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const mem = createMemoryEngine(store, trace);
+      await mem.addMemory({ title: '饮品偏好', text: '老爹之前最喜欢喝冰美式咖啡', scopeKey: 'pet', importance: 76, visibility: 'private', evidence: '直述' });
+      const lifecycle = createMemoryLifecycle({ configStore: store, memoryEngine: mem, llmEngine: null, traceHub: trace });
+      lifecycle.appendConversationTurn('direct', {
+        ownerChannel: 'web',
+        userContent: '等下帮我盯着那个测试结果，晚点告诉我',
+        assistantContent: '好，我晚点查完跟你说',
+      });
+      assert.ok(lifecycle.listOpenLoops({ status: 'open' }).length >= 1);
+      assert.ok(lifecycle.buildOpenLoopsBlock().includes('未完待续'));
+
+      const slop = auditRecentStyleSlop([
+        '综上所述，我觉得这个问题值得注意的是，**加粗**一下，有空可以看看。',
+        '综上所述，顺便也说说别的，希望能帮到你。',
+      ]);
+      assert.ok(slop.issues.length >= 1);
+
+      const persona = createPersonaEngine(store);
+      const evo = createSelfEvolutionEngine({
+        appRoot: tmp,
+        dataDir: tmp,
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        memoryLifecycle: lifecycle,
+        traceHub: trace,
+        llmEngine: {
+          chat: async () => ({
+            model: 'mock-evo',
+            text: JSON.stringify({
+              summary: '夜间复盘完成',
+              memories: [],
+              supersededFacts: [{ oldQuery: '冰美式', title: '饮品新偏好', newFact: '老爹最近改喝热乌龙茶了', kind: 'preference' }],
+              resolvedLoops: ['测试结果'],
+              newLoops: ['明早看新日志'],
+              learnings: [],
+            }),
+          }),
+        },
+      });
+      const refl = await evo.runCognitiveReflection({ useLlm: true });
+      assert.equal(refl.ok, true);
+      assert.equal(refl.supersededCount, 1);
+      const recalled = await mem.recall({ query: '咖啡 茶 热乌龙茶 冰美式', viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] }, maxChars: 800 });
+      assert.ok(recalled.text.includes('热乌龙茶') && !recalled.text.includes('冰美式'));
+      assert.ok(lifecycle.listOpenLoops({ status: 'open' }).some((x) => x.text.includes('新日志')));
+
+      assert.equal(isWithinQuietHours(3, 1, 7), true);
+      assert.equal(isWithinQuietHours(7, 1, 7), false);
+      assert.equal(isWithinQuietHours(3, 2, 2), false);
+
+      let watchedBvid = '';
+      const loop = createAutonomousLoop({
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        memoryLifecycle: lifecycle,
+        llmEngine: {
+          chat: async ({ messages }) => {
+            assert.ok(String(messages[0].content).includes('发了上面那个视频'));
+            return { model: 'mock-auto', text: '这视频后半段确实乐，笑死我了' };
+          },
+        },
+        biliExplorer: {
+          fetchOwnerDmHistory: async () => ({
+            ok: true,
+            messages: [{ msgKey: 'dm-card-1', fromOwner: true, sharedBvid: 'BV1yy411c7AA', text: '[分享视频《老爹甩来的视频》(BV1yy411c7AA)]', timestamp: 1700000100 }],
+          }),
+          fetchVideoRichContext: async (bvid) => {
+            watchedBvid = bvid;
+            return { ok: true, video: { bvid, title: '老爹甩来的视频', author: 'UP', play: 100, desc: '简介' } };
+          },
+          sendOwnerDm: async () => ({ ok: true }),
+        },
+        traceHub: trace,
+      });
+      const wake = await loop.runWakeOnce({ withLlm: true, withBrowse: false, withBili: false });
+      assert.equal(watchedBvid, 'BV1yy411c7AA');
+      assert.equal(wake.biliCount, 1);
+    } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

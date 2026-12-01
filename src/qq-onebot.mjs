@@ -316,7 +316,8 @@ export function createQqOneBotService({
       const crossDigest = isOwnerPrivate ? memoryLifecycle?.buildCrossChannelDigest({ excludeChannel: 'qq_private' }) : '';
       const interestSelf = isOwnerPrivate ? (interestLoop?.getInterestSummaryText?.() || '') : '';
       const browseDigest = isOwnerPrivate ? (humanVerify?.buildBrowseAndVerifyDigest?.() || '') : '';
-      const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
+      const openLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
+      const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
 
       const { result } = await runChatWithProactiveSearch({
         llmEngine,

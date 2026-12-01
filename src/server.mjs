@@ -169,6 +169,7 @@ export function createXiaoJingApp({
     configStore,
     personaEngine,
     memoryEngine,
+    memoryLifecycle,
     llmEngine,
     interestLoop,
     selfSkills,
@@ -654,7 +655,8 @@ export function createXiaoJingApp({
         const crossDigest = memoryLifecycle.buildCrossChannelDigest({ excludeChannel: 'direct' });
         const interestSelf = interestLoop.getInterestSummaryText();
         const browseDigest = humanVerify.buildBrowseAndVerifyDigest();
-        const combinedMemory = [semanticObs.text, interestSelf, browseDigest, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
+        const openLoopsBlock = memoryLifecycle.buildOpenLoopsBlock();
+        const combinedMemory = [semanticObs.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
         const promptPack = personaEngine.buildSystemPrompt({
           channel: 'direct',
           memoryBlock: combinedMemory,
