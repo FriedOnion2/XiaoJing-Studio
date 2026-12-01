@@ -25,6 +25,7 @@ import { createInterestLoop } from '../src/interest-loop.mjs';
 import { createExploreCache } from '../src/explore-cache.mjs';
 import { createImageSourceFinder, dataUrlToImageInput, hasImageSourceIntent } from '../src/image-source.mjs';
 import { createQqOneBotService } from '../src/qq-onebot.mjs';
+import { createWebExplorer } from '../src/web-explore.mjs';
 import { EventEmitter } from 'node:events';
 
 function makeIsoStore(dir) {
@@ -595,6 +596,47 @@ export async function registerExternalApiTests(test) {
       const r2 = await llm.chat({ channel: 'qq', role: 'chat', system: 'sys', messages: [{ role: 'user', content: 'hi2' }] });
       assert.equal(r2.model, 'claude-sonnet-5-5-low');
       assert.deepEqual(calls, ['claude-sonnet-5-5-low'], '冷却期内应直接跳过429家族');
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('lens-url & fxtwitter: 保留Google Lens链接且X推文链接直读免登录', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-lensx-'));
+    try {
+      const store = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const finder = createImageSourceFinder({
+        traceHub: trace,
+        finderFn: async () => ({
+          成功: ['SauceNAO', 'Google Lens'],
+          失败: [],
+          结果: [
+            { 引擎: 'SauceNAO', 相似度: '48%', 标题: '图1', 链接: ['https://www.pixiv.net/artworks/1'] },
+            { 引擎: 'SauceNAO', 相似度: '47%', 标题: '图2', 链接: ['https://www.pixiv.net/artworks/2'] },
+            { 引擎: 'Google Lens', 相似度: '', 标题: '点开看', 链接: ['https://www.google.com.hk/search?vsrid=abc'] },
+          ],
+        }),
+      });
+      const res = await finder.findSource({ imageUrl: 'https://img.example.com/a.png' });
+      assert.ok(res.contextText.includes('https://www.google.com.hk/search?vsrid=abc'), '不能把 Google Lens 链接截丢');
+
+      const wx = createWebExplorer(store, trace, {
+        lookupImpl: async () => [{ address: '104.244.42.1', family: 4 }],
+        fetchImpl: async (url) => {
+          assert.ok(String(url).includes('api.fxtwitter.com/alice/status/999'));
+          return Response.json({
+            tweet: {
+              author: { name: 'Alice', screen_name: 'alice' },
+              text: 'Project Sekai new art!',
+              likes: 120, retweets: 30, replies: 5,
+              media: { photos: [{ url: 'https://pbs.twimg.com/media/abc.jpg' }] },
+            },
+          });
+        },
+      });
+      const page = await wx.readPage({ url: 'https://x.com/alice/status/999' });
+      assert.equal(page.mode, 'fxtwitter');
+      assert.ok(page.text.includes('Project Sekai new art!'));
+      assert.ok(page.images.includes('https://pbs.twimg.com/media/abc.jpg'));
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 }

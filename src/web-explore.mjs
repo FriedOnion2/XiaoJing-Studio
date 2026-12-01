@@ -388,6 +388,32 @@ export function createWebExplorer(configStore, traceHub, {
 
   async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 3500, autoEgoFallback = true } = {}) {
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
+    const xStatusMatch = /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(safeUrl.hostname)
+      ? /^\/([A-Za-z0-9_]{1,30})\/status\/(\d+)/.exec(safeUrl.pathname)
+      : null;
+    if (xStatusMatch) {
+      try {
+        const fxUrl = `https://api.fxtwitter.com/${encodeURIComponent(xStatusMatch[1])}/status/${xStatusMatch[2]}`;
+        const fxRes = await fetchImpl(fxUrl, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(9000) });
+        if (fxRes.ok) {
+          const j = await fxRes.json().catch(() => null);
+          const tw = j?.tweet;
+          if (tw) {
+            const imgs = (tw.media?.photos || []).map((p) => p?.url).filter(Boolean).slice(0, 2);
+            const author = `${tw.author?.name || xStatusMatch[1]} (@${tw.author?.screen_name || xStatusMatch[1]})`;
+            const body = [
+              `作者：${author}`,
+              tw.created_at ? `时间：${tw.created_at}` : '',
+              `正文：${String(tw.text || '').trim()}`,
+              `互动：赞 ${tw.likes ?? 0} · 转 ${tw.retweets ?? 0} · 评 ${tw.replies ?? 0}`,
+              imgs.length ? `配图：${imgs.join(' ')}` : '',
+            ].filter(Boolean).join('\n').slice(0, maxChars);
+            traceHub?.record({ channel: 'system', stage: 'info', summary: `网页阅读 (fxtwitter)：${author} 推文（${body.length}字）` });
+            return { ok: true, url: safeUrl.href, mode: 'fxtwitter', images: imgs, usedProfile: false, usedEgo: false, title: `${author} 的 X 帖子`, text: body, links: imgs };
+          }
+        }
+      } catch {}
+    }
     const cfg = configStore?.load?.() || {};
     const existingProfile = findExistingDomainProfile(safeUrl.hostname, {
       autonomousDir: cfg.paths?.autonomousDir || '',

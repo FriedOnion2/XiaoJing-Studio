@@ -32,17 +32,24 @@ function formatReport(report, formatFn) {
     const errs = (report?.失败 || []).map((x) => `${x.引擎}:${x.原因}`).join('；');
     return `没查到明确来源。${errs ? `（失败引擎：${errs}）` : ''}`;
   }
+  const byEngine = new Map();
+  for (const r of hits) {
+    const k = String(r?.引擎 || '未知');
+    if (!byEngine.has(k)) byEngine.set(k, []);
+    byEngine.get(k).push(r);
+  }
   const lines = [];
-  const links = [];
-  for (const r of hits.slice(0, 6)) {
-    const sim = r.相似度 ? ` (${r.相似度})` : '';
-    const detail = r.详情 ? ` — ${r.详情}` : '';
-    lines.push(`- [${r.引擎}${sim}] ${r.标题 || '未知标题'}${detail}`);
-    for (const u of (r.链接 || [])) {
-      if (links.length < 4 && !links.includes(u)) links.push(u);
+  for (const [, list] of byEngine) {
+    const sorted = list.slice().sort((a, b) => (parseFloat(b?.相似度) || 0) - (parseFloat(a?.相似度) || 0));
+    for (const r of sorted.slice(0, 2)) {
+      if (lines.length >= 6) break;
+      const sim = r.相似度 ? ` ${r.相似度}` : '';
+      const detail = r.详情 ? `（${r.详情}）` : '';
+      const url = Array.isArray(r.链接) && r.链接[0] ? ` ${r.链接[0]}` : '';
+      lines.push(`- [${r.引擎}${sim}] ${r.标题 || '未知标题'}${detail}${url}`);
     }
   }
-  return `${lines.join('\n')}${links.length ? `\n参考链接：\n${links.join('\n')}` : ''}`;
+  return lines.join('\n');
 }
 
 export function createImageSourceFinder({
@@ -91,11 +98,11 @@ export function createImageSourceFinder({
       const results = Array.isArray(report?.结果) ? report.结果 : [];
       const enginesOk = Array.isArray(report?.成功) ? report.成功 : [];
       const enginesFail = Array.isArray(report?.失败) ? report.失败 : [];
-      const formatted = formatReport(report, mod.说人话);
+      const formatted = formatReport(report, formatFn);
       const contextText = [
-        '【本轮以图搜图“找来源”实测结果（请只依据下方命中条目、相似度与链接用人话回复，没查到就直说没查到，绝不瞎猜编造）】',
+        '【本轮以图搜图“找来源”实测结果（请只依据下方命中条目、相似度与链接用人话回复；如果 Google Lens 等条目自带了结果页网址，务必把网址也一并发出来方便老爹直接点开，别只说抓不到内容却不给网址）】',
         formatted,
-      ].join('\n').slice(0, 1800);
+      ].join('\n').slice(0, 2000);
 
       traceHub?.record({
         correlationId,
