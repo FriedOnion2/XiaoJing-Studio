@@ -836,4 +836,85 @@ export async function registerExternalApiTests(test) {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  await test('qq-group-privacy & vision-reply-cache: 群聊去四段式/去烟酒泄露 + 引用图/缓存图/octet-stream识图', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-qqvis-'));
+    try {
+      const idPath = path.join(tmp, 'IDENTITY.md');
+      const qunPath = path.join(tmp, 'QUN.md');
+      fs.writeFileSync(idPath, '## 我是谁\n我是小鲸。\n老爹是生物制药专业。\n');
+      fs.writeFileSync(qunPath, '# 群里\n| 群友 | 少抽烟少喝酒 |\n| 正常 | 普通讨论 |\n');
+      const store = makeIsoStore(tmp);
+      store.save({
+        paths: { identityFile: idPath, qunFile: qunPath },
+        persona: { includeQunSummaryInGroup: true },
+        qq: { enabled: true, ownerQQ: '2000', allowedGroups: ['856688211'], groupRequireMention: true },
+      });
+      const trace = createTraceHub({ dataDir: tmp });
+      const persona = createPersonaEngine(store);
+      const grpPrompt = persona.buildSystemPrompt({ channel: 'qq_group' }).prompt;
+      assert.ok(grpPrompt.includes('四段式') && grpPrompt.includes('反问收尾'));
+      assert.ok(!grpPrompt.includes('抽烟') && !grpPrompt.includes('喝酒') && !grpPrompt.includes('生物制药'));
+
+      const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+      const ledger = createBudgetLedger(store);
+      const vis = createVisionEngine({
+        configStore: store,
+        traceHub: trace,
+        budgetLedger: ledger,
+        fetchImpl: async (u) => {
+          if (String(u).includes('multimedia.nt.qq.com.cn')) {
+            return new Response(pngBytes, { status: 200, headers: { 'content-type': 'application/octet-stream' } });
+          }
+          if (String(u).includes('vis.example')) {
+            return Response.json({ choices: [{ message: { content: '图里是一个蓝色像素头像' } }] });
+          }
+          throw new Error(`unexpected ${u}`);
+        },
+        lookupImpl: async () => ([{ address: '93.184.216.34', family: 4 }]),
+      });
+      importCapabilityConfig(store, { role: 'vision', payload: { baseURL: 'https://vis.example/v1', apiKey: 'sk-vis', model: 'vis-test' } });
+      const octRes = await vis.describeImages({ urls: ['https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc'] });
+      assert.equal(octRes.ok, true);
+      assert.ok(octRes.description.includes('蓝色像素头像'));
+
+      const mem = createMemoryEngine(store, trace);
+      const visSeenUrls = [];
+      const qq = createQqOneBotService({
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        llmEngine: { chat: async ({ messages }) => ({ text: `看到了：${JSON.stringify(messages.slice(-1))}`, model: 'mock' }) },
+        visionEngine: {
+          describeImages: async ({ urls }) => {
+            visSeenUrls.push(...urls);
+            return { ok: true, model: 'mock-vis', count: urls.length, description: '新头像是一只小蓝鲸' };
+          },
+        },
+        traceHub: trace,
+        fetchImpl: async (u, opts) => {
+          const s = String(u);
+          if (s.includes('get_image')) return Response.json({ status: 'ok', retcode: 0, data: { url: 'https://img.example.com/avatar1.png' } });
+          if (s.includes('get_msg')) return Response.json({ status: 'ok', retcode: 0, data: { message: [{ type: 'image', data: { url: 'https://img.example.com/quoted.png' } }] } });
+          return Response.json({ status: 'ok', retcode: 0, data: {} });
+        },
+      });
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999,
+        message: [{ type: 'image', data: { file: 'avatar-no-url.jpg' } }],
+      });
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999,
+        message: [{ type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: ' 这是你爹给你换的头像' } }],
+      });
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999,
+        message: [{ type: 'reply', data: { id: 888 } }, { type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: ' 看看' } }],
+      });
+      assert.ok(visSeenUrls.includes('https://img.example.com/avatar1.png'));
+      assert.ok(visSeenUrls.includes('https://img.example.com/quoted.png'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 }

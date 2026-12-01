@@ -41,6 +41,17 @@ function guessExtFromUrl(url) {
   return e === 'jpeg' ? '.jpg' : `.${e}`;
 }
 
+function sniffImageMagic(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return { ext: '.png', mime: 'image/png' };
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpg', mime: 'image/jpeg' };
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return { ext: '.gif', mime: 'image/gif' };
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+    return { ext: '.webp', mime: 'image/webp' };
+  }
+  return null;
+}
+
 export function extractHtmlImageUrls(html, pageUrl = '', maxCount = 2) {
   const src = String(html || '');
   const out = [];
@@ -84,13 +95,14 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     });
     if (!res.ok) return null;
     const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    const ext = EXT_BY_MIME[ct] || (ct.startsWith('image/') ? '.jpg' : guessExtFromUrl(cleanUrl));
-    if (ct && !ct.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(cleanUrl)) return null;
     const buf = Buffer.from(await res.arrayBuffer());
     if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
+    const magic = sniffImageMagic(buf);
+    if (!magic && ct && !ct.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(cleanUrl)) return null;
+    const ext = magic?.ext || EXT_BY_MIME[ct] || (ct.startsWith('image/') ? '.jpg' : guessExtFromUrl(cleanUrl));
     const name = `img-${idx}${ext}`;
     fs.writeFileSync(path.join(destDir, name), buf);
-    return { name, mime: MIME_BY_EXT[ext] || 'image/jpeg', base64: buf.toString('base64') };
+    return { name, mime: magic?.mime || MIME_BY_EXT[ext] || 'image/jpeg', base64: buf.toString('base64') };
   }
 
   function stageDataUrlToDir(dataUrl, destDir, idx) {

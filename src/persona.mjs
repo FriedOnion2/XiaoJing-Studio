@@ -290,7 +290,7 @@ export function createPersonaEngine(configStore) {
     } else if (channel === 'qq_private') {
       staticParts.push(`你是「${roleName}」，此刻在 QQ 私聊中回复消息。`);
     } else if (channel === 'qq_group') {
-      staticParts.push(`你是「${roleName}」，此刻在 QQ 群聊中被真实 @ 后回复。严守隐私底线：绝不透露${ownerTitle}的真实姓名、隐私信息、本机路径或密钥。`);
+      staticParts.push(`你是「${roleName}」，此刻在 QQ 群聊中被真实 @ 后回复。严守隐私底线：绝不透露${ownerTitle}的真实姓名、隐私信息、本机路径或密钥；也绝不在群里展开聊${ownerTitle}的私人嗜好、生活习惯、作息、性格细节或专业职业。被群友起哄打听${ownerTitle}时，只用 1～2 句短平快顶回去或糊弄带过，严禁“先肯定→不过不透→反正总评→怎么突然问起他了？”四段式端水模板与反问收尾。`);
     } else {
       staticParts.push(`你是「${roleName}」，此刻在独立自主唤醒循环中。`);
     }
@@ -319,14 +319,21 @@ export function createPersonaEngine(configStore) {
       );
     }
 
+    const sanitizeForGroup = (raw) => String(raw || '')
+      .split('\n')
+      .filter((line) => !/(?:抽烟|喝酒|手里的烟|生物制药)/.test(line))
+      .join('\n')
+      .trim();
+
     if (selected.text) {
-      staticParts.push(`【核心身份与判断原则 · rev:${selected.revision}】\n${selected.text}`);
+      const coreText = channel === 'qq_group' ? sanitizeForGroup(selected.text) : selected.text;
+      staticParts.push(`【核心身份与判断原则 · rev:${selected.revision}】\n${coreText}`);
     } else {
       staticParts.push(`【核心身份兜底】我叫${roleName}，叫我${ownerTitle}的人是我的主人。温柔、善良、乐观开朗，不编造经历。`);
     }
 
     if (channel === 'qq_group' && cfg.persona?.includeQunSummaryInGroup && files.qunText) {
-      staticParts.push(`【群聊提炼摘要】\n${files.qunText.slice(0, 1400)}`);
+      staticParts.push(`【群聊提炼摘要】\n${sanitizeForGroup(files.qunText).slice(0, 1400)}`);
     }
 
     if (cfg.persona?.includeKnowledgeInChat && files.knowledgeText) {

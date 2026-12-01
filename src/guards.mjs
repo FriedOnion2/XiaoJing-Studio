@@ -26,20 +26,44 @@ export function extractPlainTextFromOneBotMessage(message, rawMessage = '') {
   return String(rawMessage ?? '').trim();
 }
 
-export function extractImageUrlsFromOneBotMessage(message) {
-  if (!Array.isArray(message)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const seg of message) {
-    if (!seg || seg.type !== 'image') continue;
-    const raw = String(seg.data?.url || seg.data?.file || '').trim();
-    if (!/^https?:\/\//i.test(raw)) continue;
-    if (seen.has(raw)) continue;
-    seen.add(raw);
-    out.push(raw);
-    if (out.length >= 3) break;
+export function extractImageRefsFromOneBotMessage(message, rawMessage = '') {
+  const urls = [];
+  const files = [];
+  const seenUrl = new Set();
+  const seenFile = new Set();
+  if (Array.isArray(message)) {
+    for (const seg of message) {
+      if (!seg || seg.type !== 'image') continue;
+      const u = String(seg.data?.url || '').trim();
+      const f = String(seg.data?.file || '').trim();
+      if (/^https?:\/\//i.test(u) && !seenUrl.has(u)) {
+        seenUrl.add(u);
+        urls.push(u);
+      } else if (/^https?:\/\//i.test(f) && !seenUrl.has(f)) {
+        seenUrl.add(f);
+        urls.push(f);
+      } else if (f && !seenFile.has(f)) {
+        seenFile.add(f);
+        files.push(f);
+      }
+      if (urls.length + files.length >= 3) break;
+    }
+  } else if (typeof rawMessage === 'string' && rawMessage.includes('[CQ:image')) {
+    for (const m of rawMessage.matchAll(/\[CQ:image,([^\]]+)\]/g)) {
+      const um = /url=([^,\]]+)/.exec(m[1]);
+      const fm = /file=([^,\]]+)/.exec(m[1]);
+      const u = um ? um[1].replace(/&amp;/g, '&').trim() : '';
+      const f = fm ? fm[1].trim() : '';
+      if (/^https?:\/\//i.test(u) && !seenUrl.has(u)) { seenUrl.add(u); urls.push(u); }
+      else if (f && !seenFile.has(f)) { seenFile.add(f); files.push(f); }
+      if (urls.length + files.length >= 3) break;
+    }
   }
-  return out;
+  return { urls, files };
+}
+
+export function extractImageUrlsFromOneBotMessage(message, rawMessage = '') {
+  return extractImageRefsFromOneBotMessage(message, rawMessage).urls;
 }
 
 export function evaluateGroupReadPolicy(event, { requireMention = true } = {}) {
@@ -127,6 +151,7 @@ export const HUMAN_STYLE_PROTOCOL = [
   '像真人在 QQ 里打字一样输出纯文本：禁止 **加粗**、### 标题、* 列表等 Markdown 排版；长短句错落，有直觉短句也有正常长句，别写成均匀念稿腔。',
   '禁止 AI 路标与塑料套话：不用「首先/其次/最后」「综上所述/总而言之/值得注意的是/不难发现」「一方面…另一方面…」「不仅…而且…」「不是…而是…」套句，也不用三项以上顿号抽象并列和「希望这能帮到你/你有空可以看看」式收尾。',
   '带真实视角与好恶开口：先挑最戳你、最反常或最想吐槽的具体细节直接说看法、不同意或改口；别当导游复述剧情或百科解说；没想法就直说没感觉，不编造经历与情绪。',
+  '严禁客服端水四段式（「先肯定捧一句 → 不过具体不透 → 反正补一段细节人设 → 怎么突然问起XX了？」）和每轮末尾硬抛社交反问；话点到为止，说完就停。',
   '记忆背景当成你本来就记得的默契自然带出，绝不生硬念档案（不说“根据我的记忆记录，你某天说过……”）。',
   '被问“我是谁”时，用自己的名字与经历回答，不把底层模型名称或供应商当成身份。',
 ].join('\n');

@@ -15,7 +15,7 @@ import net from 'node:net';
 import path from 'node:path';
 import {
   evaluateGroupReadPolicy,
-  extractImageUrlsFromOneBotMessage,
+  extractImageRefsFromOneBotMessage,
   extractPlainTextFromOneBotMessage,
   findOutboundLeaks,
   normalizeHumanReply,
@@ -142,6 +142,28 @@ export function createQqOneBotService({
     return body.data;
   }
 
+  function hasImageLookIntent(text) {
+    return /这(?:张|个|幅)?图|看(?:看|一下|不见|得见)|头像|截图|画风|画面|图里|长啥样|长什么样|什么梗|评价|点评|像什么/.test(String(text || ''));
+  }
+
+  async function resolveImageRefsToInputs({ urls = [], files = [] } = {}, maxCount = 3) {
+    const outUrls = [...urls].slice(0, maxCount);
+    const localFiles = [];
+    for (const f of files || []) {
+      if (outUrls.length + localFiles.length >= maxCount) break;
+      if (f && fs.existsSync(f)) { localFiles.push(f); continue; }
+      if (!f) continue;
+      try {
+        const info = await callOneBotHttp('get_image', { file: f });
+        const u = String(info?.url || '').trim();
+        const p = String(info?.file || '').trim();
+        if (/^https?:\/\//i.test(u) && !outUrls.includes(u)) outUrls.push(u);
+        else if (p && fs.existsSync(p) && !localFiles.includes(p)) localFiles.push(p);
+      } catch {}
+    }
+    return { urls: outUrls, localFiles };
+  }
+
   async function handleOneBotEvent(event) {
     if (!event || typeof event !== 'object') return;
     lastEventAt = new Date().toISOString();
@@ -166,7 +188,9 @@ export function createQqOneBotService({
     const convKey = isGroup ? `group:${groupId}` : `private:${senderId}`;
     const corrId = traceHub.newCorrelationId('qq');
     const plainText = extractPlainTextFromOneBotMessage(event.message, event.raw_message);
-    const imageUrls = extractImageUrlsFromOneBotMessage(event.message);
+    const imageRefs = extractImageRefsFromOneBotMessage(event.message, event.raw_message);
+    const imageUrls = imageRefs.urls;
+    const hasAnyImage = imageRefs.urls.length > 0 || imageRefs.files.length > 0;
 
     traceHub.record({
       correlationId: corrId,
@@ -191,7 +215,7 @@ export function createQqOneBotService({
         });
         return;
       }
-      if (imageUrls.length) recentImages.set(convKey, { urls: imageUrls, at: Date.now() });
+      if (hasAnyImage) recentImages.set(convKey, { urls: imageRefs.urls, files: imageRefs.files, at: Date.now() });
       const policy = evaluateGroupReadPolicy(event, { requireMention: qq.groupRequireMention !== false });
       if (!policy.allow) {
         stats.filtered += 1;
@@ -217,10 +241,10 @@ export function createQqOneBotService({
         });
         return;
       }
-      if (imageUrls.length) recentImages.set(convKey, { urls: imageUrls, at: Date.now() });
+      if (hasAnyImage) recentImages.set(convKey, { urls: imageRefs.urls, files: imageRefs.files, at: Date.now() });
     }
 
-    if (!plainText && !imageUrls.length) return;
+    if (!plainText && !hasAnyImage) return;
 
     try {
       // 2. 按严格范围召回记忆（群聊绝不跨入私聊/owner记忆）
@@ -244,40 +268,60 @@ export function createQqOneBotService({
         meta: { convKey, mode: recalled.mode, count: recalled.items.length },
       });
 
-      // 2.4 QQ 图片视觉通道（默认走 gemini-4-hydrogen-low，失败自动降级备选识图）
+      // 2.4 QQ 图片视觉通道（支持当前消息图、OneBot 引用图、近期缓存图与 get_image 换取）
+      const wantSource = Boolean(imageSourceFinder && hasImageSourceIntent(plainText));
+      const wantLook = hasImageLookIntent(plainText);
+      let effectiveRefs = { urls: [...imageRefs.urls], files: [...imageRefs.files] };
+      if (!effectiveRefs.urls.length && !effectiveRefs.files.length && Array.isArray(event.message)) {
+        const replySeg = event.message.find((s) => s?.type === 'reply' && s?.data?.id);
+        if (replySeg) {
+          try {
+            const refMsg = await callOneBotHttp('get_msg', { message_id: Number(replySeg.data.id) || replySeg.data.id });
+            const refRefs = extractImageRefsFromOneBotMessage(refMsg?.message, refMsg?.raw_message);
+            if (refRefs.urls.length || refRefs.files.length) {
+              effectiveRefs = refRefs;
+              recentImages.set(convKey, { urls: refRefs.urls, files: refRefs.files, at: Date.now() });
+            }
+          } catch {}
+        }
+      }
+      if (!effectiveRefs.urls.length && !effectiveRefs.files.length && (wantSource || wantLook)) {
+        const cached = recentImages.get(convKey);
+        const ttlMs = wantSource ? 15 * 60 * 1000 : 5 * 60 * 1000;
+        if (cached && (cached.urls?.length || cached.files?.length) && (Date.now() - cached.at) <= ttlMs) {
+          effectiveRefs = { urls: [...(cached.urls || [])], files: [...(cached.files || [])] };
+        }
+      }
+      const resolvedImgs = (effectiveRefs.urls.length || effectiveRefs.files.length)
+        ? await resolveImageRefsToInputs(effectiveRefs)
+        : { urls: [], localFiles: [] };
+
       let imageContext = '';
-      if (imageUrls.length > 0 && visionEngine && cfg.vision?.enabled !== false && cfg.vision?.enableInQq !== false) {
+      if ((resolvedImgs.urls.length || resolvedImgs.localFiles.length) && visionEngine && cfg.vision?.enabled !== false && cfg.vision?.enableInQq !== false) {
         const vis = await visionEngine.describeImages({
-          urls: imageUrls,
-          prompt: '对方刚在 QQ 聊天里发了这些图片。请客观简洁地描述图里的主体画面、表情梗、截图文字或关键细节，方便小鲸结合上下文自然回应（220字以内，纯文本）。',
+          urls: resolvedImgs.urls,
+          localFiles: resolvedImgs.localFiles,
+          prompt: '对方刚在 QQ 聊天里发了或提到了这些图片。请客观简洁地描述图里的主体画面、头像/角色特征、表情梗、截图文字或关键细节，方便小鲸结合上下文自然回应（220字以内，纯文本）。',
           channel: 'qq',
           correlationId: corrId,
         });
         if (vis?.ok && vis.description) {
-          imageContext = `【对方刚发的 QQ 图片内容（视觉模型 ${vis.model} 识别）】\n${vis.description}`;
+          imageContext = `【QQ 聊天里的图片内容（视觉模型 ${vis.model} 识别）】\n${vis.description}`;
+        } else {
+          traceHub.record({
+            correlationId: corrId,
+            channel: 'qq',
+            stage: 'info',
+            level: 'warn',
+            summary: `QQ 识图未返回有效内容：${vis?.error || vis?.reason || 'unknown'}`,
+          });
         }
       }
 
       // 2.45 以图搜图“找来源”（仅在明确要出处/图源/番名/画师时触发）
       let imageSourceContext = '';
-      if (imageSourceFinder && hasImageSourceIntent(plainText)) {
-        let targetImgUrl = imageUrls[0] || '';
-        if (!targetImgUrl && Array.isArray(event.message)) {
-          const replySeg = event.message.find((s) => s?.type === 'reply' && s?.data?.id);
-          if (replySeg) {
-            try {
-              const refMsg = await callOneBotHttp('get_msg', { message_id: Number(replySeg.data.id) || replySeg.data.id });
-              const refImgs = extractImageUrlsFromOneBotMessage(refMsg?.message);
-              if (refImgs[0]) targetImgUrl = refImgs[0];
-            } catch {}
-          }
-        }
-        if (!targetImgUrl) {
-          const cached = recentImages.get(convKey);
-          if (cached?.urls?.[0] && (Date.now() - cached.at) <= 15 * 60 * 1000) {
-            targetImgUrl = cached.urls[0];
-          }
-        }
+      if (wantSource) {
+        const targetImgUrl = resolvedImgs.urls[0] || '';
         if (targetImgUrl) {
           const srcRes = await imageSourceFinder.findSource({ imageUrl: targetImgUrl, channel: 'qq', correlationId: corrId });
           if (srcRes?.contextText) imageSourceContext = srcRes.contextText;
