@@ -599,25 +599,30 @@ export async function registerExternalApiTests(test) {
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 
-  await test('lens-url & fxtwitter: 保留Google Lens链接且X推文链接直读免登录', async () => {
+  await test('lens-filter & fxtwitter: 屏蔽Google Lens超长无效链接且X推文链接直读免登录', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-lensx-'));
     try {
       const store = makeIsoStore(tmp);
       const trace = createTraceHub({ dataDir: tmp });
       const finder = createImageSourceFinder({
         traceHub: trace,
-        finderFn: async () => ({
-          成功: ['SauceNAO', 'Google Lens'],
-          失败: [],
-          结果: [
-            { 引擎: 'SauceNAO', 相似度: '48%', 标题: '图1', 链接: ['https://www.pixiv.net/artworks/1'] },
-            { 引擎: 'SauceNAO', 相似度: '47%', 标题: '图2', 链接: ['https://www.pixiv.net/artworks/2'] },
-            { 引擎: 'Google Lens', 相似度: '', 标题: '点开看', 链接: ['https://www.google.com.hk/search?vsrid=abc'] },
-          ],
-        }),
+        finderFn: async (_input, opts) => {
+          assert.deepEqual(opts.only, ['saucenao', 'iqdb', 'trace.moe', 'yandex']);
+          return {
+            成功: ['SauceNAO', 'Yandex', 'Google Lens'],
+            失败: [],
+            结果: [
+              { 引擎: 'SauceNAO', 相似度: '48%', 标题: '图1', 链接: ['https://www.pixiv.net/artworks/1'] },
+              { 引擎: 'Yandex', 相似度: '', 标题: 'AIBooru', 链接: ['https://aibooru.download/posts/61232?q=arm_up&utm_medium=organic&utm_source=yandexsmartcamera'] },
+              { 引擎: 'Google Lens', 相似度: '', 标题: '点开看（这个站要浏览器渲染，我抓不到内容）', 链接: ['https://www.google.com.hk/search?vsrid=abc&vsint=xyz'] },
+            ],
+          };
+        },
       });
       const res = await finder.findSource({ imageUrl: 'https://img.example.com/a.png' });
-      assert.ok(res.contextText.includes('https://www.google.com.hk/search?vsrid=abc'), '不能把 Google Lens 链接截丢');
+      assert.ok(!res.contextText.includes('vsrid='), '不应向模型输出 Google Lens 超长跳转链接');
+      assert.ok(res.contextText.includes('https://aibooru.download/posts/61232?q=arm_up'));
+      assert.ok(!res.contextText.includes('utm_source=yandexsmartcamera'));
 
       const wx = createWebExplorer(store, trace, {
         lookupImpl: async () => [{ address: '104.244.42.1', family: 4 }],

@@ -25,9 +25,27 @@ export function dataUrlToImageInput(dataUrl) {
   };
 }
 
+function cleanResultUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(s)) return '';
+  try {
+    const u = new URL(s);
+    for (const k of ['utm_source', 'utm_medium', 'utm_campaign']) u.searchParams.delete(k);
+    const out = u.toString();
+    return out.length <= 160 ? out : `${u.origin}${u.pathname}`;
+  } catch {
+    return s.length <= 160 ? s : '';
+  }
+}
+
+function isUnscrapedLensHit(r) {
+  const url = Array.isArray(r?.链接) ? String(r.链接[0] || '') : '';
+  return r?.引擎 === 'Google Lens' || /点开看|要浏览器渲染/.test(String(r?.标题 || '')) || /google\.com(?:\.hk)?\/search\?.*vsrid=/i.test(url);
+}
+
 function formatReport(report, formatFn) {
   if (typeof formatFn === 'function') return String(formatFn(report) || '').trim();
-  const hits = Array.isArray(report?.结果) ? report.结果 : [];
+  const hits = (Array.isArray(report?.结果) ? report.结果 : []).filter((r) => !isUnscrapedLensHit(r));
   if (!hits.length) {
     const errs = (report?.失败 || []).map((x) => `${x.引擎}:${x.原因}`).join('；');
     return `没查到明确来源。${errs ? `（失败引擎：${errs}）` : ''}`;
@@ -45,8 +63,8 @@ function formatReport(report, formatFn) {
       if (lines.length >= 6) break;
       const sim = r.相似度 ? ` ${r.相似度}` : '';
       const detail = r.详情 ? `（${r.详情}）` : '';
-      const url = Array.isArray(r.链接) && r.链接[0] ? ` ${r.链接[0]}` : '';
-      lines.push(`- [${r.引擎}${sim}] ${r.标题 || '未知标题'}${detail}${url}`);
+      const url = Array.isArray(r.链接) && r.链接[0] ? cleanResultUrl(r.链接[0]) : '';
+      lines.push(`- [${r.引擎}${sim}] ${r.标题 || '未知标题'}${detail}${url ? ` ${url}` : ''}`);
     }
   }
   return lines.join('\n');
@@ -86,7 +104,7 @@ export function createImageSourceFinder({
     const started = Date.now();
     try {
       const mod = await loadModule();
-      const opts = Array.isArray(only) && only.length ? { only } : {};
+      const opts = { only: Array.isArray(only) && only.length ? only : ['saucenao', 'iqdb', 'trace.moe', 'yandex'] };
       let timer;
       const report = await Promise.race([
         mod.找来源(input, opts),
@@ -100,9 +118,9 @@ export function createImageSourceFinder({
       const enginesFail = Array.isArray(report?.失败) ? report.失败 : [];
       const formatted = formatReport(report, formatFn);
       const contextText = [
-        '【本轮以图搜图“找来源”实测结果（请只依据下方命中条目、相似度与链接用人话回复；如果 Google Lens 等条目自带了结果页网址，务必把网址也一并发出来方便老爹直接点开，别只说抓不到内容却不给网址）】',
+        '【本轮以图搜图“找来源”实测结果（只依据下方实际命中的条目与网址用人话回复；没查到就直说没找到，不要贴超长搜索跳转链接，也不要啰嗦解释哪个引擎需要浏览器渲染）】',
         formatted,
-      ].join('\n').slice(0, 2000);
+      ].join('\n').slice(0, 1800);
 
       traceHub?.record({
         correlationId,
