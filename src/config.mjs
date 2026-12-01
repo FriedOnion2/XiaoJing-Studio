@@ -329,7 +329,7 @@ export function createDefaultConfig(dataDir) {
       pushBiliToBiliDm: true,
       pushToOwnerQQ: true,
       maxDailyQqPush: 5,
-      minPushIntervalMinutes: 90,
+      minPushIntervalMinutes: 120,
       autoReflectDaily: true,
       reflectHourStart: 22,
       quietHoursStart: 1,

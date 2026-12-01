@@ -48,6 +48,7 @@ export function detectKnowledgeGapFallback(replyText, userText) {
   const user = String(userText || '').trim();
   if (!reply || !user || reply.length > 260) return null;
   if (!KNOWLEDGE_GAP_RE.test(reply)) return null;
+  if (/(?:看不到|没看到|没收到)[^。！？\n]{0,16}(?:图|头像|截图)|图没送到|截个图发出来/.test(reply)) return null;
   const cleanUser = user
     .replace(/@\d{5,15}/g, ' ')
     .replace(/@\S+/g, ' ')
@@ -55,6 +56,7 @@ export function detectKnowledgeGapFallback(replyText, userText) {
     .replace(/\s+/g, ' ')
     .trim();
   if (cleanUser.length < 4 || PURE_GREETING_RE.test(cleanUser)) return null;
+  if (/^(?:评价一下|点评一下|看看)?(?:你(?:刚)?换的)?(?:新头像|头像|这张图|刚才那张图|截图)|(?:我的|你的)(?:新)?头像/.test(cleanUser)) return null;
   return { kind: 'web_search', query: cleanUser.slice(0, 100), fallback: true };
 }
 

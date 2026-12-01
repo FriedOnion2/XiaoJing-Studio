@@ -189,16 +189,7 @@ export function createQqOneBotService({
     const corrId = traceHub.newCorrelationId('qq');
     const plainText = extractPlainTextFromOneBotMessage(event.message, event.raw_message);
     const imageRefs = extractImageRefsFromOneBotMessage(event.message, event.raw_message);
-    const imageUrls = imageRefs.urls;
     const hasAnyImage = imageRefs.urls.length > 0 || imageRefs.files.length > 0;
-
-    traceHub.record({
-      correlationId: corrId,
-      channel: 'qq',
-      stage: 'received',
-      summary: `收到${isGroup ? `群(${groupId})` : '私聊'}消息（${plainText.length}字）`,
-      meta: { convKey, senderId, messageType: event.message_type },
-    });
 
     // 1. 白名单检查（未配置白名单时：私聊默认只放行 ownerQQ，群聊默认拒绝以防误发）
     if (isGroup) {
@@ -219,13 +210,15 @@ export function createQqOneBotService({
       const policy = evaluateGroupReadPolicy(event, { requireMention: qq.groupRequireMention !== false });
       if (!policy.allow) {
         stats.filtered += 1;
-        traceHub.record({
-          correlationId: corrId,
-          channel: 'qq',
-          stage: 'filtered',
-          summary: policy.detail,
-          meta: { convKey, reason: policy.reason },
-        });
+        if (policy.reason !== 'group_missing_real_at_mention') {
+          traceHub.record({
+            correlationId: corrId,
+            channel: 'qq',
+            stage: 'filtered',
+            summary: policy.detail,
+            meta: { convKey, reason: policy.reason },
+          });
+        }
         return;
       }
     } else {
@@ -243,6 +236,14 @@ export function createQqOneBotService({
       }
       if (hasAnyImage) recentImages.set(convKey, { urls: imageRefs.urls, files: imageRefs.files, at: Date.now() });
     }
+
+    traceHub.record({
+      correlationId: corrId,
+      channel: 'qq',
+      stage: 'received',
+      summary: `收到${isGroup ? `群(${groupId})` : '私聊'}消息（${plainText.length}字）`,
+      meta: { convKey, senderId, messageType: event.message_type },
+    });
 
     if (!plainText && !hasAnyImage) return;
 
@@ -268,19 +269,27 @@ export function createQqOneBotService({
         meta: { convKey, mode: recalled.mode, count: recalled.items.length },
       });
 
-      // 2.4 QQ 图片视觉通道（支持当前消息图、OneBot 引用图、近期缓存图与 get_image 换取）
+      // 2.4 QQ 图片视觉通道与引用文本提取（支持当前消息图、OneBot 引用消息文本/图片、近期缓存图与 get_image 换取）
       const wantSource = Boolean(imageSourceFinder && hasImageSourceIntent(plainText));
       const wantLook = hasImageLookIntent(plainText);
       let effectiveRefs = { urls: [...imageRefs.urls], files: [...imageRefs.files] };
-      if (!effectiveRefs.urls.length && !effectiveRefs.files.length && Array.isArray(event.message)) {
+      let replyQuoteContext = '';
+      if (Array.isArray(event.message)) {
         const replySeg = event.message.find((s) => s?.type === 'reply' && s?.data?.id);
         if (replySeg) {
           try {
             const refMsg = await callOneBotHttp('get_msg', { message_id: Number(replySeg.data.id) || replySeg.data.id });
-            const refRefs = extractImageRefsFromOneBotMessage(refMsg?.message, refMsg?.raw_message);
-            if (refRefs.urls.length || refRefs.files.length) {
-              effectiveRefs = refRefs;
-              recentImages.set(convKey, { urls: refRefs.urls, files: refRefs.files, at: Date.now() });
+            const refText = extractPlainTextFromOneBotMessage(refMsg?.message, refMsg?.raw_message).replace(/\[图片\]/g, '').trim();
+            if (refText) {
+              const refWho = refMsg?.sender?.card || refMsg?.sender?.nickname || '';
+              replyQuoteContext = `【对方正在引用回复的一条消息${refWho ? `（来自 ${refWho}）` : ''}：${refText.slice(0, 180)}】`;
+            }
+            if (!effectiveRefs.urls.length && !effectiveRefs.files.length) {
+              const refRefs = extractImageRefsFromOneBotMessage(refMsg?.message, refMsg?.raw_message);
+              if (refRefs.urls.length || refRefs.files.length) {
+                effectiveRefs = refRefs;
+                recentImages.set(convKey, { urls: refRefs.urls, files: refRefs.files, at: Date.now() });
+              }
             }
           } catch {}
         }
@@ -343,7 +352,7 @@ export function createQqOneBotService({
         })
         : { text: '', info: null };
       const initialOnlineMerged = {
-        text: [imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
+        text: [replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
         info: online.info,
       };
 

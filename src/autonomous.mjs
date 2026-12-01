@@ -196,13 +196,50 @@ export function createAutonomousLoop({
     });
 
     const useLlm = withLlm === null ? Boolean(cfg.autonomous?.useLlmOnWake) : Boolean(withLlm);
+    const seenSnap = readBiliSeen();
+    const maxDaily = Math.max(1, Math.min(20, Number(cfg.autonomous?.maxDailyQqPush) || 5));
+    const minGapMs = Math.max(10, Number(cfg.autonomous?.minPushIntervalMinutes) || 120) * 60 * 1000;
+    const todayPushes = seenSnap.pushes.filter((p) => String(p.day || '') === local.today);
+    const lastPushMs = seenSnap.pushes.length ? Date.parse(seenSnap.pushes[seenSnap.pushes.length - 1].at || 0) : 0;
+    const pushThrottleReason = !forcePush && todayPushes.length >= maxDaily
+      ? `今日主动私信已达上限(${maxDaily})`
+      : (!forcePush && lastPushMs && (Date.now() - lastPushMs) < minGapMs ? '距上次主动私信间隔过短' : '');
+    const pushBlockedByQuota = Boolean(pushThrottleReason);
+
+    let biliDmBlock = '';
+    const newOwnerDmKeys = [];
+    const sharedBvids = [];
+    if (useLlm && !quietNow && biliExplorer?.fetchOwnerDmHistory) {
+      try {
+        const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 8 });
+        if (dmRes?.ok && Array.isArray(dmRes.messages) && dmRes.messages.length) {
+          const seenSetDm = new Set(seenSnap.seenDmKeys);
+          biliDmBlock = `【B站私信最近来往】\n${dmRes.messages.slice(-6).map((m) => `${m.fromOwner ? '老爹' : '小鲸'}: ${m.text}`).join('\n')}`;
+          for (const m of dmRes.messages) {
+            const key = m.msgKey || m.seqno || `${m.timestamp}:${m.text.slice(0, 24)}`;
+            if (m.fromOwner && key && !seenSetDm.has(key)) {
+              newOwnerDmKeys.push(key);
+              const bvidMatch = m.sharedBvid || m.text?.match(/BV[0-9A-Za-z]{10}/)?.[0] || '';
+              if (bvidMatch) sharedBvids.push(bvidMatch);
+              memoryLifecycle?.appendConversationTurn?.('direct', {
+                userContent: `（老爹在B站私信对我说）${m.text}`,
+                keepRecent: 16,
+                ownerChannel: 'bilibili_dm',
+              });
+            }
+          }
+        }
+      } catch {}
+    }
+
+    const skipOutboundBecauseThrottle = fromTimer && !forcePush && withBili === null && pushBlockedByQuota && newOwnerDmKeys.length === 0;
     const autoBrowseAllowed = cfg.autonomous?.autoBrowseOnWake !== false && cfg.explore?.enabled !== false;
     const autoBiliAllowed = cfg.autonomous?.autoBiliOnWake !== false && cfg.explore?.enabled !== false;
-    const isWebSpotlight = !quietNow && withBili === null && withBrowse === null && useLlm && autoBrowseAllowed && autoBiliAllowed && readBiliSeen().lastShareKind === 'bili';
+    const isWebSpotlight = !quietNow && !skipOutboundBecauseThrottle && withBili === null && withBrowse === null && useLlm && autoBrowseAllowed && autoBiliAllowed && seenSnap.lastShareKind === 'bili';
     const shouldBrowse = withBrowse !== null
       ? Boolean(withBrowse)
       : Boolean((fromTimer || isWebSpotlight) && autoBrowseAllowed);
-    let shouldBili = quietNow
+    let shouldBili = (quietNow || skipOutboundBecauseThrottle)
       ? false
       : (withBili !== null
         ? Boolean(withBili)
@@ -211,7 +248,8 @@ export function createAutonomousLoop({
     let browseResult = null;
     if (shouldBrowse && interestLoop?.runCuriosityCycle) {
       try {
-        browseResult = await interestLoop.runCuriosityCycle({ useLlm, saveToMemory: true });
+        const useBrowseLlm = Boolean(useLlm && !quietNow && !skipOutboundBecauseThrottle);
+        browseResult = await interestLoop.runCuriosityCycle({ useLlm: useBrowseLlm, saveToMemory: true });
         if (browseResult?.ok) {
           traceHub.record({
             correlationId: corrId,
@@ -250,15 +288,26 @@ export function createAutonomousLoop({
         result.consolidation = await memoryLifecycle.consolidateStaging({ useLlm: useMemLlm });
       }
       const reflectHour = Number(cfg.autonomous?.reflectHourStart ?? 22);
-      if ((fromTimer || forceReflect) && selfEvolution?.runCognitiveReflection && cfg.autonomous?.autoReflectDaily !== false && (forceReflect || shHour >= reflectHour)) {
+      if ((fromTimer || forceReflect) && selfEvolution?.runCognitiveReflection && cfg.autonomous?.autoReflectDaily !== false) {
         const curSeen = readBiliSeen();
-        if (forceReflect || curSeen.lastReflectDay !== local.today) {
+        const yesterdayStr = new Date(Date.now() - 24 * 3_600_000).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+        let reflectTargetDay = '';
+        if (forceReflect) {
+          reflectTargetDay = local.today;
+        } else if (shHour >= reflectHour && curSeen.lastReflectDay !== local.today) {
+          reflectTargetDay = local.today;
+        } else if (shHour < reflectHour && curSeen.lastReflectDay && curSeen.lastReflectDay < yesterdayStr) {
+          reflectTargetDay = yesterdayStr;
+        }
+        if (reflectTargetDay) {
           try {
             result.reflection = await selfEvolution.runCognitiveReflection({
-              useLlm,
-              focus: '每日夜间复盘：对话偏好、错漏教训与新兴趣沉淀',
+              useLlm: useLlm || Boolean(cfg.autonomous?.useLlmOnWake),
+              focus: reflectTargetDay === yesterdayStr
+                ? `错峰补跑昨日（${yesterdayStr}）复盘：对话偏好、错漏教训与新兴趣沉淀`
+                : '每日夜间复盘：对话偏好、错漏教训与新兴趣沉淀',
             });
-            curSeen.lastReflectDay = local.today;
+            curSeen.lastReflectDay = reflectTargetDay;
             writeBiliSeen(curSeen);
           } catch (err) {
             traceHub.record({
@@ -311,30 +360,19 @@ export function createAutonomousLoop({
       });
     }
 
-    let biliDmBlock = '';
-    const newOwnerDmKeys = [];
-    const sharedBvids = [];
-    if (biliExplorer?.fetchOwnerDmHistory) {
-      try {
-        const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 8 });
-        if (dmRes?.ok && Array.isArray(dmRes.messages) && dmRes.messages.length) {
-          const seenSetDm = new Set(readBiliSeen().seenDmKeys);
-          biliDmBlock = `【B站私信最近来往】\n${dmRes.messages.slice(-6).map((m) => `${m.fromOwner ? '老爹' : '小鲸'}: ${m.text}`).join('\n')}`;
-          for (const m of dmRes.messages) {
-            const key = m.msgKey || m.seqno || `${m.timestamp}:${m.text.slice(0, 24)}`;
-            if (m.fromOwner && key && !seenSetDm.has(key)) {
-              newOwnerDmKeys.push(key);
-              const bvidMatch = m.sharedBvid || m.text?.match(/BV[0-9A-Za-z]{10}/)?.[0] || '';
-              if (bvidMatch) sharedBvids.push(bvidMatch);
-              memoryLifecycle?.appendConversationTurn?.('direct', {
-                userContent: `（老爹在B站私信对我说）${m.text}`,
-                keepRecent: 16,
-                ownerChannel: 'bilibili_dm',
-              });
-            }
-          }
-        }
-      } catch {}
+    if (skipOutboundBecauseThrottle) {
+      traceHub.record({
+        correlationId: corrId,
+        channel: 'autonomous',
+        stage: 'info',
+        summary: `外发前节流跳过：${pushThrottleReason}，本轮仅保留只读探索与记忆整理`,
+      });
+      return finishWake({
+        at: lastWakeAt,
+        mode: 'push_throttled_lightweight',
+        skipReason: pushThrottleReason,
+        browse: browseResult?.ok ? { topic: browseResult.topic, title: browseResult.picked?.title, url: browseResult.picked?.url } : null,
+      });
     }
 
     if (!biliVideos.length && sharedBvids.length && biliExplorer?.fetchVideoRichContext) {
@@ -437,7 +475,7 @@ export function createAutonomousLoop({
     if (!wantsSilence && (canSendBiliDm || canSendQq)) {
       const todayKey = local.today;
       const maxDaily = Math.max(1, Math.min(20, Number(cfg.autonomous?.maxDailyQqPush) || 5));
-      const minGapMs = Math.max(10, Number(cfg.autonomous?.minPushIntervalMinutes) || 90) * 60 * 1000;
+      const minGapMs = Math.max(10, Number(cfg.autonomous?.minPushIntervalMinutes) || 120) * 60 * 1000;
       const todayPushes = seenState.pushes.filter((p) => String(p.day || '') === todayKey);
       const lastPushMs = seenState.pushes.length ? Date.parse(seenState.pushes[seenState.pushes.length - 1].at || 0) : 0;
       if (!forcePush && todayPushes.length >= maxDaily) {

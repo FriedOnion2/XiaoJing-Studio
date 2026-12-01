@@ -26,6 +26,7 @@ import { createExploreCache } from '../src/explore-cache.mjs';
 import { createImageSourceFinder, dataUrlToImageInput, hasImageSourceIntent } from '../src/image-source.mjs';
 import { createQqOneBotService } from '../src/qq-onebot.mjs';
 import { createWebExplorer } from '../src/web-explore.mjs';
+import { detectKnowledgeGapFallback } from '../src/proactive-search.mjs';
 import { EventEmitter } from 'node:events';
 
 function makeIsoStore(dir) {
@@ -913,6 +914,88 @@ export async function registerExternalApiTests(test) {
       });
       assert.ok(visSeenUrls.includes('https://img.example.com/avatar1.png'));
       assert.ok(visSeenUrls.includes('https://img.example.com/quoted.png'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test('overnight-5-opts: 付费墙过滤 + 利息图谱修剪 + 伪盲区跳过 + 群非at静默 + 引用文本 + 推送前节流与跨夜补复盘', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-opt5-'));
+    try {
+      assert.equal(detectKnowledgeGapFallback('我这边看不到自己头像长啥样', '评价一下你换的新头像'), null);
+      assert.equal(detectKnowledgeGapFallback('不清楚你发了什么图', '看看你的新头像'), null);
+
+      const store = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const interest = createInterestLoop({
+        configStore: store,
+        traceHub: trace,
+        exploreCache: createExploreCache(tmp),
+        memoryEngine: { addMemory: async () => {} },
+        webExplorer: {
+          search: async () => ({ ok: true, results: [{ url: 'https://pay.local/1', title: '付费墙' }, { url: 'https://free.local/2', title: '免费好文' }] }),
+          readPage: async ({ url }) => (String(url).includes('/1')
+            ? { ok: true, url, text: '本文本月赠阅次数已用完，请订阅会员查看全文。'.repeat(6), title: '付费墙' }
+            : { ok: true, url, text: '这是一篇完全开放阅读的深度技术文章。'.repeat(12), title: '免费好文' }),
+        },
+      });
+      const seedDone = Array.from({ length: 38 }, (_, i) => ({
+        id: `t-old-${i}`, topic: `旧主题-${i}`, sourceHint: 'web', priority: 10, status: 'done',
+        lastExploredAt: new Date(Date.now() - i * 60000).toISOString(), cardSummary: '',
+      }));
+      fs.writeFileSync(path.join(tmp, 'interest-graph.json'), JSON.stringify({ topics: seedDone }, null, 2));
+      interest.addTopic({ topic: '测试付费墙绕过', sourceHint: 'web', priority: 99 });
+      const cyc = await interest.runCuriosityCycle({ useLlm: false, saveToMemory: false });
+      assert.equal(cyc.picked.url, 'https://free.local/2');
+      assert.ok(interest.loadGraph().topics.length <= 35);
+
+      store.save({ qq: { enabled: true, ownerQQ: '2000', allowedGroups: ['856688211'], groupRequireMention: true } });
+      const persona = createPersonaEngine(store);
+      const mem = createMemoryEngine(store, trace);
+      let sawQuoteText = false;
+      const qq = createQqOneBotService({
+        configStore: store, personaEngine: persona, memoryEngine: mem, traceHub: trace,
+        llmEngine: {
+          chat: async ({ system }) => {
+            if (String(system || '').includes('原群友说的一段话')) sawQuoteText = true;
+            return { text: '行，看到了', model: 'mock' };
+          },
+        },
+        fetchImpl: async (u) => {
+          if (String(u).includes('get_msg')) {
+            return Response.json({ status: 'ok', retcode: 0, data: { sender: { card: '张三' }, message: [{ type: 'text', data: { text: '原群友说的一段话' } }] } });
+          }
+          return Response.json({ status: 'ok', retcode: 0, data: {} });
+        },
+      });
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999,
+        message: [{ type: 'text', data: { text: '普通水群不at' } }],
+      });
+      assert.equal(trace.list({ channel: 'qq' }).length, 0);
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999,
+        message: [{ type: 'reply', data: { id: 777 } }, { type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: ' 真的假的' } }],
+      });
+      assert.equal(sawQuoteText, true);
+
+      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+      fs.writeFileSync(path.join(tmp, 'autonomous-bili-seen.json'), JSON.stringify({
+        seenBvids: [], pushes: [{ at: new Date().toISOString(), day: today, channel: 'bilibili_dm', bvid: 'BV1' }],
+        seenDmKeys: [], lastReflectDay: '2000-01-01', lastShareKind: 'bili',
+      }));
+      store.save({ autonomous: { useLlmOnWake: true, maxDailyQqPush: 1, quietHoursStart: 2, quietHoursEnd: 2, reflectHourStart: 24, autoReflectDaily: true } });
+      let llmAutoCalls = 0;
+      let reflected = 0;
+      const loop = createAutonomousLoop({
+        configStore: store, personaEngine: persona, memoryEngine: mem, traceHub: trace,
+        llmEngine: { chat: async () => { llmAutoCalls += 1; return { model: 'm', text: 'x' }; } },
+        selfEvolution: { runCognitiveReflection: async () => { reflected += 1; return { ok: true }; } },
+      });
+      const wakeRes = await loop.runWakeOnce({ fromTimer: true, withBrowse: false });
+      assert.equal(wakeRes.mode, 'push_throttled_lightweight');
+      assert.equal(llmAutoCalls, 0);
+      assert.equal(reflected, 1);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

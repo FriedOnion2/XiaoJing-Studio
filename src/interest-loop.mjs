@@ -135,8 +135,19 @@ export function createInterestLoop({
   }
 
   function saveGraph(next) {
-    atomicWriteFile(graphFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-    return next;
+    const rawTopics = Array.isArray(next?.topics) ? next.topics : [];
+    let prunedTopics = rawTopics;
+    if (rawTopics.length > 35) {
+      const active = rawTopics.filter((t) => t.status !== 'done' || ['t-ocean', 't-ai-mem', 't-anime'].includes(t.id));
+      const done = rawTopics
+        .filter((t) => t.status === 'done' && !['t-ocean', 't-ai-mem', 't-anime'].includes(t.id))
+        .sort((a, b) => Date.parse(b.lastExploredAt || 0) - Date.parse(a.lastExploredAt || 0))
+        .slice(0, 24);
+      prunedTopics = [...active, ...done];
+    }
+    const cleanNext = prunedTopics === rawTopics ? next : { ...next, topics: prunedTopics };
+    atomicWriteFile(graphFile, `${JSON.stringify(cleanNext, null, 2)}\n`, { mode: 0o600 });
+    return cleanNext;
   }
 
   function addTopic({ topic, sourceHint = 'auto', priority = 70 }) {
@@ -321,7 +332,7 @@ export function createInterestLoop({
     const looksBlockedOrThin = (txt) => {
       const s = String(txt || '').trim();
       if (s.length < 180) return true;
-      return s.length < 700 && /正在验证|验证成功，等待响应|verify you are human|just a moment|attention required|cf-chl|请开启\s*javascript/i.test(s);
+      return s.length < 900 && /正在验证|验证成功，等待响应|verify you are human|just a moment|attention required|cf-chl|请开启\s*javascript|本月赠阅|免费额度已用完|剩余内容[^。\n]{0,16}订阅|开通会员|登录(?:后)?查看(?:全部|全文)|subscribe to (?:read|continue)|subscribers only|paywall|sign in to read/i.test(s);
     };
 
     // 2. 精读候选（第 1 条若撞安全验证/正文过短则自动顺延第 2/3 条）并走 Spill-to-Disk 落盘
