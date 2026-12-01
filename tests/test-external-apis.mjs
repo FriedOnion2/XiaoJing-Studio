@@ -25,6 +25,7 @@ import { createInterestLoop } from '../src/interest-loop.mjs';
 import { createExploreCache } from '../src/explore-cache.mjs';
 import { createImageSourceFinder, dataUrlToImageInput, hasImageSourceIntent } from '../src/image-source.mjs';
 import { createQqOneBotService } from '../src/qq-onebot.mjs';
+import { EventEmitter } from 'node:events';
 
 function makeIsoStore(dir) {
   const store = createConfigStore({ dataDir: dir });
@@ -554,6 +555,46 @@ export async function registerExternalApiTests(test) {
       assert.equal(sawSourceInSystem, true);
       assert.equal(sentMsgs.length, 1);
       assert.ok(sentMsgs[0].message.includes('利兹与青鸟'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('llm-429-fallback: 主通道触发429时自动跨模型家族切备选并在冷却期内零延迟直连', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-429fb-'));
+    try {
+      const store = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const ledger = createBudgetLedger(store);
+      const calls = [];
+      const mockSpawn = (_bin, args) => {
+        const mIdx = args.indexOf('--model');
+        const model = mIdx >= 0 ? args[mIdx + 1] : '';
+        calls.push(model);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.stdin = { write: () => {}, end: () => {} };
+        child.kill = () => {};
+        setImmediate(() => {
+          if (/^gemini-4-/i.test(model)) {
+            child.stderr.emit('data', Buffer.from('error: Individual quota reached. RESOURCE_EXHAUSTED (code 429)'));
+            child.emit('close', 3);
+          } else {
+            child.stdout.emit('data', Buffer.from('备选通道正常回答'));
+            child.emit('close', 0);
+          }
+        });
+        return child;
+      };
+      const llm = createLlmEngine(store, trace, ledger, { spawnImpl: mockSpawn });
+      const r1 = await llm.chat({ channel: 'qq', role: 'chat', system: 'sys', messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(r1.model, 'claude-sonnet-5-5-low');
+      assert.equal(r1.text, '备选通道正常回答');
+      assert.deepEqual(calls, ['gemini-4-hydrogen-low', 'claude-sonnet-5-5-low']);
+
+      calls.length = 0;
+      const r2 = await llm.chat({ channel: 'qq', role: 'chat', system: 'sys', messages: [{ role: 'user', content: 'hi2' }] });
+      assert.equal(r2.model, 'claude-sonnet-5-5-low');
+      assert.deepEqual(calls, ['claude-sonnet-5-5-low'], '冷却期内应直接跳过429家族');
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 }

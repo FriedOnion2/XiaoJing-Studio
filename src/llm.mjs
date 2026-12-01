@@ -130,10 +130,63 @@ export function createBudgetLedger(configStore) {
 }
 
 export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl = globalThis.fetch, spawnImpl = null } = {}) {
+  const cooldownUntil = new Map(); // id or familyKey -> expiry timestamp (ms)
+  const COOLDOWN_MS = 3 * 60 * 1000;
+
   function resolveProvider(providerId = '', role = 'chat') {
     const cfg = configStore.load();
     const resolved = resolveRoleTarget(configStore, role, { overrideProviderId: providerId });
     return { provider: resolved.provider, apiKey: resolved.apiKey, mode: resolved.mode, llmCfg: cfg.llm || {} };
+  }
+
+  function modelFamilyKey(provider) {
+    const m = String(provider?.model || '').toLowerCase();
+    if (!isAgyCliProvider(provider)) return `ext:${provider?.id || m}`;
+    if (/^gemini-4-/.test(m)) return 'agy:gemini-4';
+    if (/^claude-/.test(m)) return 'agy:claude';
+    return `agy:${m}`;
+  }
+
+  function isQuotaOrRateLimitError(err) {
+    if (!err || err.code === 'BUDGET_BLOCKED') return false;
+    if (err.diagnostics?.httpStatus === 429) return true;
+    const msg = String(err.message || err);
+    return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection/i.test(msg);
+  }
+
+  function isInCooldown(provider, now = Date.now()) {
+    const pExp = cooldownUntil.get(provider?.id) || 0;
+    const fExp = cooldownUntil.get(modelFamilyKey(provider)) || 0;
+    return now < pExp || now < fExp;
+  }
+
+  function markCooldown(provider, err) {
+    const until = Date.now() + COOLDOWN_MS;
+    if (provider?.id) cooldownUntil.set(provider.id, until);
+    const msg = String(err?.message || '');
+    if (/Individual quota reached|RESOURCE_EXHAUSTED/i.test(msg)) {
+      cooldownUntil.set(modelFamilyKey(provider), until);
+    }
+  }
+
+  function buildFallbackCandidates(cfg, primary, role, now = Date.now()) {
+    const wantDeep = role === 'thinking' || role === 'evolution';
+    const primaryFamily = modelFamilyKey(primary);
+    const all = (cfg.llm?.providers || [])
+      .filter((p) => p && p.id !== primary.id)
+      .map((p) => {
+        const isAgy = isAgyCliProvider(p);
+        const key = isAgy ? '' : configStore.getSecret(`provider:${p.id}`, p.apiKeyEnv || '');
+        if (!isAgy && !key) return null; // 跳过未配置密钥的外部接口，避免无效报错
+        const fam = modelFamilyKey(p);
+        const m = String(p.model || '').toLowerCase();
+        const tierMatch = wantDeep ? /(?:medium|high|xhigh)/.test(m) : /(?:low|medium)/.test(m);
+        const score = (fam !== primaryFamily ? 20 : 0) + (!isInCooldown(p, now) ? 10 : 0) + (tierMatch ? 4 : 0) + (isAgy ? 2 : 1);
+        return { provider: { ...p, protocol: normalizeProtocol(p.protocol || p.transport, p.baseURL) }, apiKey: key, score };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.score - a.score);
+    return all.slice(0, 3);
   }
 
   function estimateCost(provider, promptTokens, completionTokens) {
@@ -207,7 +260,74 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
       throw err;
     }
 
-    const { provider, apiKey, llmCfg } = resolveProvider(providerId, role);
+    const primaryResolved = resolveProvider(providerId, role);
+    const cfg = configStore.load();
+    const { llmCfg } = primaryResolved;
+    const now = Date.now();
+    const fallbacks = buildFallbackCandidates(cfg, primaryResolved.provider, role, now);
+    // 若未强制指定具体通道，且主通道/同家族正处于 429 冷却期、同时存在健康备选，优先直切备选省去 15s 空等
+    const queue = (!providerId && isInCooldown(primaryResolved.provider, now) && fallbacks.some((f) => !isInCooldown(f.provider, now)))
+      ? [...fallbacks.filter((f) => !isInCooldown(f.provider, now)), primaryResolved]
+      : [primaryResolved, ...fallbacks];
+
+    let emitted = false;
+    const trackDelta = stream && typeof onDelta === 'function'
+      ? (d) => { if (d) { emitted = true; onDelta(d); } }
+      : onDelta;
+
+    let lastErr = null;
+    for (let idx = 0; idx < queue.length; idx += 1) {
+      const target = queue[idx];
+      try {
+        return await executeSingleProvider({
+          provider: target.provider,
+          apiKey: target.apiKey,
+          llmCfg,
+          channel,
+          role,
+          system,
+          messages,
+          temperature,
+          maxTokens,
+          stream,
+          onDelta: trackDelta,
+          correlationId,
+          signal,
+        });
+      } catch (err) {
+        lastErr = err;
+        const canRetry = !emitted && idx < queue.length - 1 && isQuotaOrRateLimitError(err);
+        if (!canRetry) throw err;
+        markCooldown(target.provider, err);
+        const next = queue[idx + 1].provider;
+        traceHub.record({
+          correlationId,
+          channel,
+          stage: 'info',
+          level: 'warn',
+          summary: `通道 ${target.provider.model} 触发 429/限额，自动切换备选：${next.model}`,
+          meta: { failedId: target.provider.id, nextId: next.id },
+        });
+      }
+    }
+    throw lastErr;
+  }
+
+  async function executeSingleProvider({
+    provider,
+    apiKey,
+    llmCfg,
+    channel,
+    role,
+    system,
+    messages,
+    temperature,
+    maxTokens,
+    stream,
+    onDelta,
+    correlationId,
+    signal,
+  }) {
     const timeoutMs = Math.max(5000, Number(provider.timeoutMs ?? llmCfg.timeoutMs) || 90000);
     const protocol = normalizeProtocol(provider.protocol || provider.transport, provider.baseURL);
 
