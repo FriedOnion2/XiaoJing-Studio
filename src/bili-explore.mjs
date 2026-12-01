@@ -146,7 +146,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     };
   }
 
-  /** 深度看视频：封面图 + 官方进度条多帧画面雪碧图（覆盖整段视频） + 高赞热评 + 3.8 视觉理解 */
+  /** 深度看视频：封面图 + 官方进度条多帧画面雪碧图（覆盖整段视频） + 高赞热评 + 视觉理解 */
   async function fetchVideoRichContext(bvidInput, { visionEngine = null, channel = 'system', correlationId = '' } = {}) {
     const base = await fetchVideoDetail(bvidInput);
     const v = base.video;

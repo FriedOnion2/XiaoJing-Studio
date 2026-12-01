@@ -133,7 +133,7 @@ export function resolveRoleTarget(configStore, role = 'chat', { overrideProvider
       const p = pid ? findProvider(cfg, pid) : null;
       if (p) return { ...resolveChatDefault(configStore, cfg, p.id), mode: 'provider' };
     }
-    const agyModel = isFb ? String(v.fallbackModel || 'gemini-4-hydrogen-low').trim() : String(v.model || 'gemini-3.8-flash-low').trim();
+    const agyModel = isFb ? String(v.fallbackModel || 'claude-sonnet-5-5-low').trim() : String(v.model || 'gemini-4-hydrogen-low').trim();
     return {
       mode: 'agy-cli',
       provider: { id: `agy:${agyModel}`, name: `Antigravity Vision (${agyModel})`, transport: 'agy-cli', protocol: 'agy-cli', baseURL: 'agy-cli://local', model: agyModel, supportsVision: true },

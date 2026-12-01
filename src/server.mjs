@@ -53,7 +53,14 @@ const MIME_TYPES = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.wav': 'audio/wav',
+  '.mp4': 'video/mp4',
 };
+const STATIC_UI_FILES = new Set([
+  '/', '/index.html', '/styles.css', '/app.js', '/capabilities.js', '/evolution.js', '/verify.js',
+  '/xiaojing.png', '/xiaojing.ico', '/favicon.ico',
+  '/character/idle.png', '/character/idle2.png', '/character/speaking.png',
+  '/character/sleepy.png', '/character/pushback.png', '/character/idle-loop.mp4',
+]);
 
 function isLoopbackOrigin(origin) {
   if (!origin) return true;
@@ -281,7 +288,7 @@ export function createXiaoJingApp({
     const pathname = urlObj.pathname;
 
     // 静态前端资源（首页安全注入本机回环令牌，仅限 127.0.0.1）
-    if (req.method === 'GET' && ['/', '/index.html', '/styles.css', '/app.js', '/capabilities.js', '/evolution.js', '/verify.js', '/xiaojing.png', '/xiaojing.ico', '/favicon.ico'].includes(pathname)) {
+    if (req.method === 'GET' && STATIC_UI_FILES.has(pathname)) {
       const rel = pathname === '/' ? 'index.html' : pathname === '/favicon.ico' ? 'xiaojing.ico' : pathname.slice(1);
       const file = path.join(UI_DIR, rel);
       if (!fs.existsSync(file)) {
@@ -290,9 +297,10 @@ export function createXiaoJingApp({
         return;
       }
       const ext = path.extname(file);
-      if (ext === '.png' || ext === '.ico') {
-        res.writeHead(200, { 'content-type': MIME_TYPES[ext], 'cache-control': 'public, max-age=3600' });
-        res.end(fs.readFileSync(file));
+      if (ext === '.png' || ext === '.ico' || ext === '.mp4') {
+        const buf = fs.readFileSync(file);
+        res.writeHead(200, { 'content-type': MIME_TYPES[ext], 'content-length': buf.length, 'cache-control': 'public, max-age=3600' });
+        res.end(buf);
         return;
       }
       let body = fs.readFileSync(file, 'utf8');

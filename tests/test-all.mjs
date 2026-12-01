@@ -1045,7 +1045,7 @@ await test('human-verify: 汇总待验证清单、弹出专属档案浏览器、
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
-await test('vision: 专用 3.8 识图（失败自动降级4）、QQ提图、B站多帧雪碧图+热评与网页主图提取', async () => {
+await test('vision: 默认氢识图（失败自动降级备选）、QQ提图、B站多帧雪碧图+热评与网页主图提取', async () => {
   const tmp = makeTempDir();
   try {
     // 1) QQ 图片提取与网页主图提取（过滤 icon/svg）
@@ -1062,7 +1062,7 @@ await test('vision: 专用 3.8 识图（失败自动降级4）、QQ提图、B站
     );
     assert.deepEqual(htmlImgs, ['https://img.example.org/cover.jpg', 'https://example.org/photo.png']);
 
-    // 2) Vision 引擎优先调用 gemini-3.8-flash-low，失败自动降级 gemini-4-hydrogen-low
+    // 2) Vision 引擎优先调用 gemini-4-hydrogen-low，失败自动降级 claude-sonnet-5-5-low
     const cfg = testConfig(tmp);
     const traceHub = createTraceHub({ dataDir: tmp });
     const triedModels = [];
@@ -1076,7 +1076,7 @@ await test('vision: 专用 3.8 识图（失败自动降级4）、QQ提图、B站
       child.stderr = new EventEmitter();
       child.kill = () => {};
       setImmediate(() => {
-        if (failFirst && model === 'gemini-3.8-flash-low') {
+        if (failFirst && model === 'gemini-4-hydrogen-low') {
           failFirst = false;
           child.stderr.emit('data', Buffer.from('empty conversation id'));
           child.emit('close', 1);
@@ -1091,14 +1091,14 @@ await test('vision: 专用 3.8 识图（失败自动降级4）、QQ提图、B站
     const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
     const rFallback = await vis.describeImages({ dataUrls: [tinyPng] });
     assert.equal(rFallback.ok, true);
-    assert.deepEqual(triedModels, ['gemini-3.8-flash-low', 'gemini-4-hydrogen-low']);
+    assert.deepEqual(triedModels, ['gemini-4-hydrogen-low', 'claude-sonnet-5-5-low']);
     assert.ok(rFallback.description.includes('发光的小鲸鱼'));
 
-    const r38 = await vis.describeImages({ dataUrls: [tinyPng] });
-    assert.equal(r38.ok, true);
-    assert.equal(r38.model, 'gemini-3.8-flash-low');
+    const rHyd = await vis.describeImages({ dataUrls: [tinyPng] });
+    assert.equal(rHyd.ok, true);
+    assert.equal(rHyd.model, 'gemini-4-hydrogen-low');
 
-    // 3) B 站深度看视频：拉取封面 + videoshot 雪碧图 + 热评，并交由 3.8 视觉理解
+    // 3) B 站深度看视频：拉取封面 + videoshot 雪碧图 + 热评，并交由氢视觉理解
     const seenUrls = [];
     const biliFetch = async (url) => {
       const u = String(url);
@@ -1112,7 +1112,7 @@ await test('vision: 专用 3.8 识图（失败自动降级4）、QQ提图、B站
       visionEngine: {
         describeImages: async ({ urls }) => {
           seenUrls.push(...urls);
-          return { ok: true, model: 'gemini-3.8-flash-low', count: urls.length, description: '开头展示航拍蓝海，中段蓝鲸跃出水面，结尾出现深海字幕。' };
+          return { ok: true, model: 'gemini-4-hydrogen-low', count: urls.length, description: '开头展示航拍蓝海，中段蓝鲸跃出水面，结尾出现深海字幕。' };
         },
       },
     });

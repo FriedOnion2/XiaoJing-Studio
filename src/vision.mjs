@@ -2,8 +2,8 @@
  * 专用多模态视觉通道（Vision Sidecar，零外部依赖）。
  *
  * 架构分工：
- *   - 单纯看图 / 看 B 站多帧画面拼图 / 看网页配图 → 默认走 `gemini-3.8-flash-low`（省 4 代配额）；
- *   - 若 3.8 偶发通道波动，自动无缝降级到 `gemini-4-hydrogen-low` 兜底；
+ *   - 单纯看图 / 看 B 站多帧画面拼图 / 看网页配图 → 默认走 `gemini-4-hydrogen-low`；
+ *   - 若主识图通道波动或限流，自动无缝降级到 `claude-sonnet-5-5-low` 兜底；
  *   - 绝不触碰工作区源码：每轮图片独立暂存到系统临时沙盒目录，读完立即彻底销毁。
  */
 import { spawn } from 'node:child_process';

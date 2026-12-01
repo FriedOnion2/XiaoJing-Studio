@@ -244,7 +244,7 @@ export function createQqOneBotService({
         meta: { convKey, mode: recalled.mode, count: recalled.items.length },
       });
 
-      // 2.4 QQ 图片视觉通道（单纯看图走 gemini-3.8-flash-low，思考与回复仍走 4 代）
+      // 2.4 QQ 图片视觉通道（默认走 gemini-4-hydrogen-low，失败自动降级备选识图）
       let imageContext = '';
       if (imageUrls.length > 0 && visionEngine && cfg.vision?.enabled !== false && cfg.vision?.enableInQq !== false) {
         const vis = await visionEngine.describeImages({

@@ -117,8 +117,8 @@ export function importCapabilityConfig(configStore, { role, rawText = '', payloa
 export function resetCapabilityConfig(configStore, role) {
   if (!VALID_ROLES.has(role)) throw new Error(`不支持的能力槽位：${role}`);
   const patches = {
-    vision: { vision: { mode: 'agy-cli', baseURL: '', model: 'gemini-3.8-flash-low' } },
-    vision_fallback: { vision: { fallbackMode: 'agy-cli', fallbackBaseURL: '', fallbackModel: 'gemini-4-hydrogen-low' } },
+    vision: { vision: { mode: 'agy-cli', baseURL: '', model: 'gemini-4-hydrogen-low' } },
+    vision_fallback: { vision: { fallbackMode: 'agy-cli', fallbackBaseURL: '', fallbackModel: 'claude-sonnet-5-5-low' } },
     thinking: { thinking: { mode: 'inherit', baseURL: '', model: '', reasoningEffort: '', thinkingBudget: 0 } },
     evolution: { evolution: { mode: 'provider', providerId: 'antigravity-hydrogen-xhigh', model: 'gemini-4-hydrogen-xhigh', baseURL: '' } },
     memory_llm: { memory: { llm: { mode: 'inherit', baseURL: '', model: '' } } },

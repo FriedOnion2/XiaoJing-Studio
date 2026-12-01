@@ -644,4 +644,26 @@ export async function registerExternalApiTests(test) {
       assert.ok(page.images.includes('https://pbs.twimg.com/media/abc.jpg'));
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
+
+  await test('stage-assets & autonomous-24h: 立绘静态资源可服务且全天时段日志文案正确', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-stage-'));
+    const app = createXiaoJingApp({ dataDir: tmp });
+    try {
+      const store = app.configStore;
+      store.save({ autonomous: { enabled: false, activeHoursStart: 0, activeHoursEnd: 0, intervalMinutes: 60 } });
+      app.autonomousLoop.start();
+      const events = app.traceHub.list({ channel: 'autonomous' });
+      assert.ok(events.some((e) => String(e.summary).includes('全天 24 小时')));
+      const info = await app.listen(0, '127.0.0.1');
+      const pngRes = await fetch(`${info.url}/character/idle.png`);
+      assert.equal(pngRes.status, 200);
+      assert.equal(pngRes.headers.get('content-type'), 'image/png');
+      const mp4Res = await fetch(`${info.url}/character/idle-loop.mp4`);
+      assert.equal(mp4Res.status, 200);
+      assert.equal(mp4Res.headers.get('content-type'), 'video/mp4');
+    } finally {
+      await app.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 }

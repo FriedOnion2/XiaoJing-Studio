@@ -481,10 +481,15 @@ export function createAutonomousLoop({
         });
       }
     }, mins * 60 * 1000);
+    const startH = Number(cfg.autonomous?.activeHoursStart ?? 9);
+    const endH = Number(cfg.autonomous?.activeHoursEnd ?? 23);
+    const windowDesc = (((startH % 24) + 24) % 24) === (((endH % 24) + 24) % 24)
+      ? '全天 24 小时'
+      : `本地活跃时段 ${startH}:00–${endH}:59`;
     traceHub.record({
       channel: 'autonomous',
       stage: 'info',
-      summary: `独立自主定时循环已启动（每 ${mins} 分钟 · 本地活跃时段 ${cfg.autonomous?.activeHoursStart ?? 9}:00–${cfg.autonomous?.activeHoursEnd ?? 23}:59）`,
+      summary: `独立自主定时循环已启动（每 ${mins} 分钟 · ${windowDesc}）`,
     });
     return status();
   }

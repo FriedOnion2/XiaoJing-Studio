@@ -25,7 +25,36 @@
     traces: [],
     toastTimer: null,
     lastExplore: null,
+    stagePose: 'idle',
+    stageMotion: false,
+    stagePoseTimer: null,
   };
+
+  const STAGE_IMAGES = {
+    idle: '/character/idle.png',
+    thinking: '/character/idle2.png',
+    speaking: '/character/speaking.png',
+    sleepy: '/character/sleepy.png',
+    pushback: '/character/pushback.png',
+  };
+  const STAGE_LABELS = { idle: '待机', thinking: '在想…', speaking: '说话中', sleepy: '犯困', pushback: '顶回去' };
+
+  function setStagePose(pose, label = STAGE_LABELS[pose] || '待机') {
+    if (state.stagePoseTimer) { clearTimeout(state.stagePoseTimer); state.stagePoseTimer = null; }
+    state.stagePose = pose;
+    const img = $('stagePortrait');
+    const frame = $('stageFrame');
+    const badge = $('stageStateBadge');
+    if (img) img.src = STAGE_IMAGES[pose] || STAGE_IMAGES.idle;
+    if (frame) frame.dataset.mood = pose === 'thinking' ? 'thinking' : (pose === 'speaking' ? 'speaking' : 'idle');
+    if (badge) {
+      badge.textContent = label;
+      badge.className = `pill ${pose === 'sleepy' ? 'pill-warn' : pose === 'pushback' ? 'pill-err' : 'pill-ok'}`;
+    }
+    document.querySelectorAll('#stagePoses .stage-pose-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.pose === pose);
+    });
+  }
 
   function esc(str) {
     return String(str ?? '')
@@ -233,6 +262,7 @@
     renderPendingImages();
     $('btnSendChat').disabled = true;
     $('chatHint').textContent = images.length ? '视觉模型正在看图，随后由小鲸回复…' : '小鲸正在思考并流式回复…';
+    setStagePose('thinking', images.length ? '看图中…' : '在想…');
 
     const bubbleLabel = images.length ? `${text ? `${text}\n` : ''}[附带 ${images.length} 张图片]` : text;
     appendChatBubble('user', bubbleLabel, new Date().toLocaleTimeString());
@@ -285,6 +315,7 @@
                 `命中章节：${(bd.includedSections || []).join('、') || '--'}`,
               ].filter(Boolean).join('\n');
             } else if (evName === 'delta') {
+              if (state.stagePose !== 'speaking') setStagePose('speaking', '说话中');
               fullText += payload.delta || '';
               assistantBubble.bodyEl.textContent = fullText;
               $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
@@ -298,7 +329,16 @@
               }
               if (payload.audio?.audioUrl) {
                 const src = authUrl(payload.audio.audioUrl);
-                $('chatAudioBox').innerHTML = `<audio controls autoplay src="${esc(src)}" style="width:100%"></audio>`;
+                $('chatAudioBox').innerHTML = `<audio id="chatAudioPlayer" controls autoplay src="${esc(src)}" style="width:100%"></audio>`;
+                setStagePose('speaking', '朗读中');
+                const audioEl = $('chatAudioPlayer');
+                if (audioEl) {
+                  audioEl.addEventListener('ended', () => setStagePose('idle'));
+                  audioEl.addEventListener('error', () => setStagePose('idle'));
+                }
+              } else {
+                setStagePose('speaking', '刚说完');
+                state.stagePoseTimer = setTimeout(() => { if (state.stagePose === 'speaking') setStagePose('idle'); }, 2200);
               }
               void loadOverview();
             } else if (evName === 'error') {
@@ -309,6 +349,7 @@
       }
       $('chatHint').textContent = '就绪 · 本地回环加密通道';
     } catch (err) {
+      setStagePose('sleepy', '没接上');
       assistantBubble.div.className = 'msg error';
       assistantBubble.bodyEl.textContent = `调用失败：${err.message}`;
       $('chatHint').textContent = '本轮失败（详细诊断已记入链路账本）';
@@ -781,6 +822,18 @@
     });
     $('chatInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendChatMessage(); }
+    });
+    on('btnToggleStage', 'click', () => $('chatStage')?.classList.toggle('hidden'));
+    on('btnStageMotion', 'click', () => {
+      state.stageMotion = !state.stageMotion;
+      $('stagePortrait')?.classList.toggle('hidden', state.stageMotion);
+      $('stageVideo')?.classList.toggle('hidden', !state.stageMotion);
+      const btn = $('btnStageMotion');
+      if (btn) btn.textContent = state.stageMotion ? '切回立绘' : '呼吸动效';
+    });
+    on('stagePoses', 'click', (e) => {
+      const btn = e.target.closest('[data-pose]');
+      if (btn) setStagePose(btn.dataset.pose);
     });
     on('btnToggleInspector', 'click', () => $('chatInspector').classList.toggle('hidden'));
     on('btnClearChat', 'click', async () => {

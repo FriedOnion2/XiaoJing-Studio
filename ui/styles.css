@@ -334,9 +334,60 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); }
 .composer-actions { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; }
 
 .chat-inspector {
-  width: 280px;
+  width: 260px;
   flex-shrink: 0;
   overflow-y: auto;
+}
+.chat-stage {
+  width: 248px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+.stage-frame {
+  position: relative;
+  flex: 1;
+  min-height: 220px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: radial-gradient(circle at 50% 30%, rgba(56, 189, 248, 0.14), rgba(11, 19, 32, 0.96));
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.stage-portrait {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+  transition: transform 0.3s ease, filter 0.3s ease;
+}
+.stage-frame[data-mood="idle"] .stage-portrait { animation: xj-breathe 4.2s ease-in-out infinite; }
+.stage-frame[data-mood="thinking"] .stage-portrait { filter: brightness(0.92); transform: scale(1.015); }
+.stage-frame[data-mood="speaking"] .stage-portrait { transform: scale(1.025); }
+@keyframes xj-breathe { 0%, 100% { transform: scale(1) translateY(0); } 50% { transform: scale(1.014) translateY(-2px); } }
+.stage-poses { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.stage-pose-btn {
+  padding: 5px 4px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.stage-pose-btn.active {
+  color: #e0f2fe;
+  border-color: var(--primary);
+  background: rgba(56, 189, 248, 0.16);
+}
+@media (max-width: 1240px) {
+  .chat-stage { width: 210px; }
+  .chat-inspector { width: 230px; }
 }
 .inspector-meta { font-size: 12.5px; color: var(--muted); white-space: pre-wrap; margin-top: 8px; }
 
