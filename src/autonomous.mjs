@@ -468,7 +468,9 @@ export function createAutonomousLoop({
     let biliDmPushed = false;
     let qqPushed = false;
     let pushSkipReason = '';
-    const isBiliShare = biliVideos.length > 0;
+    const isBiliShare = biliVideos.length > 0
+      || newOwnerDmKeys.length > 0
+      || /(?:bilibili\.com|b23\.tv|bili2233\.cn|BV[0-9A-Za-z]{10})/i.test(`${browseResult?.picked?.url || ''}\n${replyText}`);
     const canSendBiliDm = isBiliShare && cfg.autonomous?.pushBiliToBiliDm !== false && Boolean(biliExplorer?.sendOwnerDm);
     const canSendQq = !isBiliShare && cfg.autonomous?.pushToOwnerQQ !== false && Boolean(cfg.qq?.ownerQQ) && Boolean(qqService?.sendOwnerMessage);
 

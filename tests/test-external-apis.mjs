@@ -1180,6 +1180,25 @@ export async function registerExternalApiTests(test) {
       ]);
       assert.deepEqual(seq, ['start-1', 'end-1', 'start-2', 'end-2']);
       assert.equal(sawVisErrHint, true);
+
+      // 5. 网页逛到 B站空间或回复 B站私信，绝不误发到 QQ
+      let dmOnlySent = 0;
+      let qqMisrouted = 0;
+      const loopRoute = createAutonomousLoop({
+        configStore: store, personaEngine: persona, memoryEngine: mem, traceHub: trace,
+        llmEngine: { chat: async () => ({ model: 'mock', text: '刚逛到 UP 主页 https://space.bilibili.com/1656463436，真有意思' }) },
+        biliExplorer: {
+          fetchOwnerDmHistory: async () => ({ ok: true, messages: [] }),
+          sendOwnerDm: async () => { dmOnlySent += 1; return { ok: true }; },
+        },
+        qqService: { sendOwnerMessage: async () => { qqMisrouted += 1; return { ok: true }; } },
+      });
+      store.save({ autonomous: { useLlmOnWake: true, maxDailyQqPush: 5, minPushIntervalMinutes: 10, quietHoursStart: 2, quietHoursEnd: 2 }, qq: { ownerQQ: '2000' } });
+      const rRoute = await loopRoute.runWakeOnce({ withLlm: true, withBrowse: false, withBili: false, forcePush: true });
+      assert.equal(rRoute.biliDmPushed, true);
+      assert.equal(rRoute.qqPushed, false);
+      assert.equal(dmOnlySent, 1);
+      assert.equal(qqMisrouted, 0);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
