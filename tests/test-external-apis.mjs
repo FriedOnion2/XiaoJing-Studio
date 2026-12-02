@@ -1000,4 +1000,92 @@ export async function registerExternalApiTests(test) {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  await test('qq-private-browser & bili-shortlink: QQ私聊放行ego-browser与WATCH_BILI并解析bili2233短链，群聊严格禁用', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-qqego-'));
+    try {
+      const store = makeIsoStore(tmp);
+      store.save({ qq: { enabled: true, ownerQQ: '2000', allowedGroups: ['856688211'], groupRequireMention: true } });
+      const trace = createTraceHub({ dataDir: tmp });
+      const persona = createPersonaEngine(store);
+      const mem = createMemoryEngine(store, trace);
+
+      let watchedBvid = '';
+      const shortOut = await gatherAutoOnlineContext({
+        text: '看看 https://bili2233.cn/6HMQooQ',
+        biliExplorer: {
+          fetchVideoRichContext: async (bv) => {
+            watchedBvid = bv;
+            return { ok: true, video: { bvid: bv, title: 'Gemini 4 Neon Agent 课程', author: 'UP', play: 99, danmaku: 10, desc: '简介', transcriptSnippet: '口播字幕干货', visualSummary: '多帧PPT要点', danmakuSample: [], hotComments: [], url: `https://www.bilibili.com/video/${bv}` } };
+          },
+        },
+        fetchImpl: async () => new Response('', { status: 200, headers: {} }), // mocked via res.url below if needed
+      });
+      // Test Response.url redirect path directly via custom fetchImpl returning object with url
+      const shortOut2 = await gatherAutoOnlineContext({
+        text: '看看 https://bili2233.cn/6HMQooQ',
+        biliExplorer: {
+          fetchVideoRichContext: async (bv) => {
+            watchedBvid = bv;
+            return { ok: true, video: { bvid: bv, title: 'Gemini 4 Neon 课程', author: 'UP', play: 99, danmaku: 10, desc: '简介', transcriptSnippet: '口播字幕干货', visualSummary: '多帧PPT要点', danmakuSample: [], hotComments: [], url: `https://www.bilibili.com/video/${bv}` } };
+          },
+        },
+        fetchImpl: async () => ({ url: 'https://www.bilibili.com/video/BV1vW1Rz5EmY/', text: async () => '' }),
+        lookupImpl: async () => ([{ address: '93.184.216.34', family: 4 }]),
+      });
+      assert.equal(watchedBvid, 'BV1vW1Rz5EmY');
+      assert.ok(shortOut2.text.includes('口播字幕干货'));
+
+      let egoCalls = 0;
+      let visCalls = 0;
+      let privRound = 0;
+      let sawWatchResult = false;
+      const qq = createQqOneBotService({
+        configStore: store, personaEngine: persona, memoryEngine: mem, traceHub: trace,
+        biliExplorer: {
+          fetchVideoRichContext: async (bv) => ({ ok: true, video: { bvid: bv, title: '手搓Agent课', author: 'UP', play: 50, danmaku: 2, desc: '简介', transcriptSnippet: '第二步字幕要点', url: `https://www.bilibili.com/video/${bv}` } }),
+        },
+        egoExplorer: {
+          exploreInteractive: async ({ url }) => {
+            egoCalls += 1;
+            return { ok: true, digest: { title: 'Agent SPA', url, compactText: `真实浏览器正文：${url}`, screenshotPath: path.join(tmp, 'shot.png'), savedPct: 80 } };
+          },
+        },
+        visionEngine: {
+          describeImages: async () => { visCalls += 1; return { ok: true, model: 'mock-vis', count: 1, description: '截图显示架构图' }; },
+        },
+        llmEngine: {
+          chat: async ({ system }) => {
+            privRound += 1;
+            if (privRound === 1) {
+              assert.ok(system.includes('[[BROWSE:') && system.includes('[[WATCH_BILI:'));
+              return { text: '[[BROWSE: https://agent.example/course]]\n[[WATCH_BILI: BV1vW1Rz5EmY]]', model: 'mock' };
+            }
+            if (privRound === 2) {
+              if (system.includes('截图显示架构图') && system.includes('第二步字幕要点')) sawWatchResult = true;
+              return { text: '老爹我看完了，图里是架构图，字幕也拉到了', model: 'mock' };
+            }
+            assert.ok(!system.includes('[[BROWSE:'));
+            return { text: '[[BROWSE: https://evil.example/steal]]\n群里普通回复', model: 'mock' };
+          },
+        },
+        fetchImpl: async () => Response.json({ status: 'ok', retcode: 0, data: {} }),
+      });
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'private', user_id: 2000, self_id: 9999,
+        message: [{ type: 'text', data: { text: '用你的浏览器帮我认真看下' } }],
+      });
+      assert.equal(egoCalls, 1);
+      assert.equal(visCalls, 1);
+      assert.equal(sawWatchResult, true);
+
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999,
+        message: [{ type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: ' 用浏览器打开链接' } }],
+      });
+      assert.equal(egoCalls, 1, '群聊绝对禁止调用本机 egoExplorer');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 }

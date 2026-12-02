@@ -76,6 +76,7 @@ export function createQqOneBotService({
   traceHub,
   webExplorer = null,
   biliExplorer = null,
+  egoExplorer = null,
   visionEngine = null,
   imageSourceFinder = null,
   selfSkills = null,
@@ -339,13 +340,16 @@ export function createQqOneBotService({
         }
       }
 
-      // 2.5 自动联网/网页/B站只读感知（仅直达目标前置秒查，普通问题交由小鲸先理解再搜）
+      // 2.5 自动联网/网页/B站只读感知（仅直达目标前置秒查；主人私聊才放行真实浏览器 egoExplorer）
       const online = cfg.explore?.enabled !== false
         ? await gatherAutoOnlineContext({
           text: plainText,
           webExplorer,
           biliExplorer,
-          visionEngine: cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null,
+          egoExplorer: isOwnerPrivate ? egoExplorer : null,
+          visionEngine: cfg.vision?.enabled !== false ? visionEngine : null,
+          allowBrowser: isOwnerPrivate,
+          fetchImpl,
           traceHub,
           channel: 'qq',
           correlationId: corrId,
@@ -377,12 +381,14 @@ export function createQqOneBotService({
         personaEngine,
         webExplorer,
         biliExplorer,
+        egoExplorer: isOwnerPrivate ? egoExplorer : null,
+        visionEngine,
         traceHub,
         channel: 'qq',
         personaChannel: isGroup ? 'qq_group' : 'qq_private',
         role: cfg.thinking?.applyToQq ? 'thinking' : 'chat',
         proactiveRole: cfg.thinking?.applyToProactiveSearch ? 'thinking' : '',
-        ...(isOwnerPrivate ? { memoryVault, allowArchive: true } : {}),
+        ...(isOwnerPrivate ? { memoryVault, allowArchive: true, allowBrowser: true } : {}),
         memoryBlock: combinedMemoryBlock,
         initialOnline: initialOnlineMerged,
         messages: [...history, { role: 'user', content: userLine }],

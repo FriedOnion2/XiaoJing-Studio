@@ -7,8 +7,32 @@
  *     自动调用本机免费搜索（~200ms）或 B 站只读接口，把带出处的精炼摘要（≤1400字）注入本轮上下文。
  */
 
+import { assertSafePublicUrl } from './web-explore.mjs';
+
 const WEB_INTENT_RE = /上网|联网|搜一下|搜一搜|查一下|查一查|帮我查|帮我搜|百度|谷歌|必应|新闻|热搜|天气|汇率|股价|价格|官网|论文|arxiv|github|维基|百科|发布|版本|比赛|比分|谁赢|什么梗|怎么回事|发生了什么|介绍一下|科普|攻略|教程|怎么做|推荐几|最新|202[567]|能上网吗|能不能上网|有没有网/i;
 const BILI_RE = /b站|B站|哔哩哔哩|bilibili/i;
+const BILI_SHORT_RE = /^https?:\/\/(?:b23\.tv|bili2233\.cn|bili2233\.tv)\//i;
+const BROWSER_HINT_RE = /浏览器|ego|打开网页|点开看|截屏|截图看|渲染/i;
+
+export async function resolveBiliShortlink(rawUrl, { fetchImpl = globalThis.fetch, lookupImpl } = {}) {
+  const s = String(rawUrl || '').trim();
+  if (!BILI_SHORT_RE.test(s)) return '';
+  try {
+    await assertSafePublicUrl(s, { lookupImpl });
+    const res = await fetchImpl(s, {
+      redirect: 'follow',
+      headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' },
+      signal: AbortSignal.timeout(7000),
+    });
+    const finalHit = /(BV[0-9A-Za-z]{10})/.exec(String(res.url || ''));
+    if (finalHit) return finalHit[1];
+    const body = await res.text().catch(() => '');
+    const bodyHit = /(BV[0-9A-Za-z]{10})/.exec(body);
+    return bodyHit ? bodyHit[1] : '';
+  } catch {
+    return '';
+  }
+}
 
 function cleanQuery(text) {
   return String(text ?? '')
@@ -52,15 +76,24 @@ export async function gatherAutoOnlineContext({
   forceSearch = false,
   webExplorer = null,
   biliExplorer = null,
+  egoExplorer = null,
   visionEngine = null,
+  allowBrowser = false,
+  fetchImpl = globalThis.fetch,
+  lookupImpl = undefined,
   traceHub = null,
   channel = 'qq',
   correlationId = '',
 } = {}) {
-  const intent = detectOnlineIntent(text, { forceSearch });
+  let intent = detectOnlineIntent(text, { forceSearch });
   if (!intent) return { text: '', info: null };
 
   try {
+    if (intent.kind === 'web_url' && biliExplorer && BILI_SHORT_RE.test(intent.url)) {
+      const bvid = await resolveBiliShortlink(intent.url, { fetchImpl, lookupImpl });
+      if (bvid) intent = { kind: 'bili_video', bvid };
+    }
+
     if (intent.kind === 'bili_video' && biliExplorer) {
       const res = biliExplorer.fetchVideoRichContext
         ? await biliExplorer.fetchVideoRichContext(intent.bvid, { visionEngine, channel, correlationId })
@@ -92,11 +125,38 @@ export async function gatherAutoOnlineContext({
       return { text: block, info: { engine: 'bili_search', count: lines.length } };
     }
 
-    if (intent.kind === 'web_url' && webExplorer) {
-      const page = await webExplorer.readPage({ url: intent.url, renderJs: false, maxChars: 1300 });
-      const block = `【本轮已为你实时抓取的网页正文（消化成你自己的看法与人话再聊，别照抄原文结构或列清单复述，未出现的细节勿编造）】\n标题：${page.title}\n网址：${page.url}\n正文摘录：${page.text}`.slice(0, 1400);
-      traceHub?.record({ correlationId, channel, stage: 'recall', summary: `自动抓取网页正文：${page.title.slice(0, 30)}` });
-      return { text: block, info: { engine: `web_read:${page.mode}`, count: 1 } };
+    if (intent.kind === 'web_url' && (webExplorer || (allowBrowser && egoExplorer))) {
+      const wantBrowser = Boolean(allowBrowser && BROWSER_HINT_RE.test(text));
+      let page = null;
+      if (!wantBrowser && webExplorer) {
+        page = await webExplorer.readPage({ url: intent.url, renderJs: false, maxChars: 1300 }).catch(() => null);
+      }
+      const needEgo = Boolean(allowBrowser && egoExplorer?.exploreInteractive && (wantBrowser || !page || String(page.text || '').trim().length < 240));
+      if (needEgo) {
+        try {
+          const egoRes = await egoExplorer.exploreInteractive({ url: intent.url, scrollSteps: 2, captureScreenshot: true });
+          if (egoRes?.ok && egoRes.digest) {
+            let visText = '';
+            if (egoRes.digest.screenshotPath && visionEngine?.describeImages) {
+              try {
+                const vis = await visionEngine.describeImages({ localFiles: [egoRes.digest.screenshotPath], prompt: '请用纯文本简洁概括这张网页截图的主要视觉信息、文字和界面内容（180字内）。', channel, correlationId });
+                if (vis?.ok && vis.description) visText = `\n页面截图视觉内容：${vis.description}`;
+              } catch {}
+            }
+            const block = `【本轮已通过你的专属浏览器打开并读取的网页（消化成你自己的看法与人话再聊，勿照抄模板）】\n${egoRes.digest.compactText}${visText}`.slice(0, 1600);
+            traceHub?.record({ correlationId, channel, stage: 'recall', summary: `专属浏览器打开网页：${egoRes.digest.title.slice(0, 28)}${visText ? '（含截图识图）' : ''}` });
+            return { text: block, info: { engine: 'ego_browser', count: 1 } };
+          }
+        } catch {}
+      }
+      if (!page && webExplorer) {
+        page = await webExplorer.readPage({ url: intent.url, renderJs: Boolean(allowBrowser), maxChars: 1300 });
+      }
+      if (page) {
+        const block = `【本轮已为你实时抓取的网页正文（消化成你自己的看法与人话再聊，别照抄原文结构或列清单复述，未出现的细节勿编造）】\n标题：${page.title}\n网址：${page.url}\n正文摘录：${page.text}`.slice(0, 1400);
+        traceHub?.record({ correlationId, channel, stage: 'recall', summary: `自动抓取网页正文：${page.title.slice(0, 30)}` });
+        return { text: block, info: { engine: `web_read:${page.mode}`, count: 1 } };
+      }
     }
 
     if (intent.kind === 'web_search' && webExplorer) {

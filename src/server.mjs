@@ -161,7 +161,7 @@ export function createXiaoJingApp({
   const imageSourceFinder = createImageSourceFinder({ traceHub });
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
-    webExplorer, biliExplorer, visionEngine, imageSourceFinder, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
+    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
   });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,
@@ -638,7 +638,9 @@ export function createXiaoJingApp({
             forceSearch: Boolean(body.withWebSearch),
             webExplorer,
             biliExplorer,
+            egoExplorer,
             visionEngine: cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null,
+            allowBrowser: true,
             traceHub,
             channel: 'direct',
             correlationId: corrId,
@@ -694,8 +696,11 @@ export function createXiaoJingApp({
             personaEngine,
             memoryVault,
             allowArchive: true,
+            allowBrowser: true,
             webExplorer,
             biliExplorer,
+            egoExplorer,
+            visionEngine,
             traceHub,
             channel: 'direct',
             personaChannel: 'direct',
