@@ -86,23 +86,40 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     const cleanUrl = normalizeMediaUrl(rawUrl);
     if (!cleanUrl) return null;
     await assertSafePublicUrl(cleanUrl, { lookupImpl });
-    const res = await fetchImpl(cleanUrl, {
-      headers: {
-        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-        ...headers,
-      },
-      signal: AbortSignal.timeout(12000),
-    });
-    if (!res.ok) return null;
-    const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
-    const magic = sniffImageMagic(buf);
-    if (!magic && ct && !ct.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(cleanUrl)) return null;
-    const ext = magic?.ext || EXT_BY_MIME[ct] || (ct.startsWith('image/') ? '.jpg' : guessExtFromUrl(cleanUrl));
-    const name = `img-${idx}${ext}`;
-    fs.writeFileSync(path.join(destDir, name), buf);
-    return { name, mime: magic?.mime || MIME_BY_EXT[ext] || 'image/jpeg', base64: buf.toString('base64') };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetchImpl(cleanUrl, {
+          headers: {
+            'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+            ...headers,
+          },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) {
+          if (attempt === 0 && (res.status >= 500 || res.status === 429)) {
+            await new Promise((r) => setTimeout(r, 300));
+            continue;
+          }
+          return null;
+        }
+        const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
+        const magic = sniffImageMagic(buf);
+        if (!magic && ct && !ct.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(cleanUrl)) return null;
+        const ext = magic?.ext || EXT_BY_MIME[ct] || (ct.startsWith('image/') ? '.jpg' : guessExtFromUrl(cleanUrl));
+        const name = `img-${idx}${ext}`;
+        fs.writeFileSync(path.join(destDir, name), buf);
+        return { name, mime: magic?.mime || MIME_BY_EXT[ext] || 'image/jpeg', base64: buf.toString('base64') };
+      } catch (err) {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        throw err;
+      }
+    }
+    return null;
   }
 
   function stageDataUrlToDir(dataUrl, destDir, idx) {

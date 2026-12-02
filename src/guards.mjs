@@ -177,6 +177,29 @@ export function normalizeHumanReply(text) {
   return EMPTY_RECEIPT.test(out) ? '' : out;
 }
 
+/** 计算两段回复的去链接/BV号双字切片语义重合度（0~1），用于拦截换汤不换药与历史自检 */
+export function computeReplySimilarity(a, b) {
+  const norm = (s) => String(s ?? '')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/BV[0-9A-Za-z]{10}/g, ' ')
+    .replace(/[^a-z0-9\u4e00-\u9fff]/gi, '')
+    .toLowerCase();
+  const sa = norm(a);
+  const sb = norm(b);
+  if (sa.length < 8 || sb.length < 8) return 0;
+  const bigrams = (s) => {
+    const set = new Set();
+    for (let i = 0; i < s.length - 1; i += 1) set.add(s.slice(i, i + 2));
+    return set;
+  };
+  const ga = bigrams(sa);
+  const gb = bigrams(sb);
+  let inter = 0;
+  for (const g of ga) if (gb.has(g)) inter += 1;
+  const union = ga.size + gb.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
 /** 将长文本按句意拆分成多条适合 QQ 发送的短消息 */
 export function splitMessageBySentences(text, maxChars = 450) {
   const clean = String(text ?? '').replace(/\r\n/g, '\n').trim();

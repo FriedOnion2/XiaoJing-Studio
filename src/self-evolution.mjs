@@ -11,6 +11,7 @@ import { assertAllowedCodeTarget, verifyCodeProposalInSandbox } from './evolutio
 import { createEvolutionStore } from './evolution-store.mjs';
 import { stripReasoningTags } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
+import { computeReplySimilarity } from './guards.mjs';
 
 function extractJsonBlock(text) {
   const s = stripReasoningTags(text).text.trim();
@@ -24,29 +25,42 @@ function extractJsonBlock(text) {
 
 export function auditRecentStyleSlop(texts = []) {
   const clean = (texts || []).map((t) => String(t || '').trim()).filter((t) => t && !/^无[须需]打扰/.test(t));
-  if (!clean.length) return { checked: 0, issues: [], summary: '暂无足够近期外发样本' };
+  if (!clean.length) return { checked: 0, issues: [], semanticRepeats: 0, passed: true, score: 100, summary: '暂无足够近期外发样本' };
   const issues = [];
   const openerCounts = new Map();
   let slopHits = 0;
   let boldHits = 0;
   let danmakuRecapHits = 0;
-  const SLOP_RE = /综上所述|总而言之|值得注意的是|不难发现|首先|其次|最后|有空可以看看|希望能帮到你/;
-  for (const t of clean) {
+  let falseMissingImgHits = 0;
+  let semanticRepeats = 0;
+  const SLOP_RE = /综上所述|总而言之|值得注意的是|不难发现|首先|其次|最后|有空可以看看|希望能帮到你|怎么突然问起/;
+  for (let i = 0; i < clean.length; i += 1) {
+    const t = clean[i];
     const lead = t.replace(/^[“"「【(]+/, '').slice(0, 4);
     if (lead.length >= 2) openerCounts.set(lead, (openerCounts.get(lead) || 0) + 1);
     if (SLOP_RE.test(t)) slopHits += 1;
     if (/\*\*/.test(t)) boldHits += 1;
     if (/弹幕.*(?:热评|评论区)|(?:热评|评论区).*弹幕/.test(t)) danmakuRecapHits += 1;
+    if (/(?:图没送到|只看到.{0,6}\[图片\]占位)/.test(t)) falseMissingImgHits += 1;
+    for (let j = i + 1; j < clean.length; j += 1) {
+      if (computeReplySimilarity(t, clean[j]) >= 0.42) semanticRepeats += 1;
+    }
   }
   const repeatedLead = [...openerCounts.entries()].filter(([, n]) => n >= 2).map(([k, n]) => `「${k}」×${n}`);
   if (repeatedLead.length) issues.push(`句首套话重复(${repeatedLead.join('、')})`);
   if (slopHits > 0) issues.push(`命中AI路标或导游收尾(${slopHits}/${clean.length}条)`);
   if (boldHits > 0) issues.push(`含Markdown加粗(${boldHits}条)`);
   if (danmakuRecapHits >= 2) issues.push(`弹幕+热评三段流水账(${danmakuRecapHits}/${clean.length}条)`);
+  if (semanticRepeats > 0) issues.push(`语义高度重复/换汤不换药(${semanticRepeats}对)`);
+  if (falseMissingImgHits > 0) issues.push(`疑似图片失败误报(${falseMissingImgHits}条)`);
+  const score = Math.max(0, 100 - issues.length * 20);
   return {
     checked: clean.length,
     issues,
-    summary: issues.length ? `近${clean.length}条外发风格告警：${issues.join('；')}` : `近${clean.length}条外发风格自然，未见明显AI腔/复读`,
+    semanticRepeats,
+    passed: issues.length === 0,
+    score,
+    summary: issues.length ? `近${clean.length}条外发风格告警（${score}分）：${issues.join('；')}` : `近${clean.length}条外发风格自然（100分），未见明显AI腔/复读`,
   };
 }
 
@@ -383,6 +397,7 @@ export function createSelfEvolutionEngine({
 
   return {
     overview,
+    evaluateHistoryQuality: () => collectRecentDiagnostics(25).styleAudit,
     runCognitiveReflection,
     proposeSkillFromGoal,
     proposeCodeUpgrade,

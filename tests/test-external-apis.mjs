@@ -1088,4 +1088,100 @@ export async function registerExternalApiTests(test) {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  await test('real-4-fixes: 外发语义查重 + 自定义Evaluator + 识图重试与失败明示 + QQ会话串行排队', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-fix4-'));
+    try {
+      const store = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const persona = createPersonaEngine(store);
+      const mem = createMemoryEngine(store, trace);
+
+      // 1. Custom Evaluator 检测语义重复与误报图没送到
+      const evalRes = auditRecentStyleSlop([
+        '用免费 Cloudflare Workers 藏 Key 光靠锁域名真不靠谱，脚本伪造个 Origin 就绕过了，得锁消费上限（BV1Rp1XzTEvD）',
+        '拿 Cloudflare Workers 藏 Key 光靠锁域名同样不靠谱，脚本伪造个 Origin 就能绕过，必须锁死消费上限（BV1XX9999999）',
+        '老爹，图没送到我这边，只看到一个"[图片]"的占位。',
+      ]);
+      assert.equal(evalRes.passed, false);
+      assert.ok(evalRes.semanticRepeats >= 1);
+      assert.ok(evalRes.score < 100);
+      assert.ok(evalRes.issues.some((x) => x.includes('图片失败误报')));
+
+      // 2. autonomous 外发前语义重复拦截
+      fs.writeFileSync(path.join(tmp, 'proactive-outbox.json'), JSON.stringify([
+        { id: 'prev-1', at: new Date(Date.now() - 4 * 3_600_000).toISOString(), text: '用免费 Cloudflare Workers 藏 Key 光靠锁域名真不靠谱，脚本伪造 Origin 就绕过了，还得锁死消费上限（BV1Rp1XzTEvD）', read: true },
+      ]));
+      store.save({ autonomous: { useLlmOnWake: true, maxDailyQqPush: 5, minPushIntervalMinutes: 10, quietHoursStart: 2, quietHoursEnd: 2 } });
+      let dmSentCount = 0;
+      const loop = createAutonomousLoop({
+        configStore: store, personaEngine: persona, memoryEngine: mem, traceHub: trace,
+        llmEngine: {
+          chat: async () => ({
+            model: 'mock',
+            text: '用免费 Cloudflare Workers 藏 Key 光靠锁域名真不靠谱，脚本伪造 Origin 照样绕过，最终还得锁死消费上限（BV1NewVideo12）',
+          }),
+        },
+        biliExplorer: {
+          fetchPopular: async () => ({ items: [{ bvid: 'BV1NewVideo12', title: 'Workers新视频', author: 'UP', play: 10, desc: 'd' }] }),
+          fetchVideoRichContext: async (bv) => ({ ok: true, video: { bvid: bv, title: 'Workers新视频', author: 'UP', play: 10, desc: 'd' } }),
+          sendOwnerDm: async () => { dmSentCount += 1; return { ok: true }; },
+        },
+      });
+      const wake = await loop.runWakeOnce({ withLlm: true, withBrowse: false, withBili: true });
+      assert.equal(dmSentCount, 0);
+      assert.equal(wake.biliDmPushed, false);
+      assert.ok(String(wake.entry?.pushSkipReason || '').includes('语义'));
+
+      // 3. vision.mjs 下载 502 重试一次成功
+      const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+      let imgTries = 0;
+      importCapabilityConfig(store, { role: 'vision', payload: { baseURL: 'https://vis.example/v1', apiKey: 'sk-vis', model: 'vis-retry' } });
+      const vis = createVisionEngine({
+        configStore: store, traceHub: trace, budgetLedger: createBudgetLedger(store),
+        fetchImpl: async (u) => {
+          if (String(u).includes('flaky.example')) {
+            imgTries += 1;
+            if (imgTries === 1) return new Response('bad gateway', { status: 502 });
+            return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+          }
+          return Response.json({ choices: [{ message: { content: '重试后看清了图' } }] });
+        },
+        lookupImpl: async () => ([{ address: '93.184.216.34', family: 4 }]),
+      });
+      const retryVis = await vis.describeImages({ urls: ['https://flaky.example/test.png'] });
+      assert.equal(retryVis.ok, true);
+      assert.equal(imgTries, 2);
+
+      // 4. QQ 同会话并发严格串行排队 + 识图失败显式告知主模型
+      store.save({ qq: { enabled: true, ownerQQ: '2000', allowedGroups: [] } });
+      const seq = [];
+      let sawVisErrHint = false;
+      let msgIdx = 0;
+      const qq = createQqOneBotService({
+        configStore: store, personaEngine: persona, memoryEngine: mem, traceHub: trace,
+        visionEngine: { describeImages: async () => ({ ok: false, count: 1, description: '', error: '429 quota' }) },
+        llmEngine: {
+          chat: async ({ system }) => {
+            msgIdx += 1;
+            const my = msgIdx;
+            seq.push(`start-${my}`);
+            if (my === 1) await new Promise((r) => setTimeout(r, 50));
+            if (String(system || '').includes('视觉识图通道暂未成功返回')) sawVisErrHint = true;
+            seq.push(`end-${my}`);
+            return { text: `回复-${my}`, model: 'mock' };
+          },
+        },
+        fetchImpl: async () => Response.json({ status: 'ok', retcode: 0, data: {} }),
+      });
+      await Promise.all([
+        qq.handleOneBotEvent({ post_type: 'message', message_type: 'private', user_id: 2000, self_id: 9999, message: [{ type: 'image', data: { url: 'https://img.example.com/1.png' } }] }),
+        qq.handleOneBotEvent({ post_type: 'message', message_type: 'private', user_id: 2000, self_id: 9999, message: [{ type: 'text', data: { text: '第二句紧跟着发' } }] }),
+      ]);
+      assert.deepEqual(seq, ['start-1', 'end-1', 'start-2', 'end-2']);
+      assert.equal(sawVisErrHint, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 }

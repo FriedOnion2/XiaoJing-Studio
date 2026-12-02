@@ -94,7 +94,8 @@ export function createQqOneBotService({
   let lastEventAt = null;
   let lastError = '';
   const recentHistory = new Map(); // convKey -> [{role, content}]
-  const recentImages = new Map(); // convKey -> { urls: string[], at: number }
+  const recentImages = new Map(); // convKey -> { urls: string[], files?: string[], at: number }
+  const convQueues = new Map(); // 按 convKey 串行处理，防连续消息竞态乱序
   const stats = { received: 0, filtered: 0, replied: 0, blockedByGuard: 0, errors: 0 };
 
   function pushHistory(convKey, role, content) {
@@ -177,6 +178,19 @@ export function createQqOneBotService({
     }
     if (event.post_type !== 'message') return;
 
+    const isGroupEvt = event.message_type === 'group';
+    const queueKey = isGroupEvt ? `group:${String(event.group_id ?? '')}` : `private:${String(event.user_id ?? '')}`;
+    const prev = convQueues.get(queueKey) || Promise.resolve();
+    const task = prev.catch(() => {}).then(() => processOneBotMessageEvent(event));
+    convQueues.set(queueKey, task);
+    try {
+      await task;
+    } finally {
+      if (convQueues.get(queueKey) === task) convQueues.delete(queueKey);
+    }
+  }
+
+  async function processOneBotMessageEvent(event) {
     const cfg = configStore.load();
     const qq = cfg.qq || {};
     const isGroup = event.message_type === 'group';
@@ -318,14 +332,18 @@ export function createQqOneBotService({
         if (vis?.ok && vis.description) {
           imageContext = `【QQ 聊天里的图片内容（视觉模型 ${vis.model} 识别）】\n${vis.description}`;
         } else {
+          const reason = vis?.error || vis?.reason || 'unknown';
           traceHub.record({
             correlationId: corrId,
             channel: 'qq',
             stage: 'info',
             level: 'warn',
-            summary: `QQ 识图未返回有效内容：${vis?.error || vis?.reason || 'unknown'}`,
+            summary: `QQ 识图未返回有效内容：${reason}`,
           });
+          imageContext = `【注意：对方确实发了图片且消息里含图，但本轮视觉识图通道暂未成功返回（${String(reason).slice(0, 80)}）。请如实告诉对方“图到了但刚才识图有点卡/失败”，绝不要编造图里的内容，也不要错说“只看到[图片]占位没送到”。】`;
         }
+      } else if (hasAnyImage && !(resolvedImgs.urls.length || resolvedImgs.localFiles.length)) {
+        imageContext = '【注意：对方发了图片消息，但未附带可下载链接且 get_image 未取回原图文件。请自然请对方再发一遍原图。】';
       }
 
       // 2.45 以图搜图“找来源”（仅在明确要出处/图源/番名/画师时触发）

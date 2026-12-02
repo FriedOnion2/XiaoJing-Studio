@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
-import { normalizeHumanReply } from './guards.mjs';
+import { computeReplySimilarity, normalizeHumanReply } from './guards.mjs';
 
 function readHeadOrTail(filePath, maxChars = 6000, tail = true) {
   try {
@@ -478,10 +478,20 @@ export function createAutonomousLoop({
       const minGapMs = Math.max(10, Number(cfg.autonomous?.minPushIntervalMinutes) || 120) * 60 * 1000;
       const todayPushes = seenState.pushes.filter((p) => String(p.day || '') === todayKey);
       const lastPushMs = seenState.pushes.length ? Date.parse(seenState.pushes[seenState.pushes.length - 1].at || 0) : 0;
+      const recentTextsForDedup = readOutbox()
+        .filter((x) => x?.text && !/^无[须需]打扰/.test(String(x.text).trim()))
+        .slice(-6)
+        .map((x) => x.text);
+      const semanticDupHit = !forcePush && !newOwnerDmKeys.length
+        ? recentTextsForDedup.some((prevTxt) => computeReplySimilarity(replyText, prevTxt) >= 0.42)
+        : false;
       if (!forcePush && todayPushes.length >= maxDaily) {
         pushSkipReason = `今日主动私信已达上限(${maxDaily})`;
       } else if (!forcePush && lastPushMs && (Date.now() - lastPushMs) < minGapMs) {
         pushSkipReason = '距上次主动私信间隔过短';
+      } else if (semanticDupHit) {
+        pushSkipReason = '语义与近期已发分享过高重复（已拦截）';
+        traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'filtered', summary: pushSkipReason });
       } else if (canSendBiliDm) {
         try {
           const sent = await biliExplorer.sendOwnerDm(replyText, {
