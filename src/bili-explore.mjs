@@ -71,6 +71,18 @@ function mapVideoCard(v) {
 }
 
 export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, home = os.homedir() } = {}) {
+  function resolveBiliHeaders(allowAuthenticated = true) {
+    if (!allowAuthenticated) {
+      return {
+        'user-agent': UA,
+        referer: 'https://www.bilibili.com/',
+        origin: 'https://www.bilibili.com',
+        cookie: 'buvid3=xiaojing-readonly-guest',
+      };
+    }
+    return loadBiliAccountReadOnly(home).headers;
+  }
+
   function status() {
     const acc = loadBiliAccountReadOnly(home);
     return {
@@ -84,12 +96,12 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     };
   }
 
-  async function fetchPopular({ pn = 1, ps = 10 } = {}) {
-    const acc = loadBiliAccountReadOnly(home);
+  async function fetchPopular({ pn = 1, ps = 10, allowAuthenticated = true } = {}) {
+    const hdrs = resolveBiliHeaders(allowAuthenticated);
     const page = Math.max(1, Math.min(10, Number(pn) || 1));
     const size = Math.max(1, Math.min(20, Number(ps) || 10));
     const res = await fetchImpl(`https://api.bilibili.com/x/web-interface/popular?pn=${page}&ps=${size}`, {
-      headers: acc.headers,
+      headers: hdrs,
       signal: AbortSignal.timeout(9000),
     });
     if (!res.ok) throw new Error(`B 站热门接口 HTTP ${res.status}`);
@@ -100,14 +112,14 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     return { ok: true, count: items.length, items };
   }
 
-  async function searchVideos({ keyword, page = 1, order = 'totalrank' } = {}) {
+  async function searchVideos({ keyword, page = 1, order = 'totalrank', allowAuthenticated = true } = {}) {
     const kw = String(keyword ?? '').trim().slice(0, 120);
     if (!kw) throw new Error('B 站搜索词不能为空');
-    const acc = loadBiliAccountReadOnly(home);
+    const hdrs = resolveBiliHeaders(allowAuthenticated);
     const allowedOrders = new Set(['totalrank', 'click', 'pubdate', 'dm', 'stow']);
     const ord = allowedOrders.has(order) ? order : 'totalrank';
     const u = `https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(kw)}&page=${Math.max(1, Number(page) || 1)}&order=${ord}`;
-    const res = await fetchImpl(u, { headers: acc.headers, signal: AbortSignal.timeout(9000) });
+    const res = await fetchImpl(u, { headers: hdrs, signal: AbortSignal.timeout(9000) });
     if (!res.ok) throw new Error(`B 站搜索 HTTP ${res.status}`);
     const j = await res.json();
     if (j?.code !== 0) throw new Error(`B 站搜索返回 code=${j?.code}（${j?.message || '可能需要有效 buvid3/Cookie'}）`);
@@ -116,13 +128,13 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     return { ok: true, keyword: kw, count: items.length, items };
   }
 
-  async function fetchVideoDetail(rawBv) {
+  async function fetchVideoDetail(rawBv, { allowAuthenticated = true } = {}) {
     const m = /(BV[0-9A-Za-z]{10})/.exec(String(rawBv ?? ''));
     if (!m) throw new Error('请输入有效的 BV 号（如 BV1xx411c7mD）或包含 BV 号的链接');
     const bvid = m[1];
-    const acc = loadBiliAccountReadOnly(home);
+    const hdrs = resolveBiliHeaders(allowAuthenticated);
     const res = await fetchImpl(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
-      headers: acc.headers,
+      headers: hdrs,
       signal: AbortSignal.timeout(9000),
     });
     if (!res.ok) throw new Error(`B 站视频详情 HTTP ${res.status}`);
@@ -147,15 +159,15 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
   }
 
   /** 深度看视频：封面图 + 官方进度条多帧画面雪碧图（覆盖整段视频） + 高赞热评 + 视觉理解 */
-  async function fetchVideoRichContext(bvidInput, { visionEngine = null, channel = 'system', correlationId = '' } = {}) {
-    const base = await fetchVideoDetail(bvidInput);
+  async function fetchVideoRichContext(bvidInput, { visionEngine = null, channel = 'system', correlationId = '', allowAuthenticated = true } = {}) {
+    const base = await fetchVideoDetail(bvidInput, { allowAuthenticated });
     const v = base.video;
-    const acc = loadBiliAccountReadOnly(home);
+    const reqHeaders = resolveBiliHeaders(allowAuthenticated);
 
     let storyboardUrls = [];
     try {
       const vsRes = await fetchImpl(`https://api.bilibili.com/x/player/videoshot?bvid=${encodeURIComponent(v.bvid)}&index=1`, {
-        headers: acc.headers,
+        headers: reqHeaders,
         signal: AbortSignal.timeout(8000),
       });
       if (vsRes.ok) {
@@ -170,7 +182,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     if (v.aid) {
       try {
         const rpRes = await fetchImpl(`https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(String(v.aid))}&sort=2&ps=10`, {
-          headers: acc.headers,
+          headers: reqHeaders,
           signal: AbortSignal.timeout(8000),
         });
         if (rpRes.ok) {
@@ -189,7 +201,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     if (v.cid) {
       try {
         const dmRes = await fetchImpl(`https://comment.bilibili.com/${encodeURIComponent(String(v.cid))}.xml`, {
-          headers: acc.headers,
+          headers: reqHeaders,
           signal: AbortSignal.timeout(6000),
         });
         if (dmRes.ok) {
@@ -210,7 +222,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     if (v.cid && v.bvid) {
       try {
         const plRes = await fetchImpl(`https://api.bilibili.com/x/player/wbi/v2?bvid=${encodeURIComponent(v.bvid)}&cid=${encodeURIComponent(String(v.cid))}`, {
-          headers: acc.headers,
+          headers: reqHeaders,
           signal: AbortSignal.timeout(6000),
         });
         if (plRes.ok) {
@@ -218,7 +230,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
           const subUrlRaw = pl?.data?.subtitle?.subtitles?.[0]?.subtitle_url || '';
           const subUrl = subUrlRaw.startsWith('//') ? `https:${subUrlRaw}` : subUrlRaw;
           if (/^https:\/\//i.test(subUrl)) {
-            const subRes = await fetchImpl(subUrl, { headers: acc.headers, signal: AbortSignal.timeout(6000) });
+            const subRes = await fetchImpl(subUrl, { headers: reqHeaders, signal: AbortSignal.timeout(6000) });
             if (subRes.ok) {
               const subJson = await subRes.json().catch(() => ({}));
               const lines = Array.isArray(subJson?.body) ? subJson.body.map((b) => String(b?.content || '').trim()).filter(Boolean) : [];

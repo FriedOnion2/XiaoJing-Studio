@@ -12,6 +12,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import {
   evaluateGroupReadPolicy,
@@ -89,6 +90,7 @@ export function createQqOneBotService({
   let ws = null;
   let running = false;
   let connected = false;
+  let sessionEpoch = 0;
   let reconnectTimer = null;
   let selfInfo = null;
   let lastHeartbeatAt = null;
@@ -149,25 +151,55 @@ export function createQqOneBotService({
     return /这(?:张|个|幅)?图|那张图|刚才那图|图里|头像|截图|画风|画面|长啥样|长什么样|(?:评价|点评|看看|看下|瞅瞅)[^。！？\n]{0,8}(?:图|头像|截图|画风|表情)/.test(String(text || ''));
   }
 
+  function isAllowedLocalImagePath(filePath) {
+    const raw = String(filePath || '').trim();
+    if (!raw || !path.isAbsolute(raw)) return '';
+    try {
+      const resolved = fs.realpathSync(raw);
+      if (!fs.statSync(resolved).isFile()) return '';
+      const low = resolved.toLowerCase();
+      if (low.includes(`${path.sep}.ssh${path.sep}`) || low.includes(`${path.sep}.gemini${path.sep}`)) return '';
+      const cfg = configStore.load();
+      const allowedRoots = [
+        cfg.qq?.snowlumaHomeDir,
+        cfg.qq?.imageCacheDir,
+        configStore.dataDir,
+        os.tmpdir(),
+      ]
+        .filter(Boolean)
+        .map((r) => {
+          try { return fs.realpathSync(String(r)).toLowerCase(); } catch { return path.resolve(String(r)).toLowerCase(); }
+        });
+      if (allowedRoots.some((root) => low === root || low.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`))) {
+        return resolved;
+      }
+      if (/[\\/](?:tencent files|nt_qq|napcat|llonebot|lagrange|onebot)[\\/]/i.test(resolved)) {
+        return resolved;
+      }
+    } catch {}
+    return '';
+  }
+
   async function resolveImageRefsToInputs({ urls = [], files = [] } = {}, maxCount = 3) {
     const outUrls = [...urls].slice(0, maxCount);
     const localFiles = [];
     for (const f of files || []) {
       if (outUrls.length + localFiles.length >= maxCount) break;
-      if (f && fs.existsSync(f)) { localFiles.push(f); continue; }
+      const safeDirect = isAllowedLocalImagePath(f);
+      if (safeDirect) { localFiles.push(safeDirect); continue; }
       if (!f) continue;
       try {
         const info = await callOneBotHttp('get_image', { file: f });
         const u = String(info?.url || '').trim();
-        const p = String(info?.file || '').trim();
+        const p = isAllowedLocalImagePath(info?.file);
         if (/^https?:\/\//i.test(u) && !outUrls.includes(u)) outUrls.push(u);
-        else if (p && fs.existsSync(p) && !localFiles.includes(p)) localFiles.push(p);
+        else if (p && !localFiles.includes(p)) localFiles.push(p);
       } catch {}
     }
     return { urls: outUrls, localFiles };
   }
 
-  async function handleOneBotEvent(event) {
+  async function handleOneBotEvent(event, eventEpoch = sessionEpoch) {
     if (!event || typeof event !== 'object') return;
     lastEventAt = new Date().toISOString();
 
@@ -178,11 +210,12 @@ export function createQqOneBotService({
       return;
     }
     if (event.post_type !== 'message') return;
+    if (eventEpoch !== sessionEpoch) return;
 
     const isGroupEvt = event.message_type === 'group';
     const queueKey = isGroupEvt ? `group:${String(event.group_id ?? '')}` : `private:${String(event.user_id ?? '')}`;
     const prev = convQueues.get(queueKey) || Promise.resolve();
-    const task = prev.catch(() => {}).then(() => processOneBotMessageEvent(event));
+    const task = prev.catch(() => {}).then(() => processOneBotMessageEvent(event, eventEpoch));
     convQueues.set(queueKey, task);
     try {
       await task;
@@ -191,7 +224,8 @@ export function createQqOneBotService({
     }
   }
 
-  async function processOneBotMessageEvent(event) {
+  async function processOneBotMessageEvent(event, eventEpoch = sessionEpoch) {
+    if (eventEpoch !== sessionEpoch) return;
     const cfg = configStore.load();
     const qq = cfg.qq || {};
     const isGroup = event.message_type === 'group';
@@ -239,7 +273,7 @@ export function createQqOneBotService({
       }
     } else {
       const allowed = new Set([...(qq.allowedPrivates || []).map(String), ...(qq.ownerQQ ? [String(qq.ownerQQ)] : [])]);
-      if (allowed.size > 0 && !allowed.has(senderId)) {
+      if (!allowed.has(senderId)) {
         stats.filtered += 1;
         traceHub.record({
           correlationId: corrId,
@@ -295,16 +329,21 @@ export function createQqOneBotService({
         if (replySeg) {
           try {
             const refMsg = await callOneBotHttp('get_msg', { message_id: Number(replySeg.data.id) || replySeg.data.id });
-            const refText = extractPlainTextFromOneBotMessage(refMsg?.message, refMsg?.raw_message).replace(/\[图片\]/g, '').trim();
-            if (refText) {
-              const refWho = refMsg?.sender?.card || refMsg?.sender?.nickname || '';
-              replyQuoteContext = `【对方正在引用回复的一条消息${refWho ? `（来自 ${refWho}）` : ''}：${refText.slice(0, 180)}】`;
-            }
-            if (!effectiveRefs.urls.length && !effectiveRefs.files.length) {
-              const refRefs = extractImageRefsFromOneBotMessage(refMsg?.message, refMsg?.raw_message);
-              if (refRefs.urls.length || refRefs.files.length) {
-                effectiveRefs = refRefs;
-                recentImages.set(convKey, { urls: refRefs.urls, files: refRefs.files, at: Date.now() });
+            const sameScope = isGroup
+              ? (refMsg?.message_type !== 'private' && (refMsg?.group_id == null || String(refMsg.group_id) === groupId))
+              : (refMsg?.message_type !== 'group' && refMsg?.group_id == null && (!refMsg?.user_id || String(refMsg.user_id) === senderId || String(refMsg.user_id) === selfId || String(refMsg?.target_id ?? '') === senderId));
+            if (sameScope) {
+              const refText = extractPlainTextFromOneBotMessage(refMsg?.message, refMsg?.raw_message).replace(/\[图片\]/g, '').trim();
+              if (refText) {
+                const refWho = refMsg?.sender?.card || refMsg?.sender?.nickname || '';
+                replyQuoteContext = `【对方正在引用回复的一条消息${refWho ? `（来自 ${refWho}）` : ''}：${refText.slice(0, 180)}】`;
+              }
+              if (!effectiveRefs.urls.length && !effectiveRefs.files.length) {
+                const refRefs = extractImageRefsFromOneBotMessage(refMsg?.message, refMsg?.raw_message);
+                if (refRefs.urls.length || refRefs.files.length) {
+                  effectiveRefs = refRefs;
+                  recentImages.set(convKey, { urls: refRefs.urls, files: refRefs.files, at: Date.now() });
+                }
               }
             }
           } catch {}
@@ -395,6 +434,9 @@ export function createQqOneBotService({
       const openLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
       const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
 
+      const allowGroupMcp = Boolean(isGroup && mcpClient?.getServers?.().some((s) => s.allowInGroup));
+      const allowThisMcp = isOwnerPrivate || allowGroupMcp;
+      if (eventEpoch !== sessionEpoch) return;
       const { result } = await runChatWithProactiveSearch({
         llmEngine,
         personaEngine,
@@ -402,12 +444,13 @@ export function createQqOneBotService({
         biliExplorer,
         egoExplorer: isOwnerPrivate ? egoExplorer : null,
         visionEngine,
-        mcpClient,
+        mcpClient: allowThisMcp ? mcpClient : null,
         traceHub,
         channel: 'qq',
         personaChannel: isGroup ? 'qq_group' : 'qq_private',
         role: cfg.thinking?.applyToQq ? 'thinking' : 'chat',
         proactiveRole: cfg.thinking?.applyToProactiveSearch ? 'thinking' : '',
+        allowMcp: allowThisMcp,
         ...(isOwnerPrivate ? { memoryVault, allowArchive: true, allowBrowser: true } : {}),
         memoryBlock: combinedMemoryBlock,
         initialOnline: initialOnlineMerged,
@@ -454,17 +497,28 @@ export function createQqOneBotService({
       }
 
       // 5. 分段发送回 OneBot HTTP
+      if (eventEpoch !== sessionEpoch) {
+        traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'filtered', summary: 'QQ 通道已停止，取消发送已生成的回复', meta: { convKey } });
+        return;
+      }
       const segments = qq.splitLongReplies !== false
         ? splitMessageBySentences(replyText, qq.maxSingleMessageChars || 450)
         : [replyText];
 
+      let sentAnySegment = false;
       for (const seg of segments) {
+        if (eventEpoch !== sessionEpoch) {
+          traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'filtered', summary: 'QQ 通道已停止，中止后续分段发送', meta: { convKey } });
+          return;
+        }
         if (isGroup) {
           await callOneBotHttp('send_group_msg', { group_id: Number(groupId), message: seg });
         } else {
           await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: seg });
         }
+        sentAnySegment = true;
       }
+      if (!sentAnySegment) return;
 
       if (memoryLifecycle) {
         memoryLifecycle.appendConversationTurn(historyKey, {
@@ -506,64 +560,75 @@ export function createQqOneBotService({
 
   async function start({ force = false } = {}) {
     if (running) return status();
-    const surfcoreActive = await probeTcpPort(3100);
-    if (surfcoreActive && !force) {
-      const msg = '检测到旧 SurfCore bridge（端口 3100）仍在运行！为防止同一条 QQ 消息被回复两次，请先停止旧 bridge，或在客户端勾选强制启动。';
-      lastError = msg;
-      throw new Error(msg);
-    }
-
-    const { wsUrl, wsToken } = resolveConnectionParams();
+    sessionEpoch += 1;
+    const startEpoch = sessionEpoch;
     running = true;
     lastError = '';
-
     try {
-      selfInfo = await callOneBotHttp('get_login_info', {});
-    } catch (err) {
-      lastError = `探测 OneBot HTTP 失败（将继续尝试 WS）：${err?.message || err}`;
-    }
-
-    const connectWs = () => {
-      if (!running) return;
-      const finalUrl = wsToken
-        ? `${wsUrl}${wsUrl.includes('?') ? '&' : '?'}access_token=${encodeURIComponent(wsToken)}`
-        : wsUrl;
-      try {
-        ws = new WebSocketImpl(finalUrl);
-        ws.addEventListener('open', () => {
-          connected = true;
-          lastError = '';
-          traceHub.record({ channel: 'qq', stage: 'info', summary: `已直连 SnowLuma OneBot WS（无需 DSH）` });
-        });
-        ws.addEventListener('message', (evt) => {
-          try {
-            const parsed = JSON.parse(String(evt.data ?? ''));
-            void handleOneBotEvent(parsed);
-          } catch {}
-        });
-        ws.addEventListener('close', () => {
-          connected = false;
-          if (running) {
-            reconnectTimer = setTimeout(connectWs, 4000);
-          }
-        });
-        ws.addEventListener('error', () => {
-          connected = false;
-          lastError = 'OneBot WebSocket 连接异常，等待重连';
-        });
-      } catch (err) {
-        connected = false;
-        lastError = String(err?.message || err);
+      const surfcoreActive = await probeTcpPort(3100);
+      if (surfcoreActive && !force) {
+        const msg = '检测到旧 SurfCore bridge（端口 3100）仍在运行！为防止同一条 QQ 消息被回复两次，请先停止旧 bridge，或在客户端勾选强制启动。';
+        lastError = msg;
+        running = false;
+        throw new Error(msg);
       }
-    };
+      if (!running || startEpoch !== sessionEpoch) return status();
 
-    connectWs();
-    return status();
+      const { wsUrl, wsToken } = resolveConnectionParams();
+      try {
+        selfInfo = await callOneBotHttp('get_login_info', {});
+      } catch (err) {
+        lastError = `探测 OneBot HTTP 失败（将继续尝试 WS）：${err?.message || err}`;
+      }
+      if (!running || startEpoch !== sessionEpoch) return status();
+
+      const connectWs = () => {
+        if (!running || startEpoch !== sessionEpoch) return;
+        const finalUrl = wsToken
+          ? `${wsUrl}${wsUrl.includes('?') ? '&' : '?'}access_token=${encodeURIComponent(wsToken)}`
+          : wsUrl;
+        try {
+          ws = new WebSocketImpl(finalUrl);
+          ws.addEventListener('open', () => {
+            if (startEpoch !== sessionEpoch) { try { ws.close(); } catch {} return; }
+            connected = true;
+            lastError = '';
+            traceHub.record({ channel: 'qq', stage: 'info', summary: `已直连 SnowLuma OneBot WS（无需 DSH）` });
+          });
+          ws.addEventListener('message', (evt) => {
+            try {
+              const parsed = JSON.parse(String(evt.data ?? ''));
+              void handleOneBotEvent(parsed, startEpoch);
+            } catch {}
+          });
+          ws.addEventListener('close', () => {
+            connected = false;
+            if (running && startEpoch === sessionEpoch) {
+              reconnectTimer = setTimeout(connectWs, 4000);
+            }
+          });
+          ws.addEventListener('error', () => {
+            connected = false;
+            lastError = 'OneBot WebSocket 连接异常，等待重连';
+          });
+        } catch (err) {
+          connected = false;
+          lastError = String(err?.message || err);
+        }
+      };
+
+      connectWs();
+      return status();
+    } catch (err) {
+      running = false;
+      throw err;
+    }
   }
 
   function stop() {
     running = false;
     connected = false;
+    sessionEpoch += 1;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -683,7 +748,11 @@ export function createQqOneBotService({
     const segments = cfg.qq?.splitLongReplies !== false
       ? splitMessageBySentences(clean, cfg.qq?.maxSingleMessageChars || 450)
       : [clean];
+    const sendEpoch = sessionEpoch;
     for (let i = 0; i < segments.length; i += 1) {
+      if (sendEpoch !== sessionEpoch) {
+        return { ok: false, reason: 'bridge_stopped_during_send' };
+      }
       await callOneBotHttp('send_private_msg', { user_id: Number(target), message: segments[i] });
       if (i + 1 < segments.length) await new Promise((r) => setTimeout(r, 350));
     }

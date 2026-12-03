@@ -78,6 +78,73 @@ export async function assertSafePublicUrl(rawUrl, { lookupImpl = dns.lookup } = 
   return u;
 }
 
+function stripCrossOriginAuthHeaders(hdrs) {
+  const clean = {};
+  for (const [k, v] of Object.entries(hdrs || {})) {
+    const low = k.toLowerCase();
+    if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization' || low === 'x-api-key') continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+export async function safeFetchPublic(rawUrl, {
+  fetchImpl = globalThis.fetch,
+  lookupImpl = dns.lookup,
+  headers = {},
+  timeoutMs = 10000,
+  maxRedirects = 4,
+} = {}) {
+  let currentUrl = (await assertSafePublicUrl(rawUrl, { lookupImpl })).href;
+  let activeHeaders = { ...(headers || {}) };
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const res = await fetchImpl(currentUrl, {
+      headers: activeHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers?.get?.('location') || '';
+      try { await res.body?.cancel?.(); } catch {}
+      if (!loc) return { res, finalUrl: res.url || currentUrl };
+      if (hop >= maxRedirects) throw new Error('重定向次数过多');
+      const nextUrl = new URL(loc, currentUrl).href;
+      const safeNext = await assertSafePublicUrl(nextUrl, { lookupImpl });
+      if (safeNext.origin !== new URL(currentUrl).origin) {
+        activeHeaders = stripCrossOriginAuthHeaders(activeHeaders);
+      }
+      currentUrl = safeNext.href;
+      continue;
+    }
+    return { res, finalUrl: res.url || currentUrl };
+  }
+  throw new Error('重定向次数过多');
+}
+
+export async function readResponseBytesLimited(res, maxBytes = 1_500_000) {
+  if (!res?.body?.getReader) {
+    const ab = await res.arrayBuffer();
+    const buf = Buffer.from(ab);
+    if (buf.length > maxBytes) throw new Error(`响应体积超过上限 (${maxBytes} 字节)`);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = Buffer.from(value);
+    total += chunk.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch {}
+      throw new Error(`响应体积超过上限 (${maxBytes} 字节)`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, total);
+}
+
 export function parseDdgHtml(html, limit = 8) {
   const rows = [];
   const seen = new Set();
@@ -386,7 +453,7 @@ export function createWebExplorer(configStore, traceHub, {
     throw new Error(`联网搜索暂不可用（${errors.join('；')}）`);
   }
 
-  async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 3500, autoEgoFallback = true } = {}) {
+  async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 3500, autoEgoFallback = true, allowAuthenticated = true } = {}) {
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
     const xStatusMatch = /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(safeUrl.hostname)
       ? /^\/([A-Za-z0-9_]{1,30})\/status\/(\d+)/.exec(safeUrl.pathname)
@@ -415,13 +482,15 @@ export function createWebExplorer(configStore, traceHub, {
       } catch {}
     }
     const cfg = configStore?.load?.() || {};
-    const existingProfile = findExistingDomainProfile(safeUrl.hostname, {
-      autonomousDir: cfg.paths?.autonomousDir || '',
-      dataDir: configStore?.dataDir || '',
-    });
+    const existingProfile = allowAuthenticated
+      ? findExistingDomainProfile(safeUrl.hostname, {
+        autonomousDir: cfg.paths?.autonomousDir || '',
+        dataDir: configStore?.dataDir || '',
+      })
+      : '';
     const isBiliDomain = safeUrl.hostname === 'bilibili.com' || safeUrl.hostname.endsWith('.bilibili.com');
-    const biliHeaders = isBiliDomain ? loadBiliReadOnlyHeaders() : null;
-    const canUseEgo = Boolean(egoRenderImpl || findEgoBrowser());
+    const biliHeaders = (allowAuthenticated && isBiliDomain) ? loadBiliReadOnlyHeaders() : null;
+    const canUseEgo = allowAuthenticated && Boolean(egoRenderImpl || findEgoBrowser());
 
     async function tryEgoOrHeadless(preferProfile = false) {
       if (preferProfile && existingProfile) {
@@ -444,10 +513,13 @@ export function createWebExplorer(configStore, traceHub, {
 
     let html = '';
     let mode = 'http';
-    if (renderJs || engine === 'ego') {
+    if (allowAuthenticated && (renderJs || engine === 'ego')) {
       const rendered = await tryEgoOrHeadless(engine !== 'ego' && Boolean(existingProfile));
       html = rendered.html;
       mode = rendered.mode;
+    } else if (renderJs && renderImpl) {
+      html = await renderImpl(safeUrl.href);
+      mode = 'headless_js';
     } else {
       const headers = {
         'user-agent': UA,
@@ -455,13 +527,17 @@ export function createWebExplorer(configStore, traceHub, {
         ...(biliHeaders || {}),
       };
       let httpErr = null;
+      let resolvedHref = safeUrl.href;
       try {
-        const res = await fetchImpl(safeUrl.href, { headers, signal: AbortSignal.timeout(10000) });
+        const fetched = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers, timeoutMs: 10000 });
+        resolvedHref = fetched.finalUrl || safeUrl.href;
+        const res = fetched.res;
         if (!res.ok) {
           httpErr = new Error(`抓取失败 HTTP ${res.status}`);
           httpErr.status = res.status;
         } else {
-          html = (await res.text()).slice(0, 1_500_000);
+          const buf = await readResponseBytesLimited(res, 1_500_000);
+          html = buf.toString('utf8');
           if (biliHeaders) mode = 'http_bili_auth';
         }
       } catch (err) {
@@ -469,6 +545,7 @@ export function createWebExplorer(configStore, traceHub, {
       }
 
       if (httpErr) {
+        if (/SSRF/i.test(String(httpErr?.message || ''))) throw httpErr;
         if ((httpErr.status === 401 || httpErr.status === 403) && existingProfile) {
           const rendered = await tryEgoOrHeadless(true);
           html = rendered.html;
@@ -509,10 +586,11 @@ export function createWebExplorer(configStore, traceHub, {
 
   async function readRss({ url, limit = 10 } = {}) {
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
-    const res = await fetchImpl(safeUrl.href, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(9000) });
+    const { res, finalUrl } = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers: { 'user-agent': UA }, timeoutMs: 9000 });
     if (!res.ok) throw new Error(`RSS 拉取失败 HTTP ${res.status}`);
-    const items = parseRssOrAtom(await res.text(), Math.max(1, Math.min(25, Number(limit) || 10)));
-    return { ok: true, url: safeUrl.href, count: items.length, items };
+    const xml = (await readResponseBytesLimited(res, 1_500_000)).toString('utf8');
+    const items = parseRssOrAtom(xml, Math.max(1, Math.min(25, Number(limit) || 10)));
+    return { ok: true, url: finalUrl || safeUrl.href, count: items.length, items };
   }
 
   return {

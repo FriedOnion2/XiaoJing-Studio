@@ -28,15 +28,16 @@ const DANGEROUS_PATTERNS = [
 ];
 
 export function normalizeRelPath(relPath) {
-  return String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  return path.posix.normalize(String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim());
 }
 
 export function assertAllowedCodeTarget(appRoot, relPath) {
   const norm = normalizeRelPath(relPath);
-  if (!norm || norm.includes('..') || /^[A-Za-z]:/.test(norm)) {
+  const cmpKey = process.platform === 'win32' ? norm.toLowerCase() : norm;
+  if (!norm || norm === '.' || norm.startsWith('../') || norm.includes('/../') || norm.includes('..') || /^[A-Za-z]:/.test(norm)) {
     throw new Error(`非法路径（禁止越界或绝对路径）：${relPath}`);
   }
-  if (FORBIDDEN_CODE_FILES.has(norm)) {
+  if (FORBIDDEN_CODE_FILES.has(cmpKey)) {
     throw new Error(`触及硬安全红线，禁止自我修改受保护文件：${norm}`);
   }
   if (!/^(?:src|ui)\/[A-Za-z0-9._/-]+\.(?:mjs|js|css|html)$/.test(norm)) {
@@ -47,7 +48,7 @@ export function assertAllowedCodeTarget(appRoot, relPath) {
   if (!abs.startsWith(rootResolved + path.sep)) {
     throw new Error(`路径越界：${norm}`);
   }
-  return { norm, abs };
+  return { norm, cmpKey, abs };
 }
 
 export function scanCodeSafety(text, { isSkill = false } = {}) {
@@ -70,6 +71,8 @@ export function buildSimpleDiff(beforeText, afterText, label = '') {
   let j = 0;
   let changes = 0;
   while (i < a.length || j < b.length) {
+    const prevI = i;
+    const prevJ = j;
     if (i < a.length && j < b.length && a[i] === b[j]) {
       i += 1; j += 1;
       continue;
@@ -82,6 +85,10 @@ export function buildSimpleDiff(beforeText, afterText, label = '') {
     if (j < b.length && (i >= a.length || a[i - 1] !== b[j])) {
       lines.push(`+ ${b[j]}`);
       j += 1;
+    }
+    if (i === prevI && j === prevJ) {
+      if (i < a.length) { lines.push(`- ${a[i]}`); i += 1; }
+      if (j < b.length) { lines.push(`+ ${b[j]}`); j += 1; }
     }
     if (lines.length >= 120) {
       lines.push('...（Diff 过长已截断）');
@@ -120,9 +127,9 @@ export function verifyCodeProposalInSandbox({
     copyDirShallow(path.join(appRoot, 'tests'), path.join(sandbox, 'tests'));
 
     const diffs = [];
-    const touchedMjs = [];
+    const touchedMjsMap = new Map();
     for (const edit of edits) {
-      const { norm } = assertAllowedCodeTarget(appRoot, edit.file);
+      const { norm, cmpKey } = assertAllowedCodeTarget(appRoot, edit.file);
       const sbxFile = path.join(sandbox, norm);
       if (!fs.existsSync(sbxFile)) throw new Error(`目标文件不存在：${norm}`);
       const before = fs.readFileSync(sbxFile, 'utf8');
@@ -136,8 +143,9 @@ export function verifyCodeProposalInSandbox({
       const after = before.replace(target, replacement);
       fs.writeFileSync(sbxFile, after, 'utf8');
       diffs.push(buildSimpleDiff(before, after, norm).text);
-      if (norm.endsWith('.mjs')) touchedMjs.push({ norm, sbxFile });
+      if (norm.toLowerCase().endsWith('.mjs')) touchedMjsMap.set(cmpKey, { norm, sbxFile });
     }
+    const touchedMjs = [...touchedMjsMap.values()];
 
     for (const f of touchedMjs) {
       const chk = spawnSync(nodeBin, ['--check', f.sbxFile], { encoding: 'utf8', timeout: 15000, windowsHide: true });
@@ -153,23 +161,38 @@ export function verifyCodeProposalInSandbox({
       }
     }
 
-    let testOutput = '已跳过测试';
+    let testOutput = '已通过静态安全与语法校验；动态测试将在人工点击批准后执行';
     let testsOk = true;
+    let testsExecuted = false;
     if (runTests && fs.existsSync(path.join(sandbox, 'tests', 'test-all.mjs'))) {
+      const sbxTmp = path.join(sandbox, '.tmp');
+      fs.mkdirSync(sbxTmp, { recursive: true });
+      const cleanEnv = {
+        PATH: process.env.PATH || '',
+        SystemRoot: process.env.SystemRoot || 'C:\\Windows',
+        ComSpec: process.env.ComSpec || '',
+        TEMP: sbxTmp,
+        TMP: sbxTmp,
+        HOME: sbxTmp,
+        USERPROFILE: sbxTmp,
+      };
       const tr = spawnSync(nodeBin, [path.join(sandbox, 'tests', 'test-all.mjs')], {
         cwd: sandbox,
+        env: cleanEnv,
         encoding: 'utf8',
         timeout: 45000,
         windowsHide: true,
       });
       testOutput = `${tr.stdout || ''}\n${tr.stderr || ''}`.trim().slice(-800);
       testsOk = tr.status === 0;
+      testsExecuted = true;
     }
 
     return {
       ok: testsOk,
       syntaxOk: true,
       testsOk,
+      testsExecuted,
       diffText: diffs.join('\n\n').slice(0, 6000),
       testSummary: testOutput,
       error: testsOk ? '' : '沙盒自动化测试未通过，已拦截该升级包',

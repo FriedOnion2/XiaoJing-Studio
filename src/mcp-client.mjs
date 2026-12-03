@@ -12,11 +12,20 @@ function normalizeArgs(args) {
   return args;
 }
 
-function parseSseOrJson(text) {
+const MAX_MCP_HTTP_BYTES = 1024 * 1024;
+
+function parseSseOrJson(text, expectId = null) {
   const raw = String(text || '').trim();
   if (!raw) return null;
   if (raw.startsWith('{') || raw.startsWith('[')) {
-    try { return JSON.parse(raw); } catch {}
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && expectId != null) {
+        return parsed.find((p) => p?.id === expectId) || null;
+      }
+      if (expectId != null && parsed?.id != null && parsed.id !== expectId) return null;
+      return parsed;
+    } catch {}
   }
   const payloads = [];
   for (const line of raw.split(/\r?\n/)) {
@@ -27,7 +36,34 @@ function parseSseOrJson(text) {
       }
     }
   }
-  return payloads.length ? payloads[payloads.length - 1] : null;
+  if (!payloads.length) return null;
+  if (expectId != null) {
+    return payloads.find((p) => p?.id === expectId) || null;
+  }
+  return payloads[payloads.length - 1];
+}
+
+async function readTextLimited(res, maxBytes = MAX_MCP_HTTP_BYTES) {
+  if (!res?.body?.getReader) {
+    const t = await res.text();
+    if (Buffer.byteLength(t, 'utf8') > maxBytes) throw new Error(`MCP 响应超过 ${maxBytes} 字节上限`);
+    return t;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = Buffer.from(value);
+    total += chunk.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch {}
+      throw new Error(`MCP 响应超过 ${maxBytes} 字节上限`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
 }
 
 function flattenToolResult(result) {
@@ -70,6 +106,18 @@ export function createMcpClient({ configStore, traceHub = null, fetchImpl = glob
         if (err) reject(err);
         else resolve(responses);
       };
+      let nextIdx = 0;
+      const writeNext = (req) => {
+        if (!req || settled) return;
+        child.stdin?.write(`${JSON.stringify(req)}\n`, 'utf8');
+      };
+      const flushTailRequests = () => {
+        while (nextIdx < requests.length) {
+          writeNext(requests[nextIdx]);
+          nextIdx += 1;
+        }
+      };
+
       const timer = setTimeout(() => finish(new Error(`MCP Stdio 超时 (${timeoutMs}ms)`)), timeoutMs);
       child.stdout?.on('data', (chunk) => {
         buf += chunk.toString('utf8');
@@ -82,7 +130,13 @@ export function createMcpClient({ configStore, traceHub = null, fetchImpl = glob
             const msg = JSON.parse(line);
             if (msg?.id != null) {
               responses.set(msg.id, msg);
-              if (wantIds.size && [...wantIds].every((id) => responses.has(id))) finish();
+              if (requests[0]?.id != null && msg.id === requests[0].id && nextIdx === 1) {
+                flushTailRequests();
+              }
+              if (wantIds.size && [...wantIds].every((id) => responses.has(id))) {
+                try { child.stdin?.end(); } catch {}
+                finish();
+              }
             }
           } catch {}
         }
@@ -93,8 +147,13 @@ export function createMcpClient({ configStore, traceHub = null, fetchImpl = glob
         if (!settled) finish(responses.size ? null : new Error(`MCP 退出(${code})：${redactSensitiveText(errBuf)}`));
       });
       try {
-        for (const req of requests) child.stdin?.write(`${JSON.stringify(req)}\n`, 'utf8');
-        child.stdin?.end();
+        if (requests.length > 0) {
+          writeNext(requests[0]);
+          nextIdx = 1;
+          if (requests[0].id == null || requests.length === 1) {
+            flushTailRequests();
+          }
+        }
       } catch (e) { finish(e); }
     });
   }
@@ -116,7 +175,8 @@ export function createMcpClient({ configStore, traceHub = null, fetchImpl = glob
       if (sid) sessionId = sid;
       if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
       if (req.id != null) {
-        const parsed = parseSseOrJson(await res.text());
+        const bodyText = await readTextLimited(res, MAX_MCP_HTTP_BYTES);
+        const parsed = parseSseOrJson(bodyText, req.id);
         if (parsed) responses.set(req.id, parsed);
       }
     }
@@ -154,18 +214,22 @@ export function createMcpClient({ configStore, traceHub = null, fetchImpl = glob
     return { ok: true, id: srv.id || '', tools };
   }
 
-  async function callTool({ serverId, toolName, args = {}, isGroup = false, channel = 'direct', correlationId = '' }) {
+  async function callTool({ serverId, toolName, args = {}, isGroup = false, isOwner = true, channel = 'direct', correlationId = '' }) {
     const srv = getServers().find((s) => s.id === serverId);
     if (!srv) throw new Error(`未找到已启用的 MCP 服务「${serverId}」`);
     if (isGroup && !srv.allowInGroup) throw new Error(`安全边界：MCP「${serverId}」未开启群聊放行`);
+    if (!isGroup && !isOwner && !srv.allowInGroup) throw new Error(`安全边界：MCP「${serverId}」仅限主人使用`);
     const result = await runSequence(srv, { method: 'tools/call', params: { name: toolName, arguments: normalizeArgs(args) } }, Number(srv.timeoutMs) || 15000);
     const text = flattenToolResult(result).replace(/\s+\n/g, '\n').trim().slice(0, 1400);
+    if (result?.isError) {
+      throw new Error(text || `MCP 工具 ${serverId}.${toolName} 返回执行错误`);
+    }
     traceHub?.record({ correlationId, channel, stage: 'recall', summary: `调用 MCP ${serverId}.${toolName}（返回 ${text.length} 字）` });
     return { ok: true, text, serverId, toolName };
   }
 
-  function buildMcpPromptSection({ isGroup = false } = {}) {
-    const servers = getServers().filter((s) => !isGroup || s.allowInGroup);
+  function buildMcpPromptSection({ isGroup = false, isOwner = true } = {}) {
+    const servers = getServers().filter((s) => s.allowInGroup || (!isGroup && isOwner));
     if (!servers.length) return '';
     const lines = servers.map((s) => {
       const toolStr = (s.tools || []).length

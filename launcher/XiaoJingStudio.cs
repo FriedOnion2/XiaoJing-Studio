@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -42,8 +43,8 @@ namespace XiaoJingStudio
 
     sealed class StudioForm : Form
     {
-        private const int Port = 3210;
-        private const string BaseUrl = "http://127.0.0.1:3210/";
+        private readonly int _port;
+        private readonly string _baseUrl;
         private readonly string _appDir;
         private readonly string _logFile;
         private readonly EventWaitHandle _showEvent;
@@ -65,6 +66,24 @@ namespace XiaoJingStudio
             return exeDir;
         }
 
+        private static int ResolveConfiguredPort(string dataDir)
+        {
+            int p;
+            try
+            {
+                string cfgPath = Path.Combine(dataDir, "config.json");
+                if (File.Exists(cfgPath))
+                {
+                    string raw = File.ReadAllText(cfgPath, Encoding.UTF8);
+                    var m = Regex.Match(raw, "\"server\"\\s*:\\s*\\{[\\s\\S]*?\"port\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase);
+                    if (m.Success && int.TryParse(m.Groups[1].Value, out p) && p > 0 && p <= 65535) return p;
+                }
+            }
+            catch { }
+            if (int.TryParse(Environment.GetEnvironmentVariable("XIAOJING_PORT"), out p) && p > 0 && p <= 65535) return p;
+            return 3210;
+        }
+
         public StudioForm(EventWaitHandle showEvent)
         {
             _showEvent = showEvent;
@@ -72,6 +91,8 @@ namespace XiaoJingStudio
             string dataDir = Path.Combine(_appDir, "data");
             Directory.CreateDirectory(dataDir);
             _logFile = Path.Combine(dataDir, "launcher.log");
+            _port = ResolveConfiguredPort(dataDir);
+            _baseUrl = "http://127.0.0.1:" + _port + "/";
 
             Icon appIcon = Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location) ?? SystemIcons.Application;
             Text = "小鲸独立舱 · XiaoJing Studio";
@@ -205,6 +226,8 @@ namespace XiaoJingStudio
                 };
                 _webView.CoreWebView2.WebMessageReceived += async (s, e) =>
                 {
+                    Uri srcUri;
+                    if (!Uri.TryCreate(e.Source, UriKind.Absolute, out srcUri) || srcUri.Host != "127.0.0.1" || srcUri.Port != _port) return;
                     string msg = "";
                     try { msg = e.TryGetWebMessageAsString(); } catch { }
                     if (msg == "restart-server") await RestartBackendAsync();
@@ -214,7 +237,7 @@ namespace XiaoJingStudio
                     _webView.Visible = true;
                     _splash.Visible = false;
                 };
-                _webView.CoreWebView2.Navigate(BaseUrl);
+                _webView.CoreWebView2.Navigate(_baseUrl);
             }
             catch (Exception ex)
             {
@@ -231,7 +254,7 @@ namespace XiaoJingStudio
             _webView.Visible = false;
             StopServer();
             bool ok = await Task.Run(() => EnsureServerRunning());
-            if (ok && _webView.CoreWebView2 != null) _webView.CoreWebView2.Navigate(BaseUrl);
+            if (ok && _webView.CoreWebView2 != null) _webView.CoreWebView2.Navigate(_baseUrl);
         }
 
         private static string FindNodeExe()
@@ -247,20 +270,28 @@ namespace XiaoJingStudio
             return null;
         }
 
-        private static bool IsServerAlive()
+        private bool IsServerAlive()
         {
             try
             {
                 using (var tcp = new TcpClient())
                 {
-                    var ar = tcp.BeginConnect("127.0.0.1", Port, null, null);
+                    var ar = tcp.BeginConnect("127.0.0.1", _port, null, null);
                     if (!ar.AsyncWaitHandle.WaitOne(300)) return false;
                     tcp.EndConnect(ar);
                 }
-                var req = (HttpWebRequest)WebRequest.Create(BaseUrl);
+                var req = (HttpWebRequest)WebRequest.Create(_baseUrl + "api/health");
                 req.Proxy = null;
                 req.Timeout = 1200;
-                using (var resp = (HttpWebResponse)req.GetResponse()) return (int)resp.StatusCode == 200;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    if ((int)resp.StatusCode != 200) return false;
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string body = sr.ReadToEnd();
+                        return body.IndexOf("xiaojing-studio", StringComparison.OrdinalIgnoreCase) >= 0;
+                    }
+                }
             }
             catch { return false; }
         }

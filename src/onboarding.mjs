@@ -39,7 +39,9 @@ export function buildStarterIdentity({ roleName = '小鲸', ownerTitle = '主人
 export function getOnboardingStatus(configStore) {
   const cfg = configStore.load();
   const idPath = String(cfg.paths?.identityFile || '').trim();
-  const identityReady = Boolean(idPath && fs.existsSync(idPath) && fs.readFileSync(idPath, 'utf8').trim().length >= 30);
+  const idText = (idPath && fs.existsSync(idPath)) ? fs.readFileSync(idPath, 'utf8').trim() : '';
+  const identityReady = idText.length >= 30;
+  const identityTooShort = idText.length > 0 && idText.length < 30;
 
   const secrets = configStore.getMaskedSecretsSummary(cfg);
   const providers = cfg.llm?.providers || [];
@@ -47,17 +49,15 @@ export function getOnboardingStatus(configStore) {
   let modelReady = false;
   if (active?.transport === 'agy-cli') {
     modelReady = Boolean(resolveAgyBinary(active.cliPath || '').found);
-  }
-  if (!modelReady) {
-    modelReady = providers.some((p) => (
-      (p.transport !== 'agy-cli' && Boolean(secrets.providers?.[p.id]?.configured))
-      || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(String(p.baseURL || ''))
-    )) || Object.values(secrets.roles || {}).some((r) => r?.configured);
+  } else if (active) {
+    modelReady = Boolean(secrets.providers?.[active.id]?.configured)
+      || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(String(active.baseURL || ''));
   }
 
   return {
     needsOnboarding: !identityReady || !modelReady,
     identityReady,
+    identityTooShort,
     modelReady,
     qqConfigured: Boolean(cfg.qq?.ownerQQ || cfg.qq?.enabled),
     identityPath: idPath,

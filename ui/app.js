@@ -261,6 +261,7 @@
       const decoder = new TextDecoder('utf-8');
       let buf = '';
       let evName = 'message';
+      let gotTerminalEvent = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -289,6 +290,7 @@
               assistantBubble.bodyEl.textContent = fullText;
               $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
             } else if (evName === 'done') {
+              gotTerminalEvent = true;
               assistantBubble.bodyEl.textContent = payload.text || fullText || '(空回复)';
               const u = payload.usage || {};
               assistantBubble.metaEl.textContent = `${payload.model || ''} · ${payload.latencyMs || 0}ms · ${u.totalTokens || 0} tok · ¥${Number(u.costCNY || 0).toFixed(4)} · rev:${payload.revision || '--'}`;
@@ -302,16 +304,25 @@
               }
               void loadOverview();
             } else if (evName === 'error') {
+              gotTerminalEvent = true;
               throw new Error(payload.message || '上游模型调用失败');
             }
           }
         }
       }
+      if (!gotTerminalEvent) {
+        throw new Error('回复流提前结束（未收到完成信号），请重试');
+      }
       $('chatHint').textContent = '就绪 · 本地回环加密通道';
     } catch (err) {
+      if (!input.value.trim() && text) input.value = text;
+      if (!state.pendingImages.length && images.length) {
+        state.pendingImages = images;
+        renderPendingImages();
+      }
       assistantBubble.div.className = 'msg error';
-      assistantBubble.bodyEl.textContent = `调用失败：${err.message}`;
-      $('chatHint').textContent = '本轮失败（详细诊断已记入链路账本）';
+      assistantBubble.bodyEl.textContent = fullText ? `${fullText}\n\n[中断：${err.message}]` : `调用失败：${err.message}`;
+      $('chatHint').textContent = '本轮失败（已保留草稿，详细诊断已记入链路账本）';
       showToast(err.message, true);
     } finally {
       state.chatSending = false;
@@ -735,7 +746,9 @@
     if (banner) {
       banner.style.display = ob.needsOnboarding ? 'block' : 'none';
       const parts = [];
-      if (!ob.identityReady) parts.push('缺少初始人格 IDENTITY.md');
+      if (!ob.identityReady) {
+        parts.push(ob.identityTooShort ? '检测到 IDENTITY.md 不足 30 字（需人工补全或确认）' : '缺少初始人格 IDENTITY.md');
+      }
       if (!ob.modelReady) parts.push('尚未导入可用模型 API');
       $('onboardingStatusHint').textContent = parts.join(' · ');
     }
@@ -1339,7 +1352,15 @@
       const transport = $('mcpTransport').value;
       const rawTarget = $('mcpTarget').value.trim();
       if (!id || !rawTarget) return showToast('请填写 MCP ID 和命令或地址', true);
-      const parts = rawTarget.split(/\s+/).filter(Boolean);
+      const parseCmdArgs = (str) => {
+        const out = [];
+        const re = /"([^"]*)"|'([^']*)'|([^\s]+)/g;
+        let m;
+        while ((m = re.exec(str)) !== null) out.push(m[1] ?? m[2] ?? m[3]);
+        return out;
+      };
+      const parts = parseCmdArgs(rawTarget);
+      if (!parts.length) return showToast('请填写有效的 MCP 命令或地址', true);
       const body = transport === 'http'
         ? { id, name: id, transport: 'http', url: rawTarget }
         : { id, name: id, transport: 'stdio', command: parts[0], args: parts.slice(1) };

@@ -30,8 +30,8 @@ export function sha256Short(text) {
 export function parseMarkdownSections(markdown) {
   const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n');
   const sections = [];
-  let current = { id: 'sec-0', level: 0, title: '(前言)', parentTitle: '', lines: [], startLine: 1 };
-  let currentL2Title = '';
+  let current = { id: 'sec-0', level: 0, title: '(前言)', parentTitle: '', parentTitles: [], lines: [], startLine: 1 };
+  const activeTitles = ['', '', '', '', ''];
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -42,12 +42,15 @@ export function parseMarkdownSections(markdown) {
       }
       const level = match[1].length;
       const title = match[2].trim();
-      if (level <= 2) currentL2Title = level === 2 ? title : '';
+      activeTitles[level] = title;
+      for (let k = level + 1; k <= 4; k += 1) activeTitles[k] = '';
+      const ancestors = activeTitles.slice(2, level).filter(Boolean);
       current = {
         id: `sec-${sections.length + 1}`,
         level,
         title,
-        parentTitle: level > 2 ? currentL2Title : '',
+        parentTitle: ancestors[0] || '',
+        parentTitles: ancestors,
         lines: [line],
         startLine: i + 1,
       };
@@ -90,7 +93,9 @@ export function selectPersonaByBudget(markdown, {
   const included = [];
   let used = 0;
 
-  const matchesKey = (sec, needle) => sec.title.includes(needle) || (sec.parentTitle && sec.parentTitle.includes(needle));
+  const matchesKey = (sec, needle) => sec.title.includes(needle)
+    || (sec.parentTitles || []).some((pt) => pt.includes(needle))
+    || (sec.parentTitle && sec.parentTitle.includes(needle));
 
   const isExcluded = (sec) => {
     for (const ex of excluded) {
@@ -351,12 +356,18 @@ export function createPersonaEngine(configStore) {
     // ── 二、动态尾部（不破坏静态前缀缓存）：当前时间 + 按需情境章节 + 长期记忆 + 联网资料 ──
     const dynamicParts = [`【当前本地时间】${timeStr}`];
 
-    // 情境章节按需唤醒：当话题命中未被常驻选中的章节关键词时，动态挂载该节（≤1200字）
+    // 情境章节按需唤醒：当话题命中未被常驻选中的章节关键词时，动态挂载该节（≤1200字，遵守排除与群聊脱敏）
     const triggeredSections = [];
     const cleanQuery = String(queryText || '').trim();
     if (cleanQuery.length >= 2 && files.identityText) {
       const allSecs = parseMarkdownSections(files.identityText);
       const includedTitles = new Set(selected.report.filter((s) => s.included).map((s) => s.title));
+      const excludedHeadings = (cfg.persona?.excludedHeadings || []).map((s) => String(s || '').trim()).filter(Boolean);
+      const isExcludedSec = (sec) => excludedHeadings.some(
+        (ex) => sec.title.includes(ex)
+          || (sec.parentTitles || []).some((pt) => pt.includes(ex))
+          || (sec.parentTitle && sec.parentTitle.includes(ex)),
+      );
       const rules = [
         { matchRe: /立场|观点|怎么看|AI|意识|感情|隐私/, titleRe: /几个话题上我的立场/ },
         { matchRe: /报错|bug|排错|日志|脚本|踩坑|修复|改代码|文档/, titleRe: /踩过的坑|先查文档/ },
@@ -365,9 +376,11 @@ export function createPersonaEngine(configStore) {
       for (const r of rules) {
         if (!r.matchRe.test(cleanQuery)) continue;
         for (const sec of allSecs) {
-          if (includedTitles.has(sec.title) || triggeredSections.includes(sec.title)) continue;
+          if (includedTitles.has(sec.title) || triggeredSections.includes(sec.title) || isExcludedSec(sec)) continue;
           if (!r.titleRe.test(sec.title)) continue;
-          const snippet = sec.text.slice(0, 1200);
+          const rawText = channel === 'qq_group' ? sanitizeForGroup(sec.text) : sec.text;
+          if (!rawText) continue;
+          const snippet = rawText.slice(0, 1200);
           if (addedCtx + snippet.length > 1600) break;
           dynamicParts.push(`【情境按需唤醒规则 · ${sec.title}】\n${snippet}`);
           triggeredSections.push(sec.title);

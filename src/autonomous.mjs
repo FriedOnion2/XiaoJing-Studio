@@ -211,6 +211,7 @@ export function createAutonomousLoop({
     let biliDmBlock = '';
     const newOwnerDmKeys = [];
     const sharedBvids = [];
+    const newOwnerDmMessages = [];
     if (useLlm && !quietNow && biliExplorer?.fetchOwnerDmHistory) {
       try {
         const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 8 });
@@ -221,13 +222,9 @@ export function createAutonomousLoop({
             const key = m.msgKey || m.seqno || `${m.timestamp}:${m.text.slice(0, 24)}`;
             if (m.fromOwner && key && !seenSetDm.has(key)) {
               newOwnerDmKeys.push(key);
+              newOwnerDmMessages.push(m);
               const bvidMatch = m.sharedBvid || m.text?.match(/BV[0-9A-Za-z]{10}/)?.[0] || '';
               if (bvidMatch) sharedBvids.push(bvidMatch);
-              memoryLifecycle?.appendConversationTurn?.('direct', {
-                userContent: `（老爹在B站私信对我说）${m.text}`,
-                keepRecent: 16,
-                ownerChannel: 'bilibili_dm',
-              });
             }
           }
         }
@@ -453,15 +450,13 @@ export function createAutonomousLoop({
     });
 
     const replyText = normalizeHumanReply(llmRes.text || '');
-    const wantsSilence = !replyText || /^无[须需]打扰/.test(replyText);
+    const explicitSilence = /^无[须需]打扰/.test(replyText);
+    const wantsSilence = !replyText || explicitSilence;
 
-    // 记录已看过的 B 站 BV 号与已读私信 key，避免下次重复推同一个视频或重复收同一条消息
+    // 记录已看过的 B 站 BV 号（私信 key 仅在实际送达或模型明确判断无需回复时才记为已处理，失败时留待下轮重发）
     const seenState = readBiliSeen();
     for (const v of biliVideos) {
       if (v?.bvid && !seenState.seenBvids.includes(v.bvid)) seenState.seenBvids.push(v.bvid);
-    }
-    for (const k of newOwnerDmKeys) {
-      if (k && !seenState.seenDmKeys.includes(k)) seenState.seenDmKeys.push(k);
     }
     if (biliVideos.length > 0) seenState.lastShareKind = 'bili';
     else if (browseResult?.ok) seenState.lastShareKind = 'web';
@@ -550,6 +545,18 @@ export function createAutonomousLoop({
           pushSkipReason = String(err?.message || err).slice(0, 120);
           traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', level: 'warn', summary: `QQ 主动私信失败：${pushSkipReason}` });
         }
+      }
+    }
+    if (explicitSilence || biliDmPushed) {
+      for (const m of newOwnerDmMessages) {
+        memoryLifecycle?.appendConversationTurn?.('direct', {
+          userContent: `（老爹在B站私信对我说）${m.text}`,
+          keepRecent: 16,
+          ownerChannel: 'bilibili_dm',
+        });
+      }
+      for (const k of newOwnerDmKeys) {
+        if (k && !seenState.seenDmKeys.includes(k)) seenState.seenDmKeys.push(k);
       }
     }
     writeBiliSeen(seenState);

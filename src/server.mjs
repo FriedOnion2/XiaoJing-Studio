@@ -183,7 +183,9 @@ export function createXiaoJingApp({
   });
 
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
+  let directHistoryEpoch = 0;
   let lastDirectImages = { urls: [], at: 0 };
+  let probeCache = { at: 0, data: null, pending: null };
 
   function readDirectHistory() {
     try {
@@ -200,18 +202,39 @@ export function createXiaoJingApp({
 
   function isAuthorized(req, urlObj) {
     if (!isLoopbackOrigin(req.headers.origin)) return false;
-    const token = req.headers['x-xj-token'] || urlObj.searchParams.get('token') || '';
-    if (!token || token.length !== configStore.consoleToken.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(configStore.consoleToken));
+    const rawToken = req.headers['x-xj-token'] ?? urlObj.searchParams.get('token') ?? '';
+    const token = Array.isArray(rawToken) ? String(rawToken[0] || '') : String(rawToken);
+    if (!token) return false;
+    const a = Buffer.from(token, 'utf8');
+    const b = Buffer.from(String(configStore.consoleToken || ''), 'utf8');
+    if (a.length === 0 || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  async function getCachedRuntimeProbes() {
+    const now = Date.now();
+    if (probeCache.data && (now - probeCache.at) < 8000) return probeCache.data;
+    if (probeCache.pending) return probeCache.pending;
+    probeCache.pending = Promise.all([
+      memoryEngine.probeBge().catch(() => ({ ok: false })),
+      ttsClient.probe().catch(() => ({ ok: false })),
+      probeTcpPort(43129).catch(() => false),
+      probeTcpPort(3100).catch(() => false),
+    ]).then(([bge, tts, dshPort43129, surfcorePort3100]) => {
+      const data = { bge, tts, dshPort43129, surfcorePort3100 };
+      probeCache = { at: Date.now(), data, pending: null };
+      return data;
+    }).catch((err) => {
+      probeCache.pending = null;
+      throw err;
+    });
+    return probeCache.pending;
   }
 
   async function buildIndependenceStatus() {
     const cfg = configStore.load();
     const mem = memoryEngine.stats();
-    const bge = await memoryEngine.probeBge();
-    const tts = await ttsClient.probe();
-    const dshPort43129 = await probeTcpPort(43129);
-    const surfcorePort3100 = await probeTcpPort(3100);
+    const { bge, tts, dshPort43129, surfcorePort3100 } = await getCachedRuntimeProbes();
     const secrets = configStore.getMaskedSecretsSummary(cfg);
     const activeProvider = (cfg.llm?.providers || []).find((p) => p.id === cfg.llm?.activeProviderId) || cfg.llm?.providers?.[0];
     const isAgy = Boolean(activeProvider && isAgyCliProvider(activeProvider));
@@ -289,6 +312,11 @@ export function createXiaoJingApp({
   async function handleRequest(req, res) {
     const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = urlObj.pathname;
+
+    if (req.method === 'GET' && pathname === '/api/health') {
+      sendJson(res, 200, { ok: true, app: 'xiaojing-studio', port: Number(server.address()?.port || configStore.load().server?.port || 3210) });
+      return;
+    }
 
     // 静态前端资源（首页安全注入本机回环令牌，仅限 127.0.0.1）
     if (req.method === 'GET' && STATIC_UI_FILES.has(pathname)) {
@@ -641,6 +669,7 @@ export function createXiaoJingApp({
       }
 
       if (req.method === 'POST' && pathname === '/api/chat/clear') {
+        directHistoryEpoch += 1;
         saveDirectHistory([]);
         memoryLifecycle.clearConversation('direct');
         sendJson(res, 200, { ok: true });
@@ -648,6 +677,7 @@ export function createXiaoJingApp({
       }
 
       if (req.method === 'POST' && pathname === '/api/chat/send') {
+        const turnHistoryEpoch = directHistoryEpoch;
         const body = await readJsonBody(req, 14 * 1024 * 1024);
         const images = Array.isArray(body.images) ? body.images.filter((x) => typeof x === 'string' && x.startsWith('data:image/')).slice(0, 3) : [];
         const rawText = String(body.text ?? '').trim();
@@ -788,20 +818,23 @@ export function createXiaoJingApp({
 
           const cleanReply = normalizeHumanReply(result.text) || result.text;
           const nowIso = new Date().toISOString();
-          history.push({ id: `u-${Date.now()}`, role: 'user', content: userText, at: nowIso });
-          history.push({
-            id: `a-${Date.now()}`,
-            role: 'assistant',
-            content: cleanReply,
-            at: nowIso,
-            model: result.model,
-            requestId: result.requestId,
-            latencyMs: result.latencyMs,
-            usage: result.usage,
-            revision: promptPack.revision,
-          });
-          saveDirectHistory(history);
-          memoryLifecycle.appendConversationTurn('direct', { userContent: userText, assistantContent: cleanReply, keepRecent, ownerChannel: 'direct' });
+          if (directHistoryEpoch === turnHistoryEpoch) {
+            const latestHistory = readDirectHistory();
+            latestHistory.push({ id: `u-${Date.now()}`, role: 'user', content: userText, at: nowIso });
+            latestHistory.push({
+              id: `a-${Date.now()}`,
+              role: 'assistant',
+              content: cleanReply,
+              at: nowIso,
+              model: result.model,
+              requestId: result.requestId,
+              latencyMs: result.latencyMs,
+              usage: result.usage,
+              revision: promptPack.revision,
+            });
+            saveDirectHistory(latestHistory);
+            memoryLifecycle.appendConversationTurn('direct', { userContent: userText, assistantContent: cleanReply, keepRecent, ownerChannel: 'direct' });
+          }
 
           if (body.remember !== false) {
             memoryLifecycle.ingestChatTurn({ title: '独立舱对话', userText, replyText: cleanReply });
@@ -1066,7 +1099,7 @@ export function createXiaoJingApp({
         sendJson(res, 200, await selfEvolution.proposeCodeUpgrade({
           goal: body.goal || '',
           targetFiles: Array.isArray(body.targetFiles) ? body.targetFiles : [],
-          runSandboxTests: body.runSandboxTests !== false,
+          runSandboxTests: false,
         }));
         return;
       }
@@ -1132,7 +1165,13 @@ export function createXiaoJingApp({
   }
 
   const server = http.createServer((req, res) => {
-    void handleRequest(req, res);
+    handleRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        sendJson(res, 500, { ok: false, error: String(err?.message || err) });
+      } else {
+        try { res.end(); } catch {}
+      }
+    });
   });
 
   function listen(port = null, host = '127.0.0.1') {

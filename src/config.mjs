@@ -457,30 +457,57 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
     return next;
   }
 
+  let lastLoadError = '';
+
   function load() {
     const defaults = createDefaultConfig(dataDir);
+    if (!fs.existsSync(configFile)) {
+      lastLoadError = '';
+      atomicWriteFile(configFile, `${JSON.stringify(defaults, null, 2)}\n`, { mode: 0o600 });
+      return defaults;
+    }
     try {
       const raw = JSON.parse(fs.readFileSync(configFile, 'utf8').replace(/^\uFEFF/, ''));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        lastLoadError = '配置文件格式错误（顶层必须是 JSON 对象，已保留原文件未覆盖）';
+        return defaults;
+      }
+      lastLoadError = '';
       return deepMerge(defaults, raw);
-    } catch {
-      atomicWriteFile(configFile, `${JSON.stringify(defaults, null, 2)}\n`, { mode: 0o600 });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        lastLoadError = '';
+        atomicWriteFile(configFile, `${JSON.stringify(defaults, null, 2)}\n`, { mode: 0o600 });
+        return defaults;
+      }
+      // 保留损坏的原文件避免覆盖现场；仅返回内存兜底配置并记录可恢复错误
+      lastLoadError = `配置文件读取或 JSON 解析失败（已保留原文件未覆盖）：${String(err?.message || err).slice(0, 160)}`;
       return defaults;
     }
   }
 
   function save(patch) {
     const current = load();
+    if (lastLoadError) {
+      throw new Error(lastLoadError);
+    }
     const next = deepMerge(current, patch);
     backupFile(configFile, 'config');
     atomicWriteFile(configFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
     return next;
   }
 
-  function readSecrets() {
+  function readSecrets(throwOnCorrupt = false) {
+    if (!fs.existsSync(secretsFile)) return {};
     try {
       const raw = JSON.parse(fs.readFileSync(secretsFile, 'utf8').replace(/^\uFEFF/, ''));
-      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-    } catch {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        if (throwOnCorrupt) throw new Error('密钥文件顶层必须是 JSON 对象，已保留原文件未覆盖');
+        return {};
+      }
+      return raw;
+    } catch (err) {
+      if (throwOnCorrupt) throw new Error(`密钥文件解析失败（已保留原文件未覆盖）：${String(err?.message || err).slice(0, 120)}`);
       return {};
     }
   }
@@ -488,7 +515,7 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
   function setSecret(key, value) {
     const cleanKey = String(key ?? '').trim();
     if (!cleanKey || cleanKey.length > 120) throw new Error('无效的密钥键名');
-    const all = readSecrets();
+    const all = readSecrets(true);
     const val = String(value ?? '').trim();
     if (!val) delete all[cleanKey];
     else all[cleanKey] = val;

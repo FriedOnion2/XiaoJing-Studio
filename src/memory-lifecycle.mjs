@@ -66,6 +66,7 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
   const dataDir = configStore.dataDir;
   const shortTermFile = path.join(dataDir, 'short-term-memory.json');
   const stagingFile = path.join(dataDir, 'memory-staging.json');
+  let consolidateChain = Promise.resolve();
 
   const OPEN_LOOP_USER_RE = /提醒我|别忘了?|晚点(?:再|去|换)|改天再|明天(?:要|有|去)|后天(?:要|有|去)|下周(?:要|有|去)|面试|预约|帮我盯着/;
   const OPEN_LOOP_AI_RE = /晚点(?:换|再|接着|去)|回头再(?:查|看)|这条线[^。！？\n]{0,16}(?:接着查|再查)/;
@@ -313,97 +314,110 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
     return { action: 'staged', score: finalScore, reason: evalRes.reason, stagingId: item.id };
   }
 
-  async function consolidateStaging({ useLlm = false, forceAll = false, backfillLimit = 12 } = {}) {
-    const cfg = configStore.load();
-    const ttlHours = Math.max(1, Number(cfg.memory?.stagingTtlHours ?? 48));
-    const st = loadStaging();
-    const nowMs = Date.now();
-    let expired = 0;
-    let promoted = 0;
-    const kept = [];
-    const ready = [];
+  function consolidateStaging({ useLlm = false, forceAll = false, backfillLimit = 12 } = {}) {
+    const run = async () => {
+      const cfg = configStore.load();
+      const ttlHours = Math.max(1, Number(cfg.memory?.stagingTtlHours ?? 48));
+      const st = loadStaging();
+      const nowMs = Date.now();
+      let expired = 0;
+      let promoted = 0;
+      const consumedIds = new Set();
+      const ready = [];
 
-    for (const it of st.items) {
-      const ageHours = (nowMs - Date.parse(it.at || 0)) / 3_600_000;
-      if (!forceAll && Number.isFinite(ageHours) && ageHours > ttlHours && Number(it.score || 0) < 48) {
-        expired += 1;
-        continue;
+      for (const it of st.items) {
+        const ageHours = (nowMs - Date.parse(it.at || 0)) / 3_600_000;
+        if (!forceAll && Number.isFinite(ageHours) && ageHours > ttlHours && Number(it.score || 0) < 48) {
+          expired += 1;
+          if (it.id) consumedIds.add(it.id);
+          continue;
+        }
+        // 超过 15 分钟空闲、或达到 3 条批量、或强制整合时转正
+        if (forceAll || (Number.isFinite(ageHours) && ageHours >= 0.25) || st.items.length >= 3) {
+          ready.push(it);
+        }
       }
-      // 超过 15 分钟空闲、或达到 3 条批量、或强制整合时转正
-      if (forceAll || (Number.isFinite(ageHours) && ageHours >= 0.25) || st.items.length >= 3) {
-        ready.push(it);
-      } else {
-        kept.push(it);
+
+      // 按 scope 分组去重合并（严守群聊与私域隔离，绝不跨 scope 合并！）
+      const byScope = new Map();
+      for (const it of ready) {
+        const key = `${it.visibility}|${it.platform}|${it.scopeKey}`;
+        if (!byScope.has(key)) byScope.set(key, []);
+        byScope.get(key).push(it);
       }
-    }
 
-    // 按 scope 分组去重合并（严守群聊与私域隔离，绝不跨 scope 合并！）
-    const byScope = new Map();
-    for (const it of ready) {
-      const key = `${it.visibility}|${it.platform}|${it.scopeKey}`;
-      if (!byScope.has(key)) byScope.set(key, []);
-      byScope.get(key).push(it);
-    }
+      try {
+        for (const group of byScope.values()) {
+          const sample = group[0];
+          let consolidatedText = group.map((g) => g.text).join('\n').slice(0, 1200);
+          let consolidatedQuote = group.find((g) => g.quote)?.quote || '';
+          let maxScore = Math.max(...group.map((g) => Number(g.score || 45)));
+          const anyEmotional = group.some((g) => g.emotional);
 
-    for (const group of byScope.values()) {
-      const sample = group[0];
-      let consolidatedText = group.map((g) => g.text).join('\n').slice(0, 1200);
-      let consolidatedQuote = group.find((g) => g.quote)?.quote || '';
-      let maxScore = Math.max(...group.map((g) => Number(g.score || 45)));
-      const anyEmotional = group.some((g) => g.emotional);
-
-      if (useLlm && llmEngine && group.length >= 1) {
-        try {
-          const prompt = [
-            '把下面同一聊天作用域的暂存对话压缩为 1~3 句简洁准确的长期记忆摘要（保留具体事实、偏好、约定，去掉寒暄，不编造）：',
-            group.map((g, idx) => `${idx + 1}. ${g.text}`).join('\n'),
-          ].join('\n');
-          const res = await llmEngine.chat({
-            channel: 'autonomous',
-            role: 'memory_llm',
-            system: '你是严谨的记忆整合器，只输出精炼中文事实摘要，不加标题和多余说明。',
-            messages: [{ role: 'user', content: prompt }],
-            stream: false,
-          });
-          if (res?.text && res.text.trim().length >= 8) {
-            consolidatedText = res.text.trim().slice(0, 800);
+          if (useLlm && llmEngine && group.length >= 1) {
+            try {
+              const prompt = [
+                '把下面同一聊天作用域的暂存对话压缩为 1~3 句简洁准确的长期记忆摘要（保留具体事实、偏好、约定，去掉寒暄，不编造）：',
+                group.map((g, idx) => `${idx + 1}. ${g.text}`).join('\n'),
+              ].join('\n');
+              const res = await llmEngine.chat({
+                channel: 'autonomous',
+                role: 'memory_llm',
+                system: '你是严谨的记忆整合器，只输出精炼中文事实摘要，不加标题和多余说明。',
+                messages: [{ role: 'user', content: prompt }],
+                stream: false,
+              });
+              if (res?.text && res.text.trim().length >= 8) {
+                consolidatedText = res.text.trim().slice(0, 800);
+              }
+            } catch {}
           }
-        } catch {}
+
+          memoryEngine.addMemory({
+            title: group.length > 1 ? `${sample.title}（整合${group.length}轮）` : sample.title,
+            text: consolidatedText,
+            quote: consolidatedQuote,
+            evidence: useLlm ? '提炼' : '一手',
+            visibility: sample.visibility,
+            platform: sample.platform,
+            scopeKey: sample.scopeKey,
+            emotional: anyEmotional,
+            importance: Math.min(85, maxScore + (group.length > 1 ? 8 : 0)),
+            sourceKind: 'consolidation',
+          });
+          for (const g of group) {
+            if (g.id) consumedIds.add(g.id);
+          }
+          promoted += group.length;
+        }
+      } finally {
+        const latest = loadStaging();
+        latest.items = consumedIds.size
+          ? latest.items.filter((it) => !it.id || !consumedIds.has(it.id))
+          : latest.items;
+        latest.lastConsolidatedAt = new Date().toISOString();
+        saveStaging(latest);
       }
 
-      memoryEngine.addMemory({
-        title: group.length > 1 ? `${sample.title}（整合${group.length}轮）` : sample.title,
-        text: consolidatedText,
-        quote: consolidatedQuote,
-        evidence: useLlm ? '提炼' : '一手',
-        visibility: sample.visibility,
-        platform: sample.platform,
-        scopeKey: sample.scopeKey,
-        emotional: anyEmotional,
-        importance: Math.min(85, maxScore + (group.length > 1 ? 8 : 0)),
-        sourceKind: 'consolidation',
+      const finalSnapshot = loadStaging();
+      const vecRes = await memoryEngine.backfillVectors(backfillLimit).catch(() => ({ ok: false, updated: 0 }));
+      traceHub?.record({
+        channel: 'system',
+        stage: 'info',
+        summary: `睡眠期记忆整合完成：转正 ${promoted} 条、过期淘汰 ${expired} 条、补算向量 ${vecRes.updated || 0} 条`,
       });
-      promoted += group.length;
-    }
-
-    st.items = kept;
-    st.lastConsolidatedAt = new Date().toISOString();
-    saveStaging(st);
-
-    const vecRes = await memoryEngine.backfillVectors(backfillLimit).catch(() => ({ ok: false, updated: 0 }));
-    traceHub?.record({
-      channel: 'system',
-      stage: 'info',
-      summary: `睡眠期记忆整合完成：转正 ${promoted} 条、过期淘汰 ${expired} 条、补算向量 ${vecRes.updated || 0} 条`,
-    });
-    return {
-      ok: true,
-      promoted,
-      expired,
-      remaining: kept.length,
-      vectorsUpdated: vecRes.updated || 0,
-      at: st.lastConsolidatedAt,
+      return {
+        ok: true,
+        promoted,
+        expired,
+        remaining: finalSnapshot.items.length,
+        vectorsUpdated: vecRes.updated || 0,
+        at: finalSnapshot.lastConsolidatedAt,
+      };
     };
+    const next = consolidateChain.catch(() => {}).then(run);
+    consolidateChain = next;
+    return next;
   }
 
   function status() {

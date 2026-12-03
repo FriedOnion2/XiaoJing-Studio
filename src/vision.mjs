@@ -14,7 +14,7 @@ import path from 'node:path';
 import { resolveAgyBinary } from './agy-cli.mjs';
 import { callHttpAdapter, normalizeProtocol, stripReasoningTags } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
-import { assertSafePublicUrl } from './web-explore.mjs';
+import { assertSafePublicUrl, readResponseBytesLimited, safeFetchPublic } from './web-explore.mjs';
 import { redactSensitiveText } from './trace.mjs';
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
@@ -88,12 +88,14 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     await assertSafePublicUrl(cleanUrl, { lookupImpl });
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const res = await fetchImpl(cleanUrl, {
+        const { res } = await safeFetchPublic(cleanUrl, {
+          fetchImpl,
+          lookupImpl,
+          timeoutMs: 12000,
           headers: {
             'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
             ...headers,
           },
-          signal: AbortSignal.timeout(12000),
         });
         if (!res.ok) {
           if (attempt === 0 && (res.status >= 500 || res.status === 429)) {
@@ -103,8 +105,8 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
           return null;
         }
         const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
+        const buf = await readResponseBytesLimited(res, MAX_IMAGE_BYTES);
+        if (!buf.length) return null;
         const magic = sniffImageMagic(buf);
         if (!magic && ct && !ct.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(cleanUrl)) return null;
         const ext = magic?.ext || EXT_BY_MIME[ct] || (ct.startsWith('image/') ? '.jpg' : guessExtFromUrl(cleanUrl));
@@ -165,6 +167,13 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
   }
 
   async function callVisionTarget({ target, staged, stageDir, prompt, channel }) {
+    const budgetChannel = channel === 'system' ? 'direct' : channel;
+    const gate = budgetLedger?.checkGate?.(budgetChannel);
+    if (gate?.blocked) {
+      const err = new Error(`预算硬上限已拦截识图：${gate.reasons.join('；')}`);
+      err.budgetBlocked = true;
+      throw err;
+    }
     const { provider, apiKey, mode } = target;
     if (mode === 'agy-cli' || provider?.transport === 'agy-cli') {
       const resolved = resolveAgyBinary(provider?.cliPath || '');
@@ -226,16 +235,18 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
       const staged = [];
       let idx = 1;
       for (const f of (localFiles || []).slice(0, 4)) {
-        if (f && fs.existsSync(f)) {
-          const ext = (path.extname(f) || '.png').toLowerCase();
+        if (!f) continue;
+        try {
+          const st = fs.statSync(f);
+          if (!st.isFile() || !st.size || st.size > MAX_IMAGE_BYTES) continue;
           const buf = fs.readFileSync(f);
-          if (buf.length && buf.length <= MAX_IMAGE_BYTES) {
-            const name = `local-${idx}${ext}`;
-            fs.writeFileSync(path.join(stageDir, name), buf);
-            staged.push({ name, mime: MIME_BY_EXT[ext] || 'image/png', base64: buf.toString('base64') });
-            idx += 1;
-          }
-        }
+          const magic = sniffImageMagic(buf);
+          if (!magic) continue;
+          const name = `local-${idx}${magic.ext}`;
+          fs.writeFileSync(path.join(stageDir, name), buf);
+          staged.push({ name, mime: magic.mime, base64: buf.toString('base64') });
+          idx += 1;
+        } catch {}
       }
       for (const du of (dataUrls || []).slice(0, 4)) {
         if (staged.length >= 4) break;
@@ -262,6 +273,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
           if (description) break;
         } catch (err) {
           lastErr = err;
+          if (err?.budgetBlocked) break;
         }
       }
 

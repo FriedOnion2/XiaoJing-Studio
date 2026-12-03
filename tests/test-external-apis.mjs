@@ -371,6 +371,7 @@ export async function registerExternalApiTests(test) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-selfskill-'));
     try {
       const store = makeIsoStore(tmp);
+      store.save({ qq: { ownerQQ: '2558984602' } });
       const defCfg = store.load();
       assert.equal(defCfg.autonomous.intervalMinutes, 60);
       assert.equal(defCfg.autonomous.activeHoursStart, 0);

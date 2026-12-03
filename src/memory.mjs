@@ -424,7 +424,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     }, { readonly: true }) || [];
   }
 
-  async function recall({ query = '', viewer = {}, maxChars = 3200, limit = 8, reconsolidate = true } = {}) {
+  async function recall({ query = '', viewer = {}, maxChars = 3200, limit = 8, reconsolidate = true, includeAnchors = true } = {}) {
     const cfg = configStore.load();
     if (cfg.memory?.enabled === false) {
       return { text: '', items: [], mode: 'disabled', chars: 0, recoveredArchived: 0 };
@@ -458,10 +458,12 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     const heat = loadHeat();
     const nowMs = Date.now();
 
-    // 1. 长期锚点（firstMet / pinned / anchor，仅 active）
-    const anchors = items.all.filter(
-      (it) => it.status === 'active' && (it.payload?.pinned === true || it.payload?.firstMet === true || it.payload?.anchor === true),
-    ).sort((a, b) => normalizeImportance(b.payload, b.confidence) - normalizeImportance(a.payload, a.confidence)).slice(0, 6);
+    // 1. 长期锚点（firstMet / pinned / anchor，仅 active；按需可关闭以免影响专项检索）
+    const anchors = includeAnchors
+      ? items.all.filter(
+        (it) => it.status === 'active' && (it.payload?.pinned === true || it.payload?.firstMet === true || it.payload?.anchor === true),
+      ).sort((a, b) => normalizeImportance(b.payload, b.confidence) - normalizeImportance(a.payload, a.confidence)).slice(0, 6)
+      : [];
 
     // 2. 四维 ACT-R 融合打分：相关性(词项+向量) × (重要度 + 时间衰减 + 再巩固热度 + 情绪)
     const scoredActive = [];
@@ -539,7 +541,17 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         used += addLen;
         sectionUsed += addLen;
         seen.add(it.id);
-        pickedItems.push({ id: it.id, score: entry.score ?? 1, title, body, quote, scope: it.scope, status: it.status });
+        pickedItems.push({
+          id: it.id,
+          score: entry.score ?? 1,
+          title,
+          body,
+          quote,
+          scope: it.scope,
+          status: it.status,
+          isAnchor: Boolean(p.pinned || p.firstMet || p.anchor),
+          fromAnchorSection: sectionTitle.includes('锚点'),
+        });
       }
     };
 
@@ -620,6 +632,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     platform = 'cross',
     scopeKey = 'pet',
     pinned = false,
+    firstMet = false,
     anchor = false,
     emotional = false,
     importance = 50,
@@ -645,6 +658,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       ...(quote ? { quote: String(quote).trim().slice(0, 200) } : {}),
       evidence: inferEvidenceLevel(sourceKind, evidence),
       pinned: Boolean(pinned),
+      ...(firstMet ? { firstMet: true } : {}),
       ...(anchor ? { anchor: true } : {}),
       ...(emotional ? { emotional: true } : {}),
       importance: scaledImp,

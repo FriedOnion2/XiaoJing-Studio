@@ -101,9 +101,11 @@ export function createSelfEvolutionEngine({
       if (fs.existsSync(stmFile)) {
         const stm = JSON.parse(fs.readFileSync(stmFile, 'utf8'));
         const convs = stm?.conversations || {};
+        const qqCfg = configStore?.load?.()?.qq || {};
+        const ownerConvKey = qqCfg.ownerQQ ? `qq:private:${String(qqCfg.ownerQQ)}` : '';
         for (const [k, conv] of Object.entries(convs)) {
-          if (k !== 'direct' && !k.startsWith('qq:private:')) continue;
-          const label = k === 'direct' ? '桌面/私域' : 'QQ私聊';
+          if (k !== 'direct' && (!ownerConvKey || k !== ownerConvKey)) continue;
+          const label = k === 'direct' ? '桌面/私域' : '主人QQ私聊';
           for (const m of (conv?.messages || []).slice(-6)) {
             recentChats.push(`[${label}] ${m.role === 'assistant' ? '小鲸' : '老爹'}: ${String(m.content || '').slice(0, 140)}`);
           }
@@ -137,7 +139,7 @@ export function createSelfEvolutionEngine({
 
   async function runCognitiveReflection({ focus = '', useLlm = true } = {}) {
     const diag = collectRecentDiagnostics();
-    const graph = interestLoop?.loadGraph?.() || { topics: [], denylist: [] };
+    const graph = interestLoop?.loadGraph?.() || { topics: [], lowQualityDenylist: [] };
     const existingSkills = selfSkills?.listSkills?.() || [];
     const openLoops = memoryLifecycle?.listOpenLoops?.({ status: 'open' }) || [];
     const { providerId: _ignore } = resolveEvolutionProviderId();
@@ -217,8 +219,17 @@ export function createSelfEvolutionEngine({
         const newFact = String(sf?.newFact || '').trim();
         if (!oldQ || !newFact) continue;
         try {
-          const hits = await memoryEngine.recall({ query: oldQ, viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] }, limit: 3, maxChars: 900 });
-          const oldIds = (hits.items || []).filter((it) => it.status === 'active').map((it) => it.id);
+          const hits = await memoryEngine.recall({
+            query: oldQ,
+            viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] },
+            limit: 3,
+            maxChars: 900,
+            includeAnchors: false,
+            reconsolidate: false,
+          });
+          const oldIds = (hits.items || [])
+            .filter((it) => it.status === 'active' && !it.isAnchor && !it.fromAnchorSection)
+            .map((it) => it.id);
           memoryEngine.addMemory({
             title: String(sf.title || `事实更新：${oldQ.slice(0, 24)}`).slice(0, 60),
             text: newFact.slice(0, 400),
@@ -241,18 +252,32 @@ export function createSelfEvolutionEngine({
     }
 
     let interestUpdated = false;
-    if (interestLoop?.saveGraph && (parsed.interestAddTopics?.length || parsed.interestAddDenylist?.length)) {
-      const nextTopics = [...(graph.topics || [])];
+    if (interestLoop && (parsed.interestAddTopics?.length || parsed.interestAddDenylist?.length)) {
+      const existingTopics = new Set((graph.topics || []).map((x) => String(x?.topic || '').trim()));
       for (const t of (parsed.interestAddTopics || []).slice(0, 2)) {
         const clean = String(t || '').trim();
-        if (clean && !nextTopics.some((x) => x.topic === clean)) {
-          nextTopics.unshift({ topic: clean, weight: 0.75, sourceHint: 'auto' });
+        if (!clean || existingTopics.has(clean)) continue;
+        existingTopics.add(clean);
+        if (typeof interestLoop.addTopic === 'function') {
+          interestLoop.addTopic({ topic: clean, sourceHint: 'auto', priority: 75 });
           interestUpdated = true;
         }
       }
-      const nextDeny = [...new Set([...(graph.denylist || []), ...(parsed.interestAddDenylist || []).map((x) => String(x || '').trim()).filter(Boolean)])];
-      if (nextDeny.length !== (graph.denylist || []).length) interestUpdated = true;
-      if (interestUpdated) interestLoop.saveGraph({ ...graph, topics: nextTopics.slice(0, 20), denylist: nextDeny });
+      const addDeny = (parsed.interestAddDenylist || []).map((x) => String(x || '').trim()).filter(Boolean);
+      if (addDeny.length) {
+        const latestGraph = interestLoop?.loadGraph?.() || graph;
+        const prevDeny = Array.isArray(latestGraph.lowQualityDenylist) ? latestGraph.lowQualityDenylist : (latestGraph.denylist || []);
+        const nextDeny = [...new Set([...prevDeny, ...addDeny])];
+        if (nextDeny.length !== prevDeny.length) {
+          if (typeof interestLoop.updateFilters === 'function') {
+            interestLoop.updateFilters({ lowQualityDenylist: nextDeny });
+            interestUpdated = true;
+          } else if (typeof interestLoop.saveGraph === 'function') {
+            interestLoop.saveGraph({ ...latestGraph, lowQualityDenylist: nextDeny });
+            interestUpdated = true;
+          }
+        }
+      }
     }
 
     // 2) 中高风险待老爹批准：人格成长提案 & 自建技能提案
@@ -321,7 +346,7 @@ export function createSelfEvolutionEngine({
     return { ok: true, skill };
   }
 
-  async function proposeCodeUpgrade({ goal = '', targetFiles = [], runSandboxTests = true, manualEdits = null } = {}) {
+  async function proposeCodeUpgrade({ goal = '', targetFiles = [], runSandboxTests = false, manualEdits = null } = {}) {
     let title = String(goal || '自我代码优化提案').slice(0, 80);
     let reason = '';
     let edits = Array.isArray(manualEdits) ? manualEdits : [];
@@ -355,7 +380,8 @@ export function createSelfEvolutionEngine({
       edits = Array.isArray(parsed.edits) ? parsed.edits : [];
     }
 
-    const verification = verifyCodeProposalInSandbox({ appRoot, edits, runTests: runSandboxTests });
+    // 提案创建阶段绝不提前运行未获人工批准的变更代码，只做静态规则 + 语法 + diff 校验
+    const verification = verifyCodeProposalInSandbox({ appRoot, edits, runTests: false && runSandboxTests });
     const proposal = store.addProposal({
       kind: 'code',
       title,

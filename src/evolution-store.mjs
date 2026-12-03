@@ -131,18 +131,38 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
         updateProposal(id, { status: 'failed_verification', verification: check });
         throw new Error(`合入前沙盒复检未通过：${check.error}`);
       }
-      const staged = [];
+      const stagedByFile = new Map();
       for (const e of edits) {
-        const { norm, abs } = assertAllowedCodeTarget(appRoot, e.file);
-        const before = fs.readFileSync(abs, 'utf8');
-        if (!before.includes(e.target)) throw new Error(`${norm} 原代码已变化，无法安全合入`);
-        const safety = scanCodeSafety(e.replacement);
+        const { norm, cmpKey, abs } = assertAllowedCodeTarget(appRoot, e.file);
+        const key = cmpKey || norm;
+        let cur = stagedByFile.get(key);
+        if (!cur) {
+          const orig = fs.readFileSync(abs, 'utf8');
+          cur = { relPath: norm, absPath: abs, beforeContent: orig, afterContent: orig };
+          stagedByFile.set(key, cur);
+        }
+        const target = String(e.target ?? '');
+        const replacement = String(e.replacement ?? '');
+        if (!target || !cur.afterContent.includes(target)) {
+          throw new Error(`${norm} 原代码已变化或片段不匹配，无法安全合入`);
+        }
+        const safety = scanCodeSafety(replacement);
         if (!safety.ok) throw new Error(`安全复检失败：${safety.issues.join('；')}`);
-        staged.push({ relPath: norm, absPath: abs, beforeContent: before, afterContent: before.replace(e.target, e.replacement) });
+        cur.afterContent = cur.afterContent.replace(target, replacement);
       }
+      const staged = [...stagedByFile.values()];
       const snap = saveSnapshot({ proposalId: id, kind: 'code', title: prop.title || '代码自我升级', files: staged });
-      for (const s of staged) {
-        atomicWriteFile(s.absPath, s.afterContent, { mode: 0o644 });
+      const written = [];
+      try {
+        for (const s of staged) {
+          atomicWriteFile(s.absPath, s.afterContent, { mode: 0o644 });
+          written.push(s);
+        }
+      } catch (writeErr) {
+        for (const w of written) {
+          try { atomicWriteFile(w.absPath, w.beforeContent, { mode: 0o644 }); } catch {}
+        }
+        throw writeErr;
       }
       const updated = updateProposal(id, { status: 'applied', snapshotId: snap.id, verification: check, appliedAt: new Date().toISOString() });
       traceHub?.record({ channel: 'system', stage: 'info', summary: `已批准并应用代码升级包「${prop.title}」（快照 ${snap.id}，需重启本地服务生效）` });

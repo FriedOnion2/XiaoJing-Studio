@@ -43,6 +43,7 @@ import { createAutonomousLoop, isWithinActiveHours } from '../src/autonomous.mjs
 import { createHumanVerifyService } from '../src/human-verify.mjs';
 import { createVisionEngine, extractHtmlImageUrls } from '../src/vision.mjs';
 import { registerExternalApiTests } from './test-external-apis.mjs';
+import { registerAuditFixTests } from './test-audit-fixes.mjs';
 
 const results = [];
 async function test(name, fn) {
@@ -1230,6 +1231,7 @@ await test('interest-verify-self-awareness: 同步真实兴趣权重、验证完
 });
 
 await registerExternalApiTests(test);
+await registerAuditFixTests(test);
 
 const failed = results.filter((r) => !r.ok);
 console.log(`\n[小鲸独立舱] 测试完成：${results.length - failed.length}/${results.length} 通过\n`);

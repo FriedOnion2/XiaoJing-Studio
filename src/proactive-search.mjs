@@ -19,7 +19,8 @@ export function parseProactiveDirectives(text, maxCount = 2) {
   const seen = new Set();
   for (const m of src.matchAll(DIRECTIVE_GLOBAL_RE)) {
     const kindRaw = m[1].toUpperCase();
-    const payload = String(m[2] || '').trim().slice(0, 140);
+    const rawPayload = String(m[2] || '').trim();
+    const payload = kindRaw === 'MCP' ? rawPayload.slice(0, 600) : rawPayload.slice(0, 140);
     if (!payload) continue;
     let item;
     if (kindRaw === 'BILI') item = { kind: 'bili_search', keyword: payload };
@@ -31,7 +32,15 @@ export function parseProactiveDirectives(text, maxCount = 2) {
       const mm = /^([A-Za-z0-9_-]+)[./:]([A-Za-z0-9_.-]+)(?:\s+([\s\S]+))?$/.exec(payload);
       if (!mm) continue;
       let args = {};
-      if (mm[3]) { try { args = JSON.parse(mm[3]); } catch {} }
+      if (mm[3]) {
+        try {
+          const parsedArgs = JSON.parse(mm[3]);
+          if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) continue;
+          args = parsedArgs;
+        } catch {
+          continue;
+        }
+      }
       item = { kind: 'mcp_tool', serverId: mm[1], toolName: mm[2], args };
     } else if (kindRaw === 'RECALL_ARCHIVE') item = { kind: 'archive_search', query: payload };
     else if ((kindRaw === 'BROWSE' || kindRaw === 'EGO') && /^https?:\/\//i.test(payload)) item = { kind: 'browser_browse', url: payload };
@@ -81,6 +90,7 @@ export async function executeProactiveLookup({
   memoryVault = null,
   allowArchive = false,
   allowBrowser = false,
+  allowMcp = true,
   queryText = '',
   traceHub = null,
   channel = 'qq',
@@ -93,13 +103,14 @@ export async function executeProactiveLookup({
     return { text, info: { engine: 'archive', count } };
   }
   if (directive.kind === 'mcp_tool') {
-    if (!mcpClient) return { text: '', info: null };
+    if (!mcpClient || !allowMcp) return { text: '', info: null };
     try {
       const res = await mcpClient.callTool({
         serverId: directive.serverId,
         toolName: directive.toolName,
         args: directive.args,
         isGroup: channel === 'qq_group',
+        isOwner: Boolean(allowMcp) && channel !== 'qq_group',
         channel,
         correlationId,
       });
@@ -130,7 +141,7 @@ export async function executeProactiveLookup({
       } catch {}
     }
     if (webExplorer?.readPage) {
-      const page = await webExplorer.readPage({ url: directive.url, renderJs: true, maxChars: 2200 });
+      const page = await webExplorer.readPage({ url: directive.url, renderJs: true, maxChars: 2200, allowAuthenticated: Boolean(allowBrowser) });
       traceHub?.record({ correlationId, channel, stage: 'recall', summary: `小鲸主动渲染抓取网页：${String(page?.title || directive.url).slice(0, 28)}` });
       return { text: `【渲染抓屏结果】\n标题：${page.title}\n网址：${page.url}\n正文：${page.text}`, info: { engine: `web_read:${page.mode}`, count: 1 } };
     }
@@ -188,6 +199,12 @@ function createStreamDirectiveGuard(onDelta) {
 }
 
 function directiveKey(d) {
+  if (d.kind === 'mcp_tool') {
+    return `${d.kind}:${d.serverId || ''}.${d.toolName || ''}:${JSON.stringify(d.args || {})}`;
+  }
+  if (d.kind === 'bili_video') {
+    return `${d.kind}:${String(d.bvid || '').trim()}`;
+  }
   return `${d.kind}:${String(d.query || d.keyword || d.url || '').trim().toLowerCase()}`;
 }
 
@@ -215,6 +232,7 @@ export async function runChatWithProactiveSearch({
   memoryVault = null,
   allowArchive = false,
   allowBrowser = false,
+  allowMcp = null,
   queryText = '',
   traceHub = null,
   channel = 'direct',
@@ -238,7 +256,9 @@ export async function runChatWithProactiveSearch({
   const isGroupCtx = personaChannel === 'qq_group' || channel === 'qq_group';
   const archiveEnabled = Boolean(allowArchive && memoryVault && !isGroupCtx);
   const browserEnabled = Boolean(allowBrowser && !isGroupCtx && (egoExplorer || webExplorer));
-  const mcpToolsText = mcpClient?.buildMcpPromptSection?.({ isGroup: isGroupCtx }) || '';
+  const mcpEnabled = Boolean(mcpClient && (allowMcp == null ? !isGroupCtx : allowMcp));
+  const mcpOwner = !isGroupCtx && (allowMcp == null ? true : Boolean(allowMcp));
+  const mcpToolsText = mcpEnabled ? (mcpClient.buildMcpPromptSection?.({ isGroup: isGroupCtx, isOwner: mcpOwner }) || '') : '';
   const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled || browserEnabled || mcpToolsText));
   const roundLimit = Math.max(1, Math.min(20, Number(maxRounds) || 12));
   const perRoundLimit = Math.max(1, Math.min(8, Number(maxDirectivesPerRound) || 4));
@@ -287,6 +307,7 @@ export async function runChatWithProactiveSearch({
 
     if (!archiveEnabled) directives = directives.filter((d) => d.kind !== 'archive_search');
     if (!browserEnabled) directives = directives.filter((d) => d.kind !== 'browser_browse');
+    if (!mcpEnabled) directives = directives.filter((d) => d.kind !== 'mcp_tool');
     const remainingLookups = Math.max(0, totalLookupLimit - allDirectives.length);
     const fresh = directives.filter((d) => !seenKeys.has(directiveKey(d))).slice(0, remainingLookups);
     if (!fresh.length) {
@@ -332,6 +353,7 @@ export async function runChatWithProactiveSearch({
       memoryVault,
       allowArchive: archiveEnabled,
       allowBrowser: browserEnabled,
+      allowMcp: mcpEnabled,
       queryText: queryText || userText,
       webExplorer,
       biliExplorer,
