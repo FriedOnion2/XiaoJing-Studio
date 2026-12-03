@@ -1199,6 +1199,9 @@ export async function registerExternalApiTests(test) {
       assert.equal(rRoute.qqPushed, false);
       assert.equal(dmOnlySent, 1);
       assert.equal(qqMisrouted, 0);
+
+      const defaultGraph = createInterestLoop({ configStore: makeIsoStore(fs.mkdtempSync(path.join(tmp, 'ig-'))) }).loadGraph();
+      assert.ok(defaultGraph.lowQualityDenylist.includes('jingyan.baidu.com') && defaultGraph.lowQualityDenylist.includes('baike.baidu.com'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

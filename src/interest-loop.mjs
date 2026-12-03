@@ -17,6 +17,7 @@ const DEFAULT_GRAPH = {
   ],
   lowQualityDenylist: [
     'baijiahao.baidu.com', 'm.sohu.com/a/', '163.com/dy/article', '360doc.com',
+    'jingyan.baidu.com', 'baike.baidu.com',
   ],
   topics: [
     { id: 't-ocean', topic: '深海鲸落生态系统的最新研究', sourceHint: 'wikipedia', priority: 90, status: 'queued', lastExploredAt: null, cardSummary: '' },
