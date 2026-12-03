@@ -68,6 +68,7 @@ export function createAutonomousLoop({
   qqService = null,
   selfEvolution = null,
   selfSkills = null,
+  humanVerify = null,
   traceHub,
 }) {
   let timer = null;
@@ -243,6 +244,13 @@ export function createAutonomousLoop({
       : (withBili !== null
         ? Boolean(withBili)
         : Boolean((fromTimer || useLlm) && autoBiliAllowed && !isWebSpotlight));
+
+    let verifyRetryResult = null;
+    if (!quietNow && humanVerify?.retryPendingReads) {
+      try {
+        verifyRetryResult = await humanVerify.retryPendingReads({ limit: 3 });
+      } catch {}
+    }
 
     let browseResult = null;
     if (shouldBrowse && interestLoop?.runCuriosityCycle) {

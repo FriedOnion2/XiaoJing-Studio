@@ -65,7 +65,7 @@
           </div>
           <div class="row wrap gap-8">
             <button class="btn btn-primary btn-sm" data-vf-open="${esc(it.id)}" data-vf-src="${esc(it.source)}">🌐 弹出她的浏览器窗口</button>
-            ${isDone ? '' : `<button class="btn btn-ghost btn-sm" data-vf-ok="${esc(it.id)}" data-vf-src="${esc(it.source)}" data-vf-act="${esc(it.reasonCode === 'login_required' ? 'login' : 'verification')}">✅ 我已完成验证</button>`}
+            ${isDone ? '' : `<button class="btn btn-ghost btn-sm" data-vf-ok="${esc(it.id)}" data-vf-src="${esc(it.source)}" data-vf-act="${esc(it.reasonCode === 'login_required' ? 'login' : 'verification')}">${it.status === 'ready_to_retry' ? '🔄 立即重读' : '✅ 我已完成验证'}</button>`}
             ${isDone ? '' : `<button class="btn btn-danger-ghost btn-sm" data-vf-skip="${esc(it.id)}" data-vf-src="${esc(it.source)}">跳过</button>`}
           </div>
         </div>
@@ -82,7 +82,9 @@
       const data = await api(`/api/verify/list?includeBlocked=${incBlk}&includeCompleted=${incDone}`);
       const pill = $('verifyBrowserPill');
       if (pill) {
-        pill.textContent = data.browserPath ? `本机浏览器就绪 (${data.browserPath.split('\\').pop()})` : '未检测到 Chrome/Edge';
+        pill.textContent = data.browserMode === 'ego'
+          ? '专属浏览器就绪 (ego-browser)'
+          : (data.browserPath ? `本机浏览器就绪 (${data.browserPath.split('\\').pop()})` : '未检测到 Ego / Chrome / Edge');
         pill.className = `pill ${data.browserPath ? 'pill-ok' : 'pill-warn'}`;
       }
       const badge = $('navVerifyBadge');
@@ -103,6 +105,16 @@
     }
   });
 
+  async function runWithButtonBusy(btn, pendingMsg, fn) {
+    if (btn) btn.disabled = true;
+    if (pendingMsg) showMsg(pendingMsg);
+    try {
+      return await fn();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   document.addEventListener('click', async (e) => {
     const t = e.target;
     if (!(t instanceof HTMLElement)) return;
@@ -110,51 +122,78 @@
       void refreshVerify();
       return;
     }
+    if (t.id === 'btnVerifyRetryAll') {
+      await runWithButtonBusy(t.closest('button'), '正在用 Ego 浏览器重读全部待重读条目…', async () => {
+        try {
+          const res = await api('/api/verify/retry', { method: 'POST', body: JSON.stringify({ limit: 8 }) });
+          if (!res.attempted) {
+            showMsg('当前没有处于「待重读」状态的条目');
+          } else {
+            showMsg(`重读完成：尝试 ${res.attempted} 条，成功读完 ${res.completedCount} 条，仍待重读 ${res.remainingCount} 条`, res.completedCount === 0);
+          }
+          await refreshVerify();
+        } catch (err) { showMsg(`批量重读失败：${err.message}`, true); }
+      });
+      return;
+    }
     if (t.id === 'btnVerifyOpenShared') {
       const url = $('verifyManualUrl')?.value?.trim() || 'https://accounts.google.com/';
-      try {
-        const res = await api('/api/verify/open', { method: 'POST', body: JSON.stringify({ url, shared: true }) });
-        showMsg(`已打开小鲸本机常驻共享浏览器（仅存本机 data/，不上传），登录后关闭窗口即可跨站长期复用`);
-      } catch (err) { showMsg(`打开失败：${err.message}`, true); }
+      await runWithButtonBusy(t.closest('button'), '正在唤起小鲸常驻浏览器…', async () => {
+        try {
+          await api('/api/verify/open', { method: 'POST', body: JSON.stringify({ url, shared: true }) });
+          showMsg(`已打开小鲸本机常驻共享浏览器（仅存本机 data/，不上传），登录后关闭窗口即可跨站长期复用`);
+        } catch (err) { showMsg(`打开失败：${err.message}`, true); }
+      });
       return;
     }
     if (t.id === 'btnVerifyOpenManual') {
       const url = $('verifyManualUrl')?.value?.trim();
       if (!url) { showMsg('请先输入 https:// 网址', true); return; }
-      try {
-        const res = await api('/api/verify/open', { method: 'POST', body: JSON.stringify({ url }) });
-        showMsg(`已打开 ${res.host} 专属浏览器窗口，登录或过完验证后关闭窗口即可`);
-      } catch (err) { showMsg(`打开失败：${err.message}`, true); }
+      await runWithButtonBusy(t.closest('button'), '正在唤起专属浏览器…', async () => {
+        try {
+          const res = await api('/api/verify/open', { method: 'POST', body: JSON.stringify({ url }) });
+          showMsg(`已通过 ${res.engine === 'ego' ? 'Ego 专属浏览器' : res.host} 打开验证窗口，登录或过完验证后关闭窗口即可`);
+        } catch (err) { showMsg(`打开失败：${err.message}`, true); }
+      });
       return;
     }
-    const openId = t.getAttribute('data-vf-open');
+    const openControl = t.closest('[data-vf-open]');
+    const openId = openControl?.getAttribute('data-vf-open');
     if (openId) {
-      try {
-        const res = await api('/api/verify/open', { method: 'POST', body: JSON.stringify({ id: openId, source: t.getAttribute('data-vf-src') || '' }) });
-        showMsg(`已弹出 ${res.host} 专属浏览器窗口！请亲手完成验证后关闭窗口，再点「✅ 我已完成验证」`);
-      } catch (err) { showMsg(`打开浏览器失败：${err.message}`, true); }
+      await runWithButtonBusy(openControl.closest('button'), '正在唤起 Ego 浏览器窗口…', async () => {
+        try {
+          const res = await api('/api/verify/open', { method: 'POST', body: JSON.stringify({ id: openId, source: openControl.getAttribute('data-vf-src') || '' }) });
+          showMsg(`已通过 ${res.engine === 'ego' ? 'Ego 专属浏览器' : res.host} 弹出验证窗口！请亲手完成验证后，回来点「✅ 我已完成验证」`);
+        } catch (err) { showMsg(`打开浏览器失败：${err.message}`, true); }
+      });
       return;
     }
-    const okId = t.getAttribute('data-vf-ok');
+    const okControl = t.closest('[data-vf-ok]');
+    const okId = okControl?.getAttribute('data-vf-ok');
     if (okId) {
-      try {
-        const res = await api('/api/verify/resolve', { method: 'POST', body: JSON.stringify({ id: okId, source: t.getAttribute('data-vf-src') || '', userAction: t.getAttribute('data-vf-act') || 'verification' }) });
-        if (res?.immediateRead?.ok) {
-          showMsg(`验证成功！已立刻读完《${res.immediateRead.title || '正文'}》并写入小鲸共享记忆 (${res.immediateRead.mode || 'web'})`);
-        } else {
-          showMsg(`已标记验证完成${res?.immediateRead?.reason ? `（${res.immediateRead.reason}）` : '，并写入记忆排队重读'}`);
-        }
-        await refreshVerify();
-      } catch (err) { showMsg(`更新失败：${err.message}`, true); }
+      await runWithButtonBusy(okControl.closest('button'), '正在读取验证后页面…', async () => {
+        try {
+          const res = await api('/api/verify/resolve', { method: 'POST', body: JSON.stringify({ id: okId, source: okControl.getAttribute('data-vf-src') || '', userAction: okControl.getAttribute('data-vf-act') || 'verification' }) });
+          if (res?.immediateRead?.ok) {
+            showMsg(`验证成功！已立刻读完《${res.immediateRead.title || '正文'}》并写入小鲸共享记忆 (${res.immediateRead.mode || 'web'})`);
+          } else {
+            showMsg(`已标记验证完成${res?.immediateRead?.reason ? `（${res.immediateRead.reason}）` : '，并写入记忆排队重读'}`);
+          }
+          await refreshVerify();
+        } catch (err) { showMsg(`更新失败：${err.message}`, true); }
+      });
       return;
     }
-    const skipId = t.getAttribute('data-vf-skip');
+    const skipControl = t.closest('[data-vf-skip]');
+    const skipId = skipControl?.getAttribute('data-vf-skip');
     if (skipId) {
-      try {
-        await api('/api/verify/dismiss', { method: 'POST', body: JSON.stringify({ id: skipId, source: t.getAttribute('data-vf-src') || '' }) });
-        showMsg('已跳过该条目，不再提醒');
-        await refreshVerify();
-      } catch (err) { showMsg(`跳过失败：${err.message}`, true); }
+      await runWithButtonBusy(skipControl.closest('button'), '', async () => {
+        try {
+          await api('/api/verify/dismiss', { method: 'POST', body: JSON.stringify({ id: skipId, source: skipControl.getAttribute('data-vf-src') || '' }) });
+          showMsg('已跳过该条目，不再提醒');
+          await refreshVerify();
+        } catch (err) { showMsg(`跳过失败：${err.message}`, true); }
+      });
     }
   });
 

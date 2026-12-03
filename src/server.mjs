@@ -179,7 +179,7 @@ export function createXiaoJingApp({
     traceHub,
   });
   const autonomousLoop = createAutonomousLoop({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, traceHub,
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, traceHub,
   });
 
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
@@ -1077,6 +1077,13 @@ export function createXiaoJingApp({
           id: body.id,
           source: body.source || '',
           action: 'dismiss',
+        }));
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/verify/retry') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, await humanVerify.retryPendingReads({
+          limit: Number(body.limit) || 5,
         }));
         return;
       }

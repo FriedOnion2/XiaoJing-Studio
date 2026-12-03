@@ -170,6 +170,7 @@ code {
 }
 
 .toast {
+  position: fixed; top: 64px; right: 20px; z-index: 9999; max-width: min(560px, calc(100vw - 40px)); white-space: normal; box-shadow: 0 8px 28px rgba(0,0,0,.35);
   font-size: 12.5px;
   padding: 5px 12px;
   border-radius: 8px;

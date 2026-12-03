@@ -158,9 +158,10 @@ export function createEgoExplorer({
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        const idx = stdout.lastIndexOf(MARKER);
+        const combined = `${stdout}\n${stderr}`;
+        const idx = combined.lastIndexOf(MARKER);
         if (idx >= 0) {
-          const line = stdout.slice(idx + MARKER.length).split(/\r?\n/)[0];
+          const line = combined.slice(idx + MARKER.length).split(/\r?\n/)[0];
           try { return resolve(JSON.parse(line)); } catch {}
         }
         reject(new Error(`ego-browser 退出 (${code})：${(stderr || stdout).trim().slice(0, 200)}`));

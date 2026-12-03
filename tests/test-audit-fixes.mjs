@@ -16,6 +16,8 @@ import { createInterestLoop } from '../src/interest-loop.mjs';
 import { createAutonomousLoop } from '../src/autonomous.mjs';
 import { createWebExplorer, safeFetchPublic } from '../src/web-explore.mjs';
 import { parseProactiveDirectives, runChatWithProactiveSearch } from '../src/proactive-search.mjs';
+import { createHumanVerifyService } from '../src/human-verify.mjs';
+import { createEgoExplorer } from '../src/ego-explorer.mjs';
 import { createXiaoJingApp } from '../src/server.mjs';
 
 function makeIsoAuditConfig(tmp) {
@@ -365,6 +367,77 @@ export async function registerAuditFixTests(test) {
       } finally {
         await app.close();
       }
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('ego-verify-stderr: Ego stdout/stderr 合并解析与失败回退桌面浏览器', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-ego-fix-'));
+    try {
+      const cfg = makeIsoAuditConfig(tmp);
+      const traceHub = createTraceHub({ dataDir: tmp });
+      const { EventEmitter } = await import('node:events');
+      const mockLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+      let mode = 'stderr_ok';
+      const calls = [];
+      const mockSpawn = (bin, args) => {
+        calls.push({ bin, args });
+        if (args[0] === 'nodejs') {
+          const child = new EventEmitter();
+          child.stdout = new EventEmitter();
+          child.stderr = new EventEmitter();
+          child.stdin = { write() {}, end() {
+            queueMicrotask(() => {
+              if (mode === 'stderr_ok') {
+                child.stderr.emit('data', Buffer.from('__XJ_EGO_VERIFY__{"spaceId":42}\n', 'utf8'));
+                child.emit('close', 0);
+              } else {
+                child.stderr.emit('data', Buffer.from('boom\n', 'utf8'));
+                child.emit('close', 1);
+              }
+            });
+          } };
+          child.kill = () => {};
+          return child;
+        }
+        return { unref() {} };
+      };
+      const hv = createHumanVerifyService({
+        configStore: cfg, traceHub, spawnImpl: mockSpawn, lookupImpl: mockLookup,
+        findEgoBrowserImpl: () => 'mock-ego-browser.exe',
+      });
+      const resEgo = await hv.openVerifyWindow({ url: 'https://example.org/check' });
+      assert.equal(resEgo.ok, true);
+      assert.equal(resEgo.engine, 'ego');
+      assert.equal(resEgo.spaceId, 42);
+
+      mode = 'ego_fail';
+      const resFallback = await hv.openVerifyWindow({ url: 'https://example.org/check2' });
+      assert.equal(resFallback.ok, true);
+      assert.ok(resFallback.profileDir, 'Ego 失败时应记录 warn 并回退桌面浏览器');
+      assert.ok(calls.some((c) => Array.isArray(c.args) && c.args.some((a) => String(a).startsWith('--user-data-dir='))));
+
+      // 验证 ready_to_retry 优先走 Ego 重读并由 retryPendingReads 自动闭环为 completed
+      const readEngines = [];
+      const hvRetry = createHumanVerifyService({
+        configStore: cfg, traceHub, spawnImpl: mockSpawn, lookupImpl: mockLookup,
+        findEgoBrowserImpl: () => 'mock-ego-browser.exe',
+        webExplorer: {
+          readPage: async ({ url, engine }) => {
+            readEngines.push(engine);
+            if (readEngines.length === 1) return { ok: false, text: '' };
+            if (engine === 'ego') return { ok: true, mode: 'ego_browser', title: '验证后重读正文', text: 'x'.repeat(300), links: [] };
+            return { ok: false, text: '' };
+          },
+        },
+      });
+      const qItem = hvRetry.recordStudioNeedHuman({ url: 'https://example.org/protected', title: '受保护页面', reason: '需要验证' });
+      const firstTry = await hvRetry.resolveAndRead({ id: qItem.id, source: 'studio' });
+      assert.equal(firstTry.immediateRead.ok, false);
+      assert.equal(hvRetry.listRequests({ includeCompleted: false }).items.find((x) => x.id === qItem.id)?.status, 'ready_to_retry');
+      const retried = await hvRetry.retryPendingReads({ limit: 3 });
+      assert.equal(retried.completedCount, 1);
+      assert.equal(readEngines[0], 'ego', '完成验证重读必须优先走 Ego');
+      assert.equal(hvRetry.listRequests({ includeCompleted: true }).items.find((x) => x.id === qItem.id)?.status, 'completed');
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 }

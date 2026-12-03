@@ -298,9 +298,10 @@ export function renderWithEgoBrowser(url, { waitMs = 3000, timeoutMs = 35000 } =
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const idx = stdout.lastIndexOf(marker);
+      const combined = `${stdout}\n${stderr}`;
+      const idx = combined.lastIndexOf(marker);
       if (idx >= 0) {
-        const line = stdout.slice(idx + marker.length).split(/\r?\n/)[0];
+        const line = combined.slice(idx + marker.length).split(/\r?\n/)[0];
         try {
           const parsed = JSON.parse(line);
           return resolve(parsed.html || `<html><head><title>${parsed.title || ''}</title></head><body>${parsed.text || ''}</body></html>`);
@@ -328,7 +329,7 @@ export function findExistingDomainProfile(hostname, { autonomousDir = '', dataDi
   ].filter(Boolean);
   for (const dir of candidates) {
     try {
-      if (fs.existsSync(dir) && fs.readdirSync(dir).length > 0) return dir;
+      if (fs.existsSync(dir) && fs.readdirSync(dir).some((n) => !/^Crashpad/i.test(n))) return dir;
     } catch {}
   }
   return '';

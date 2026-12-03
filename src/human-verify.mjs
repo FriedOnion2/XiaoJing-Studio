@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
-import { assertSafePublicUrl } from './web-explore.mjs';
+import { assertSafePublicUrl, findEgoBrowser } from './web-explore.mjs';
 
 const BROWSER_CANDIDATES = [
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
@@ -60,6 +60,7 @@ export function createHumanVerifyService({
   exploreCache = null,
   spawnImpl = spawn,
   lookupImpl = undefined,
+  findEgoBrowserImpl = null,
 }) {
   const studioQueueFile = path.join(configStore.dataDir, 'human-verify-queue.json');
   const overridesFile = path.join(configStore.dataDir, 'human-verify-overrides.json');
@@ -172,12 +173,134 @@ export function createHumanVerifyService({
     }
 
     const pendingCount = out.filter((x) => ACTIVE_STATUSES.has(x.status) && ACTIONABLE_CODES.has(x.reasonCode)).length;
+    const egoBin = findEgoBrowser();
     return {
       ok: true,
-      browserPath: detectDesktopBrowser(),
+      browserPath: egoBin || detectDesktopBrowser(),
+      browserMode: egoBin ? 'ego' : 'desktop',
       pendingCount,
       items: out,
     };
+  }
+
+  function findEgoApp() {
+    if (process.platform !== 'win32') return '';
+    const candidates = [
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Citro Labs', 'ego lite', 'Application', 'ego.exe'),
+      path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Citro Labs', 'ego lite', 'Application', 'ego.exe'),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || '';
+  }
+
+  function psQuote(s) {
+    return `'${String(s || '').replace(/'/g, "''")}'`;
+  }
+
+  function runHiddenPowerShell(psScript, timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const p = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { p.kill(); } catch {}
+        reject(new Error('唤起桌面浏览器超时'));
+      }, timeoutMs);
+      p.stdout?.on('data', (c) => { stdout += c.toString('utf8'); });
+      p.stderr?.on('data', (c) => { stderr += c.toString('utf8'); });
+      p.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+      p.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code === 0) return resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+        reject(new Error((stderr || stdout || `exit ${code}`).trim().slice(0, 180)));
+      });
+    });
+  }
+
+  function launchViaShellExecute(exePath, args = [], raiseProcessName = '') {
+    const argExpr = args.length ? `-ArgumentList @(${args.map(psQuote).join(',')})` : '';
+    const appTitle = raiseProcessName === 'ego' ? 'Ego' : raiseProcessName === 'msedge' ? 'Edge' : raiseProcessName ? 'Chrome' : '';
+    const raiseSnippet = appTitle
+      ? `Start-Sleep -Milliseconds 300; try { [void](New-Object -ComObject WScript.Shell).AppActivate(${psQuote(appTitle)}) } catch {}`
+      : '';
+    const ps = `$ErrorActionPreference='Stop'; Start-Process -FilePath ${psQuote(exePath)} ${argExpr}; ${raiseSnippet}`.trim();
+    return runHiddenPowerShell(ps, 8000);
+  }
+
+  function bringEgoWindowToFront(fallbackUrl = '') {
+    if (process.platform !== 'win32') return;
+    const egoApp = findEgoApp();
+    const ps = [
+      `$ErrorActionPreference='SilentlyContinue'`,
+      `$ok=$false; try { $ok=(New-Object -ComObject WScript.Shell).AppActivate('Ego') } catch {}`,
+      egoApp ? `if(-not $ok){ Start-Process -FilePath ${psQuote(egoApp)} ${fallbackUrl ? `-ArgumentList ${psQuote(fallbackUrl)}` : ''} }` : '',
+    ].filter(Boolean).join(';');
+    void runHiddenPowerShell(ps, 6000).catch(() => {});
+  }
+
+  function openViaEgoBrowser(egoBin, targetUrl, safeHost, timeoutMs = 12000) {
+    const marker = '__XJ_EGO_VERIFY__';
+    const spaceName = `verify-${safeHost}-${Date.now().toString(36)}`;
+    const script = [
+      `const task = await taskSpace(${JSON.stringify(spaceName)});`,
+      `const page = task.page("p1");`,
+      `await Promise.race([page.goto(${JSON.stringify(targetUrl)}).catch(() => {}), new Promise((r) => setTimeout(r, 2200))]);`,
+      `try { await page.cdp("Page.bringToFront"); } catch {}`,
+      `await task.handOff();`,
+      `console.log(${JSON.stringify(marker)} + JSON.stringify({ spaceId: task.spaceId }));`,
+    ].join('\n');
+    return new Promise((resolve, reject) => {
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const child = spawnImpl(egoBin, ['nodejs'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { child.kill(); } catch {}
+        const diag = `${stderr}\n${stdout}`.trim().slice(0, 220);
+        reject(new Error(`ego-browser 打开验证窗口超时${diag ? `：${diag}` : ''}`));
+      }, timeoutMs);
+      child.stdout?.on('data', (c) => { stdout += c.toString('utf8'); });
+      child.stderr?.on('data', (c) => { stderr += c.toString('utf8'); });
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`启动 ego-browser 失败：${err.message}`));
+      });
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const combined = `${stdout}\n${stderr}`;
+        const idx = combined.lastIndexOf(marker);
+        if (idx >= 0) {
+          const line = combined.slice(idx + marker.length).split(/\r?\n/)[0];
+          try {
+            const parsed = JSON.parse(line);
+            return resolve({ spaceId: parsed.spaceId, spaceName });
+          } catch {}
+        }
+        reject(new Error(`ego-browser 打开失败 (${code})：${(stderr || stdout).trim().slice(0, 180)}`));
+      });
+      try {
+        child.stdin?.write(`${script}\n`, 'utf8');
+        child.stdin?.end();
+      } catch {}
+    });
   }
 
   async function openVerifyWindow({ id = '', source = '', url = '', shared = false } = {}) {
@@ -194,11 +317,40 @@ export function createHumanVerifyService({
     if (!targetUrl) throw new Error('缺少需要打开的验证网址');
     await assertSafePublicUrl(targetUrl, { lookupImpl });
 
-    const browser = detectDesktopBrowser();
-    if (!browser) throw new Error('本机未检测到 Chrome 或 Edge 浏览器');
-
     const { host, profileDir: preferredProfile } = resolveProfileDirForUrl(getAutonomousDir(), targetUrl);
     const safeHost = host.replace(/[^a-z0-9.-]/g, '_');
+
+    const egoBin = typeof findEgoBrowserImpl === 'function'
+      ? findEgoBrowserImpl()
+      : (spawnImpl === spawn ? findEgoBrowser() : '');
+    if (egoBin) {
+      let egoInfo;
+      try {
+        egoInfo = await openViaEgoBrowser(egoBin, targetUrl, shared ? 'xiaojing-shared' : safeHost, 6000);
+      } catch (err) {
+        traceHub?.record({ channel: 'system', stage: 'warn', level: 'warn', summary: `Ego 打开失败，回退桌面浏览器：${err.message}`, meta: { url: targetUrl, browser: egoBin } });
+      }
+      if (!egoInfo && spawnImpl === spawn && process.platform === 'win32') {
+        const egoApp = findEgoApp();
+        if (egoApp) {
+          try { await launchViaShellExecute(egoApp, ['--new-window', targetUrl], 'ego'); egoInfo = { spaceId: 'desktop-shell' }; }
+          catch (err) { traceHub?.record({ channel: 'system', stage: 'warn', level: 'warn', summary: `Ego 桌面端拉起失败，继续尝试 Chrome/Edge：${err.message}`, meta: { url: targetUrl, browser: egoApp } }); }
+        }
+      }
+      if (egoInfo) {
+        if (egoInfo.spaceId !== 'desktop-shell' && spawnImpl === spawn) bringEgoWindowToFront(targetUrl);
+        traceHub?.record({
+          channel: 'system',
+          stage: 'info',
+          summary: `已通过 Ego 专属浏览器弹出可见标签页：${itemTitle || host}（spaceId=${egoInfo.spaceId}）`,
+          meta: { url: targetUrl, browser: egoBin, engine: 'ego', spaceId: egoInfo.spaceId, shared: Boolean(shared) },
+        });
+        return { ok: true, url: targetUrl, host, browser: egoBin, engine: 'ego', spaceId: egoInfo.spaceId, shared: Boolean(shared) };
+      }
+    }
+
+    const browser = detectDesktopBrowser();
+    if (!browser) throw new Error('本机未检测到 ego-browser、Chrome 或 Edge 浏览器');
     const candidates = shared
       ? [
         path.join(configStore.dataDir, 'browser-profiles', 'xiaojing-shared'),
@@ -228,8 +380,12 @@ export function createHumanVerifyService({
       '--no-default-browser-check',
       targetUrl,
     ];
-    const child = spawnImpl(browser, args, { detached: true, stdio: 'ignore', windowsHide: false });
-    child?.unref?.();
+    if (spawnImpl === spawn && process.platform === 'win32') {
+      await launchViaShellExecute(browser, args, path.basename(browser, path.extname(browser)));
+    } else {
+      const child = spawnImpl(browser, args, { detached: true, stdio: 'ignore', windowsHide: false });
+      child?.unref?.();
+    }
 
     traceHub?.record({
       channel: 'system',
@@ -346,7 +502,16 @@ export function createHumanVerifyService({
       return { ...base, immediateRead: { ok: false, reason: '未配置实时网页阅读器，已排队重读' } };
     }
     let page = null;
-    try { page = await webExplorer.readPage({ url: target.url, renderJs: true, maxChars: 6000 }); } catch {}
+    const hasEgo = Boolean(typeof findEgoBrowserImpl === 'function' ? findEgoBrowserImpl() : findEgoBrowser());
+    if (hasEgo) {
+      try { page = await webExplorer.readPage({ url: target.url, engine: 'ego', renderJs: true, allowAuthenticated: true, maxChars: 6000 }); } catch {}
+    }
+    if (looksStillBlocked(page)) {
+      try {
+        const autoPage = await webExplorer.readPage({ url: target.url, engine: 'auto', renderJs: true, allowAuthenticated: true, maxChars: 6000 });
+        if (!looksStillBlocked(autoPage)) page = autoPage;
+      } catch {}
+    }
     if (looksStillBlocked(page)) {
       try {
         const directPage = await webExplorer.readPage({ url: target.url, renderJs: false, maxChars: 6000 });
@@ -412,12 +577,40 @@ export function createHumanVerifyService({
     return `【最近夜班上网日报与协助验证记录】\n${lines.join('\n')}`.slice(0, maxChars);
   }
 
+  async function retryPendingReads({ limit = 3 } = {}) {
+    const cap = Math.max(1, Math.min(10, Number(limit) || 3));
+    const retryItems = listRequests({ includeBlocked: true, includeCompleted: false }).items
+      .filter((x) => x.status === 'ready_to_retry')
+      .slice(0, cap);
+    const results = [];
+    for (const it of retryItems) {
+      try {
+        const r = await resolveAndRead({ id: it.id, source: it.source, userAction: it.userAction || 'auto_retry' });
+        results.push({ id: it.id, title: it.title, url: it.url, ok: Boolean(r?.immediateRead?.ok), mode: r?.immediateRead?.mode || '', reason: r?.immediateRead?.reason || '' });
+      } catch (err) {
+        results.push({ id: it.id, title: it.title, url: it.url, ok: false, reason: err.message });
+      }
+    }
+    const completedCount = results.filter((x) => x.ok).length;
+    const remainingCount = listRequests({ includeBlocked: true, includeCompleted: false }).items.filter((x) => x.status === 'ready_to_retry').length;
+    if (retryItems.length) {
+      traceHub?.record({
+        channel: 'system',
+        stage: 'info',
+        summary: `待重读队列执行完毕：尝试 ${retryItems.length} 条，成功读完 ${completedCount} 条，仍待重读 ${remainingCount} 条`,
+        meta: { attempted: retryItems.length, completedCount, remainingCount },
+      });
+    }
+    return { ok: true, attempted: retryItems.length, completedCount, remainingCount, results };
+  }
+
   return {
     listRequests,
     recordStudioNeedHuman,
     openVerifyWindow,
     updateRequestStatus,
     resolveAndRead,
+    retryPendingReads,
     buildBrowseAndVerifyDigest,
   };
 }
