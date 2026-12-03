@@ -1265,6 +1265,21 @@ export async function registerExternalApiTests(test) {
       const seenJson = JSON.parse(fs.readFileSync(path.join(tmp, 'autonomous-bili-seen.json'), 'utf8'));
       assert.equal(seenJson.lastMorningBriefDay, '2026-12-03');
       assert.equal((seenJson.pushes || []).length, 0);
+
+      // 验证端水游戏测评模板检测与“如何评价XX”不误触旧图识图
+      const tmplEval = auditRecentStyleSlop(['《无限暖暖》很挑人。优点很多。但解谜偏浅。喜欢拍照的去玩，追求深度的别凑热闹了。']);
+      assert.equal(tmplEval.passed, false);
+      let accidentalVisCalls = 0;
+      const qqNoFalseVis = createQqOneBotService({
+        configStore: store, personaEngine: createPersonaEngine(store), memoryEngine: createMemoryEngine(store, trace), traceHub: trace,
+        visionEngine: { describeImages: async () => { accidentalVisCalls += 1; return { ok: true, model: 'm', count: 1, description: 'meme' }; } },
+        llmEngine: { chat: async () => ({ text: '换装拍照玩着挺好，不想肝就别碰', model: 'mock' }) },
+        fetchImpl: async () => Response.json({ status: 'ok', retcode: 0, data: {} }),
+      });
+      store.save({ qq: { enabled: true, ownerQQ: '2000', allowedGroups: ['856688211'], groupRequireMention: true } });
+      await qqNoFalseVis.handleOneBotEvent({ post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999, message: [{ type: 'image', data: { url: 'https://img.example.com/meme.png' } }] });
+      await qqNoFalseVis.handleOneBotEvent({ post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999, message: [{ type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: ' 如何评价无限暖暖' } }] });
+      assert.equal(accidentalVisCalls, 0);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

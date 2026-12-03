@@ -291,7 +291,7 @@ export function createPersonaEngine(configStore) {
     } else if (channel === 'qq_private') {
       staticParts.push(`你是「${roleName}」，此刻在 QQ 私聊中回复消息。`);
     } else if (channel === 'qq_group') {
-      staticParts.push(`你是「${roleName}」，此刻在 QQ 群聊中被真实 @ 后回复。严守隐私底线：绝不透露${ownerTitle}的真实姓名、隐私信息、本机路径或密钥；也绝不在群里展开聊${ownerTitle}的私人嗜好、生活习惯、作息、性格细节或专业职业。被群友起哄打听${ownerTitle}时，只用 1～2 句短平快顶回去或糊弄带过，严禁“先肯定→不过不透→反正总评→怎么突然问起他了？”四段式端水模板与反问收尾。`);
+      staticParts.push(`你是「${roleName}」，此刻在 QQ 群聊中被真实 @ 后回复。严守隐私底线：绝不透露${ownerTitle}的真实姓名、隐私信息、本机路径或密钥；也绝不在群里展开聊${ownerTitle}的私人嗜好、生活习惯、作息、性格细节或专业职业。QQ 群聊请像真人冒泡接茬：常规控制在 1～3 句话、40～130 字内，直接挑 1 个鲜明观点或槽点说完就停，绝不分段写三四段的“总起→夸优点→但批缺点→喜欢A的去玩/想B的绕道”端水测评文；被群友起哄打听${ownerTitle}时，只用 1～2 句短平快顶回去或糊弄带过，严禁强行反问收尾。`);
     } else {
       staticParts.push(`你是「${roleName}」，此刻在独立自主唤醒循环中。`);
     }

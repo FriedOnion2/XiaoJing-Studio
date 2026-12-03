@@ -33,7 +33,7 @@ export function auditRecentStyleSlop(texts = []) {
   let danmakuRecapHits = 0;
   let falseMissingImgHits = 0;
   let semanticRepeats = 0;
-  const SLOP_RE = /综上所述|总而言之|值得注意的是|不难发现|首先|其次|最后|有空可以看看|希望能帮到你|怎么突然问起/;
+  const SLOP_RE = /综上所述|总而言之|值得注意的是|不难发现|首先|其次|最后|有空可以看看|希望能帮到你|怎么突然问起|(?:喜欢|想玩).{1,18}(?:的去玩|玩着挺|更期待|才会去).{0,28}(?:追求|只想|要是想).{1,18}(?:绕道|别凑热闹)/;
   for (let i = 0; i < clean.length; i += 1) {
     const t = clean[i];
     const lead = t.replace(/^[“"「【(]+/, '').slice(0, 4);

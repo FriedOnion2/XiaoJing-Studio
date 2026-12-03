@@ -145,7 +145,7 @@ export function createQqOneBotService({
   }
 
   function hasImageLookIntent(text) {
-    return /这(?:张|个|幅)?图|看(?:看|一下|不见|得见)|头像|截图|画风|画面|图里|长啥样|长什么样|什么梗|评价|点评|像什么/.test(String(text || ''));
+    return /这(?:张|个|幅)?图|那张图|刚才那图|图里|头像|截图|画风|画面|长啥样|长什么样|(?:评价|点评|看看|看下|瞅瞅)[^。！？\n]{0,8}(?:图|头像|截图|画风|表情)/.test(String(text || ''));
   }
 
   async function resolveImageRefsToInputs({ urls = [], files = [] } = {}, maxCount = 3) {
