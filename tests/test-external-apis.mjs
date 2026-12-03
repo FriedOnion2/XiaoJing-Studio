@@ -1206,4 +1206,67 @@ export async function registerExternalApiTests(test) {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  await test('morning-brief: 新版早报按07:40窗读取DAILY-BROWSE发QQ，每日只发一次且不占分享额度', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-brief-'));
+    try {
+      const store = makeIsoStore(tmp);
+      const autoDir = path.join(tmp, 'autonomous');
+      fs.mkdirSync(autoDir, { recursive: true });
+      store.save({
+        paths: { autonomousDir: autoDir },
+        qq: { enabled: true, ownerQQ: '2000' },
+        autonomous: { morningBriefEnabled: true, morningBriefHour: 7, morningBriefMinute: 40, useLlmOnWake: true },
+      });
+      const earlyTs = Date.parse('2026-12-03T07:35:00+08:00');
+      const briefTs = Date.parse('2026-12-03T07:42:00+08:00');
+      fs.writeFileSync(path.join(autoDir, 'DAILY-BROWSE-2026-12-03.md'), [
+        '# 今日上网记录（2026-12-03）',
+        '',
+        '## 看完的内容',
+        '1. [科技爱好者周刊第421期](https://www.ruanyifeng.com/blog/2026/11/weekly-issue-421.html)',
+        '   06:48 · 摘录：聊了最近AI工具链的一些新变化。',
+        '2. [ML-KEM 后量子 TLS 论文](https://arxiv.org/abs/2404.13544v2)',
+        '   07:18 · 摘录：实测后量子密钥封装握手开销。',
+      ].join('\n'));
+
+      const sentQq = [];
+      const trace = createTraceHub({ dataDir: tmp });
+      const loop = createAutonomousLoop({
+        configStore: store,
+        personaEngine: createPersonaEngine(store),
+        memoryEngine: createMemoryEngine(store, trace),
+        llmEngine: {
+          chat: async ({ system }) => {
+            assert.ok(system.includes('科技爱好者周刊第421期'));
+            return { model: 'mock-brief', text: '早啊老爹，昨晚看了《科技爱好者周刊第421期》和一篇 ML-KEM 后量子论文，挺有意思的，醒了慢点聊。' };
+          },
+        },
+        qqService: {
+          sendOwnerMessage: async (text) => { sentQq.push(text); return { ok: true }; },
+        },
+        traceHub: trace,
+      });
+
+      const rEarly = await loop.sendMorningBriefOnce({ now: earlyTs });
+      assert.equal(rEarly.ok, false);
+      assert.equal(rEarly.reason, 'outside_morning_window');
+
+      const rOk = await loop.sendMorningBriefOnce({ now: briefTs });
+      assert.equal(rOk.ok, true);
+      assert.equal(sentQq.length, 1);
+      assert.ok(sentQq[0].includes('科技爱好者周刊第421期'));
+
+      const rDup = await loop.sendMorningBriefOnce({ now: briefTs + 300_000 });
+      assert.equal(rDup.ok, false);
+      assert.equal(rDup.reason, 'already_sent_today');
+      assert.equal(sentQq.length, 1);
+
+      const seenJson = JSON.parse(fs.readFileSync(path.join(tmp, 'autonomous-bili-seen.json'), 'utf8'));
+      assert.equal(seenJson.lastMorningBriefDay, '2026-12-03');
+      assert.equal((seenJson.pushes || []).length, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 }

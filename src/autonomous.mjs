@@ -88,9 +88,10 @@ export function createAutonomousLoop({
         seenDmKeys: Array.isArray(data?.seenDmKeys) ? data.seenDmKeys : [],
         lastReflectDay: typeof data?.lastReflectDay === 'string' ? data.lastReflectDay : '',
         lastShareKind: typeof data?.lastShareKind === 'string' ? data.lastShareKind : '',
+        lastMorningBriefDay: typeof data?.lastMorningBriefDay === 'string' ? data.lastMorningBriefDay : '',
       };
     } catch {
-      return { seenBvids: [], pushes: [], seenDmKeys: [], lastReflectDay: '', lastShareKind: '' };
+      return { seenBvids: [], pushes: [], seenDmKeys: [], lastReflectDay: '', lastShareKind: '', lastMorningBriefDay: '' };
     }
   }
 
@@ -101,6 +102,7 @@ export function createAutonomousLoop({
       seenDmKeys: (state.seenDmKeys || []).slice(-40),
       lastReflectDay: state.lastReflectDay || '',
       lastShareKind: state.lastShareKind || '',
+      lastMorningBriefDay: state.lastMorningBriefDay || '',
     }, null, 2)}\n`, { mode: 0o600 });
   }
 
@@ -570,8 +572,91 @@ export function createAutonomousLoop({
     return finishWake({ at: lastWakeAt, mode: 'llm_wake', entry, biliDmPushed, qqPushed, biliCount: biliVideos.length });
   }
 
+  async function sendMorningBriefOnce({ force = false, useLlm = null, now = Date.now() } = {}) {
+    const cfg = configStore.load();
+    if (!force && cfg.autonomous?.morningBriefEnabled === false) return { ok: false, reason: 'disabled' };
+    if (!qqService?.sendOwnerMessage || !cfg.qq?.ownerQQ) return { ok: false, reason: 'qq_unavailable' };
+    const shParts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Shanghai', hour: 'numeric', minute: 'numeric', hour12: false,
+    }).formatToParts(new Date(now));
+    const shHour = Number(shParts.find((p) => p.type === 'hour')?.value || 0) % 24;
+    const shMin = Number(shParts.find((p) => p.type === 'minute')?.value || 0);
+    const today = new Date(now).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+    const targetMins = Number(cfg.autonomous?.morningBriefHour ?? 7) * 60 + Number(cfg.autonomous?.morningBriefMinute ?? 40);
+    const seen = readBiliSeen();
+    if (!force) {
+      if (seen.lastMorningBriefDay === today) return { ok: false, reason: 'already_sent_today' };
+      const curMins = shHour * 60 + shMin;
+      if (curMins < targetMins || shHour >= 12) return { ok: false, reason: 'outside_morning_window' };
+    }
+
+    const autoDir = cfg.paths?.autonomousDir || '';
+    const todayBrowse = readHeadOrTail(path.join(autoDir, `DAILY-BROWSE-${today}.md`), 2800, false);
+    const yesterday = new Date(now - 24 * 3_600_000).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+    const yestBrowse = todayBrowse ? '' : readHeadOrTail(path.join(autoDir, `DAILY-BROWSE-${yesterday}.md`), 1800, true);
+    const browseSnippet = todayBrowse || yestBrowse;
+    const recentShares = readOutbox()
+      .filter((x) => x?.text && !/^无[须需]打扰/.test(String(x.text).trim()) && (now - Date.parse(x.at || 0)) <= 14 * 3_600_000)
+      .slice(-4);
+    const openLoopsBlock = memoryLifecycle?.buildOpenLoopsBlock?.({ maxChars: 240 }) || '';
+    if (!force && !browseSnippet && !recentShares.length && !openLoopsBlock) {
+      return { ok: false, reason: 'nothing_to_report' };
+    }
+
+    const corrId = traceHub.newCorrelationId('brief');
+    const shouldUseLlm = useLlm !== null ? Boolean(useLlm) : Boolean(cfg.autonomous?.useLlmOnWake && llmEngine?.chat);
+    const parsedItems = [...String(browseSnippet || '').matchAll(/^\d+\.\s*\[([^\]]+)\]\((https?:\/\/[^)]+)\)/gm)].slice(0, 6);
+    let briefText = '';
+    if (shouldUseLlm && llmEngine?.chat) {
+      try {
+        const promptPack = personaEngine.buildSystemPrompt({
+          channel: 'autonomous',
+          memoryBlock: openLoopsBlock,
+          extraContext: [
+            browseSnippet ? `【昨晚到今早实际看完的网页/论文】\n${browseSnippet.slice(0, 1800)}` : '',
+            recentShares.length ? `【昨晚到今早刚主动记下的内容/B站分享】\n${recentShares.map((x) => `- ${String(x.text).slice(0, 120)}`).join('\n')}` : '',
+          ].filter(Boolean).join('\n\n'),
+        });
+        const res = await llmEngine.chat({
+          channel: 'autonomous',
+          role: 'chat',
+          system: promptPack.prompt,
+          messages: [{
+            role: 'user',
+            content: '现在是早上，给老爹发一条新版早报到 QQ 私聊：自然顺口打个早安，只挑昨晚到今早真正值得说的 2～3 篇读过的内容（论文/周刊/技术文章或 B 站刚看过的视频，可自然带标题或链接）和未完待续顺嘴提一句；纯文本分段，不要 Markdown（不用 ** 和序号列表），绝不写“昨晚搜索几次读完几篇”的机器人统计腔。',
+          }],
+          stream: false,
+          correlationId: corrId,
+        });
+        briefText = normalizeHumanReply(res?.text || '');
+      } catch {}
+    }
+    if (!briefText) {
+      const titles = parsedItems.map((m) => `《${m[1]}》`).slice(0, 3).join('、');
+      briefText = titles
+        ? `早啊老爹，昨晚到今早看了几篇有意思的：${titles}。详细摘录都存好笔记了，想展开哪篇直接跟我说。`
+        : '早啊老爹，昨晚我在后台做了夜间整理，有几条近况记在笔记里了，醒来慢点聊。';
+    }
+    const sent = await qqService.sendOwnerMessage(briefText, { correlationId: corrId });
+    if (!sent?.ok) return { ok: false, reason: sent?.reason || 'qq_send_failed' };
+
+    const curSeen = readBiliSeen();
+    curSeen.lastMorningBriefDay = today;
+    writeBiliSeen(curSeen);
+    const qqConvKey = `qq:private:${String(cfg.qq.ownerQQ)}`;
+    memoryLifecycle?.appendConversationTurn?.(qqConvKey, { assistantContent: briefText, keepRecent: 12 });
+    memoryLifecycle?.appendConversationTurn?.('direct', { assistantContent: `（我早上给老爹发了QQ早报）${briefText}`, keepRecent: 16 });
+    const box = readOutbox();
+    box.push({ id: corrId, at: new Date(now).toISOString(), text: briefText, model: shouldUseLlm ? 'morning-brief-llm' : 'morning-brief-local', qqPushed: true, read: true, mode: 'morning_brief' });
+    writeOutbox(box);
+    traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'sent', summary: `已向老爹 QQ 发送新版早报（${briefText.length}字）` });
+    return { ok: true, day: today, text: briefText };
+  }
+
   async function pollOwnerBiliDmOnce() {
-    if (!running || inFlight || !biliExplorer?.fetchOwnerDmHistory) return false;
+    if (!running || inFlight) return false;
+    await sendMorningBriefOnce().catch(() => {});
+    if (!biliExplorer?.fetchOwnerDmHistory) return false;
     try {
       const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 5 });
       if (!dmRes?.ok || !Array.isArray(dmRes.messages) || !dmRes.messages.length) return false;
@@ -645,5 +730,5 @@ export function createAutonomousLoop({
     };
   }
 
-  return { start, stop, runWakeOnce, status, inspectLocalState };
+  return { start, stop, runWakeOnce, sendMorningBriefOnce, status, inspectLocalState };
 }

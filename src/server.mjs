@@ -811,7 +811,9 @@ export function createXiaoJingApp({
       }
       if (req.method === 'POST' && pathname === '/api/autonomous/wake-once') {
         const body = await readJsonBody(req);
-        const result = await autonomousLoop.runWakeOnce({ withLlm: body.withLlm, consolidate: Boolean(body.consolidate) });
+        const result = body.morningBrief
+          ? await autonomousLoop.sendMorningBriefOnce({ force: true, useLlm: body.withLlm ?? null })
+          : await autonomousLoop.runWakeOnce({ withLlm: body.withLlm, consolidate: Boolean(body.consolidate) });
         sendJson(res, 200, { ok: true, result, autonomous: autonomousLoop.status() });
         return;
       }

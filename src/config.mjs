@@ -335,6 +335,9 @@ export function createDefaultConfig(dataDir) {
       quietHoursStart: 1,
       quietHoursEnd: 7,
       biliDmPollMinutes: 3,
+      morningBriefEnabled: true,
+      morningBriefHour: 7,
+      morningBriefMinute: 40,
     },
     explore: {
       enabled: true,
