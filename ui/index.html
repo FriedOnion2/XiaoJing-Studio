@@ -69,6 +69,21 @@
           </div>
         </div>
 
+        <div class="card mb-8" id="onboardingBanner" style="display:none;border:1px solid var(--accent, #38bdf8);">
+          <div class="row between wrap gap-8">
+            <div>
+              <strong>🚀 首次开箱 3 分钟初始化</strong>
+              <span class="muted" id="onboardingStatusHint" style="margin-left:8px;"></span>
+            </div>
+            <div class="row wrap gap-8">
+              <input id="obRoleName" type="text" value="小鲸" style="width:90px;" placeholder="角色名" />
+              <input id="obOwnerTitle" type="text" value="主人" style="width:90px;" placeholder="对你的称呼" />
+              <button class="btn btn-primary btn-sm" id="btnObBootstrap" type="button">✨ 生成初始人格</button>
+              <button class="btn btn-ghost btn-sm" id="btnObGoModels" type="button">⚡ 去导入模型 API</button>
+            </div>
+          </div>
+        </div>
+
         <div class="chat-body">
           <div class="chat-main">
             <div class="chat-messages" id="chatMessages">
@@ -373,12 +388,12 @@
             </div>
 
             <div class="divider"></div>
-            <h4>QQ 通道配置</h4>
+            <h4>QQ 通道配置（支持标准 OneBot v11：NapCat / LLOneBot / Lagrange / SnowLuma）</h4>
             <div class="form-grid mt-8">
               <label>OneBot WS 地址<input id="qqWsUrl" type="text" /></label>
               <label>OneBot HTTP 地址<input id="qqHttpUrl" type="text" /></label>
-              <label>SnowLuma 目录（自动读 token）<input id="qqSnowlumaHome" type="text" placeholder="如 F:\SnowLuma" /></label>
-              <label>老爹 QQ 号<input id="qqOwner" type="text" /></label>
+              <label>SnowLuma 目录（仅用 SnowLuma 时自动读 token）<input id="qqSnowlumaHome" type="text" placeholder="NapCat/LLOneBot 可留空，填下方手动 Token" /></label>
+              <label>主人 / 老爹 QQ 号<input id="qqOwner" type="text" /></label>
               <label>允许群号（逗号分隔）<input id="qqAllowedGroups" type="text" /></label>
               <label>允许私聊 QQ（逗号分隔）<input id="qqAllowedPrivates" type="text" /></label>
               <label>出站敏感词/真名保护<input id="qqProtectedNames" type="text" placeholder="逗号分隔，群聊自动拦截" /></label>
@@ -544,6 +559,24 @@
             <button class="btn btn-ghost" id="btnBiliDynamics">看自己动态</button>
           </div>
           <div id="biliResults" class="mem-list mt-8"><div class="muted">点「看热门榜」或输入关键词探索 B 站，选中视频可一键带入对话舱和小鲸聊。</div></div>
+        </div>
+
+        <div class="card mt-12">
+          <div class="row between wrap gap-8">
+            <h3>🔌 外部 MCP 工具扩展（Stdio / Streamable HTTP）</h3>
+            <span class="pill pill-muted">默认仅主人私聊/桌面可用</span>
+          </div>
+          <p class="muted mt-4">挂载社区标准 MCP Server（如本地笔记、GitHub、日历等），探测工具列表后，小鲸对话与 <code>Self-Skills</code> 可直接通过 <code>[[MCP: id.tool {...}]]</code> 调用。</p>
+          <div class="row wrap gap-8 mt-8">
+            <input id="mcpId" type="text" style="width:110px;" placeholder="ID（如 notes）" />
+            <select id="mcpTransport" style="width:110px;">
+              <option value="stdio">stdio</option>
+              <option value="http">http</option>
+            </select>
+            <input id="mcpTarget" class="flex-1" type="text" placeholder="stdio 填命令与参数（如 npx -y @modelcontextprotocol/server-memory），http 填 https://..." />
+            <button class="btn btn-primary btn-sm" id="btnAddMcp" type="button">保存并探测工具</button>
+          </div>
+          <div id="mcpServersList" class="mem-list mt-8"><div class="muted">暂未挂载外部 MCP Server。</div></div>
         </div>
       </section>
 

@@ -128,7 +128,9 @@ XiaoJing-Studio/
 │   ├── ego-explorer.mjs         # 无头浏览器多步交互、截图多模态读图与 CAPTCHA 人机门禁
 │   ├── interest-loop.mjs        # 兴趣图谱（白名单/营销号黑名单）与好奇心探索闭环
 │   ├── autonomous.mjs           # 独立定时唤醒、无人值守上网、B站逛视频与分流私信推送
-│   ├── qq-onebot.mjs            # SnowLuma OneBot v11 WS/HTTP 直连桥与分段自然发送
+│   ├── qq-onebot.mjs            # 通用 OneBot v11 WS/HTTP 直连桥（NapCat / LLOneBot / Lagrange / SnowLuma）
+│   ├── mcp-client.mjs           # 零依赖 MCP 客户端（Stdio & Streamable HTTP + 群聊默认隔离）
+│   ├── onboarding.mjs           # 跨平台 3 分钟开箱初始化向导（自动生成标准人格与自主目录）
 │   ├── tts.mjs                  # 本地 voxd 语音合成客户端
 │   ├── trace.mjs                # 全链路结构化追踪账本（JSONL 持久化 + SSE 实时推送）
 │   ├── evolution-guard.mjs      # 自我迭代硬红线校验、静态安全扫描与临时隔离沙盒单测执行器
@@ -143,7 +145,7 @@ XiaoJing-Studio/
 │   ├── styles.css               # 深海暗色主题样式
 │   ├── xiaojing.png / .ico      # 自定义海洋鲸鱼多分辨率图标
 ├── tests/
-│   ├── test-all.mjs             # 39 项全链路离线自动化测试（零网络、零费用、临时目录全隔离）
+│   ├── test-all.mjs             # 40 项全链路离线自动化测试（零网络、零费用、临时目录全隔离）
 │   └── test-external-apis.mjs   # 多协议导入、429/超时切源、QQ识图/浏览器与早报回归用例
 ├── package.json
 └── .gitignore
@@ -205,22 +207,25 @@ XiaoJing-Studio/
 - **Node.js ≥ 22.13**（推荐 **Node.js 24+**，使用内置 `node:sqlite` 与原生 `WebSocket`）
 - 可选：
   - 官方 Antigravity CLI（`agy`）完成登录（用于零配置调用 Gemini 4 系列模型）
-  - 任意 OpenAI 兼容 API Key 或本地 Ollama / vLLM
-  - 本地 BGE-M3 Embedding 服务（默认 `http://127.0.0.1:8098`，不可用时自动降级关键词召回）
-  - SnowLuma OneBot v11（如需接入 QQ 私聊/群聊）
+  - 任意 OpenAI / Gemini / Anthropic / Ollama / vLLM 模型 API Key（按能力分开导入）
+  - 任意标准 **MCP Server**（Stdio 或 HTTP，可选挂接本地笔记、GitHub 等工具）
+  - 标准 **OneBot v11** 协议端（NapCatQQ / LLOneBot / Lagrange / SnowLuma，如需接入 QQ）
 
-### 启动本地服务
+### 3 分钟零门槛启动（Windows / macOS / Linux 通用）
 
 ```bash
-# 1. 克隆仓库
+# 1. 克隆仓库（零 npm install，无需安装任何第三方依赖）
 git clone https://github.com/FriedOnion2/XiaoJing-Studio.git
 cd XiaoJing-Studio
 
-# 2. 运行全链路离线自动化测试（39/39 项，零网络、零费用、全临时目录隔离）
-node tests/test-all.mjs
+# 2. 一键初始化工作区与默认人格模板（不会覆盖已有 IDENTITY.md）
+npm run setup
 
-# 3. 启动本地控制服务（默认监听 http://127.0.0.1:3210）
-node src/server.mjs
+# 3. 运行全链路离线自动化测试（40/40 项，零网络、零费用、全临时目录隔离）
+npm test
+
+# 4. 启动本地控制服务（默认监听 http://127.0.0.1:3210，对话舱会自动弹出开箱引导）
+npm start
 ```
 
 通过环境变量可自定义工作区与数据目录：
@@ -235,9 +240,9 @@ node src/server.mjs
 
 ---
 
-## 自动化测试覆盖（39/39）
+## 自动化测试覆盖（40/40）
 
-运行 `node tests/test-all.mjs` 将在完全隔离的临时目录中验证全部 39 项核心链路（零真实网络、零外部文件副作用），涵盖：
+运行 `node tests/test-all.mjs` 将在完全隔离的临时目录中验证全部 40 项核心链路（零真实网络、零外部文件副作用），涵盖：
 
 1. QQ 群聊真实 OneBot `at` 段放行与纯文本假 `@` 拦截
 2. 出站隐私硬闸（真名 / 盘符路径 / API 密钥）与去 `**` / 固定回执清洗

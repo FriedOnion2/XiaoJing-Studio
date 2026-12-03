@@ -24,8 +24,10 @@ function firstExisting(candidates) {
 }
 
 export function detectDefaultPaths() {
-  const home = process.env.XY_HOME || 'F:\\鱼';
+  const legacyHome = 'F:\\鱼';
+  const home = process.env.XY_HOME || (fs.existsSync(legacyHome) ? legacyHome : path.join(APP_ROOT, 'workspace'));
   const coreDir = path.join(home, 'core');
+  const legacyVaultDb = 'F:\\记忆库\\memory.db';
   const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
   const dshCandidates = [
     process.env.DSH_HOME,
@@ -61,7 +63,7 @@ export function detectDefaultPaths() {
     knowledgeFile: path.join(coreDir, 'KNOWLEDGE.md'),
     selfDocFile: path.join(coreDir, '我是谁.md'),
     autonomousDir: path.join(home, 'autonomous'),
-    vaultDb: path.join(process.env.XY_VAULT || 'F:\\记忆库', 'memory.db'),
+    vaultDb: process.env.XY_VAULT ? path.join(process.env.XY_VAULT, 'memory.db') : (fs.existsSync(legacyVaultDb) ? legacyVaultDb : ''),
     detectedDshContinuityDb,
   };
 }
@@ -398,6 +400,9 @@ export function createDefaultConfig(dataDir) {
       enableInDirect: true,
       enableInBili: true,
       enableInBrowse: true,
+    },
+    mcp: {
+      servers: [],
     },
   };
 }

@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "setup": "node src/onboarding.mjs",
     "test": "node tests/test-all.mjs"
   }
 }

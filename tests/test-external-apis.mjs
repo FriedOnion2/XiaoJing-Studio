@@ -26,7 +26,9 @@ import { createExploreCache } from '../src/explore-cache.mjs';
 import { createImageSourceFinder, dataUrlToImageInput, hasImageSourceIntent } from '../src/image-source.mjs';
 import { createQqOneBotService } from '../src/qq-onebot.mjs';
 import { createWebExplorer } from '../src/web-explore.mjs';
-import { detectKnowledgeGapFallback } from '../src/proactive-search.mjs';
+import { detectKnowledgeGapFallback, runChatWithProactiveSearch } from '../src/proactive-search.mjs';
+import { createMcpClient } from '../src/mcp-client.mjs';
+import { bootstrapWorkspace, getOnboardingStatus } from '../src/onboarding.mjs';
 import { EventEmitter } from 'node:events';
 
 function makeIsoStore(dir) {
@@ -1280,6 +1282,87 @@ export async function registerExternalApiTests(test) {
       await qqNoFalseVis.handleOneBotEvent({ post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999, message: [{ type: 'image', data: { url: 'https://img.example.com/meme.png' } }] });
       await qqNoFalseVis.handleOneBotEvent({ post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999, message: [{ type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: ' 如何评价无限暖暖' } }] });
       assert.equal(accidentalVisCalls, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test('onboarding-and-mcp: 新手初始化向导 + 零依赖MCP工具探测/调用 + 群聊权限隔离', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-obmcp-'));
+    try {
+      const wsDir = path.join(tmp, 'ws', 'core');
+      const store = makeIsoStore(tmp);
+      store.save({
+        paths: {
+          coreDir: wsDir,
+          identityFile: path.join(wsDir, 'IDENTITY.md'),
+          qunFile: path.join(wsDir, 'QUN.md'),
+          loopFile: path.join(wsDir, 'LOOP.md'),
+          autonomousDir: path.join(tmp, 'ws', 'autonomous'),
+        },
+      });
+      const stBefore = getOnboardingStatus(store);
+      assert.equal(stBefore.identityReady, false);
+      const boot = bootstrapWorkspace(store, { roleName: '测试鲸', ownerTitle: '舰长' });
+      assert.equal(boot.ok, true);
+      assert.equal(boot.createdFiles.length, 3);
+      assert.ok(fs.readFileSync(path.join(wsDir, 'IDENTITY.md'), 'utf8').includes('舰长'));
+      assert.equal(getOnboardingStatus(store).identityReady, true);
+
+      // 不覆盖已存在的自定义 IDENTITY.md
+      fs.writeFileSync(path.join(wsDir, 'IDENTITY.md'), '# Custom Kept\n' + '内容'.repeat(20));
+      const boot2 = bootstrapWorkspace(store, { roleName: '覆盖失败', ownerTitle: '别人' });
+      assert.equal(boot2.createdFiles.length, 0);
+      assert.ok(fs.readFileSync(path.join(wsDir, 'IDENTITY.md'), 'utf8').includes('Custom Kept'));
+
+      // 零依赖 MCP HTTP 探测与对话挂接
+      const mcpCalls = [];
+      const mcp = createMcpClient({
+        configStore: store,
+        traceHub: createTraceHub({ dataDir: tmp }),
+        fetchImpl: async (_u, init) => {
+          const req = JSON.parse(init.body);
+          mcpCalls.push(req.method);
+          if (req.method === 'initialize') return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2024-11-05' } }), { status: 200, headers: { 'mcp-session-id': 'sess-1' } });
+          if (req.method === 'notifications/initialized') return new Response('', { status: 202 });
+          if (req.method === 'tools/list') return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { tools: [{ name: 'search_notes', description: '检索本地笔记' }] } }), { status: 200 });
+          if (req.method === 'tools/call') return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: `查到笔记：${req.params.arguments?.q || ''}` }] } }), { status: 200 });
+          return new Response('{}', { status: 404 });
+        },
+      });
+      store.save({ mcp: { servers: [{ id: 'notes', name: '本地笔记', transport: 'http', url: 'https://mcp.local/rpc', allowInGroup: false, enabled: true }] } });
+      const probed = await mcp.testServer('notes');
+      assert.equal(probed.tools[0].name, 'search_notes');
+
+      // 群聊默认禁用 MCP
+      await assert.rejects(() => mcp.callTool({ serverId: 'notes', toolName: 'search_notes', isGroup: true }), /未开启群聊放行/);
+
+      let round = 0;
+      let sawMcpPrompt = false;
+      let sawMcpOutput = false;
+      const persona = createPersonaEngine(store);
+      const chatRes = await runChatWithProactiveSearch({
+        personaEngine: persona,
+        mcpClient: mcp,
+        channel: 'direct',
+        personaChannel: 'direct',
+        messages: [{ role: 'user', content: '查下我的笔记' }],
+        userText: '查下我的笔记',
+        llmEngine: {
+          chat: async ({ system }) => {
+            round += 1;
+            if (round === 1) {
+              if (system.includes('[[MCP: serverId.toolName') && system.includes('search_notes')) sawMcpPrompt = true;
+              return { text: '[[MCP: notes.search_notes {"q":"Rust"}]]', model: 'mock' };
+            }
+            if (system.includes('查到笔记：Rust')) sawMcpOutput = true;
+            return { text: '笔记里写着 Rust 生命周期要点。', model: 'mock' };
+          },
+        },
+      });
+      assert.equal(sawMcpPrompt, true);
+      assert.equal(sawMcpOutput, true);
+      assert.ok(chatRes.result.text.includes('Rust 生命周期要点'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

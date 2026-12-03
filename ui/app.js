@@ -726,6 +726,35 @@
     renderChannels(ov);
     renderExploreMeta(ov);
     renderDiagnostics(ov);
+    renderOnboardingAndMcp(ov);
+  }
+
+  function renderOnboardingAndMcp(ov) {
+    const ob = ov.onboarding || {};
+    const banner = $('onboardingBanner');
+    if (banner) {
+      banner.style.display = ob.needsOnboarding ? 'block' : 'none';
+      const parts = [];
+      if (!ob.identityReady) parts.push('缺少初始人格 IDENTITY.md');
+      if (!ob.modelReady) parts.push('尚未导入可用模型 API');
+      $('onboardingStatusHint').textContent = parts.join(' · ');
+    }
+    const mcpBox = $('mcpServersList');
+    if (mcpBox) {
+      const list = ov.mcpServers || [];
+      mcpBox.innerHTML = list.length ? list.map((s) => `
+        <div class="mem-item">
+          <div class="row between wrap gap-8">
+            <div><strong>${esc(s.name || s.id)}</strong> <code>${esc(s.id)}</code> · <span class="pill pill-muted">${esc(s.transport)}</span></div>
+            <div class="row gap-8">
+              <button class="btn btn-ghost btn-sm" data-mcp-test="${esc(s.id)}">探测工具(${(s.tools || []).length})</button>
+              <button class="btn btn-danger-ghost btn-sm" data-mcp-del="${esc(s.id)}">移除</button>
+            </div>
+          </div>
+          <div class="muted mt-4">${esc(s.transport === 'http' ? s.url : `${s.command} ${(s.args || []).join(' ')}`)}</div>
+          ${(s.tools || []).length ? `<div class="muted mt-4">可用工具：${esc(s.tools.map((t) => t.name).join('、'))}</div>` : ''}
+        </div>`).join('') : '<div class="muted">暂未挂载外部 MCP Server。</div>';
+    }
   }
 
   // ── 统一错误包装与事件绑定 ──
@@ -1296,7 +1325,48 @@
       } catch (err) { showToast(err.message, true); }
     });
 
-    // Diagnostics
+    // Diagnostics & Onboarding & MCP
+    on('btnObBootstrap', 'click', async () => {
+      const roleName = $('obRoleName').value.trim() || '小鲸';
+      const ownerTitle = $('obOwnerTitle').value.trim() || '主人';
+      const out = await api('/api/onboarding/bootstrap', { method: 'POST', body: { roleName, ownerTitle } });
+      await loadOverview();
+      showToast(`初始工作区已就绪（生成 ${out.createdFiles?.length || 0} 份文档）`);
+    });
+    on('btnObGoModels', 'click', () => switchTab('models'));
+    on('btnAddMcp', 'click', async () => {
+      const id = $('mcpId').value.trim();
+      const transport = $('mcpTransport').value;
+      const rawTarget = $('mcpTarget').value.trim();
+      if (!id || !rawTarget) return showToast('请填写 MCP ID 和命令或地址', true);
+      const parts = rawTarget.split(/\s+/).filter(Boolean);
+      const body = transport === 'http'
+        ? { id, name: id, transport: 'http', url: rawTarget }
+        : { id, name: id, transport: 'stdio', command: parts[0], args: parts.slice(1) };
+      await api('/api/mcp/servers', { method: 'POST', body });
+      try {
+        const probed = await api('/api/mcp/test', { method: 'POST', body: { id } });
+        showToast(`MCP「${id}」已保存并探测到 ${probed.tools?.length || 0} 个工具`);
+      } catch (e) {
+        showToast(`MCP 已保存，但探测工具失败：${e.message}`, true);
+      }
+      await loadOverview();
+    });
+    $('mcpServersList')?.addEventListener('click', async (e) => {
+      const tBtn = e.target.closest('button[data-mcp-test]');
+      const dBtn = e.target.closest('button[data-mcp-del]');
+      try {
+        if (tBtn) {
+          const r = await api('/api/mcp/test', { method: 'POST', body: { id: tBtn.dataset.mcpTest } });
+          showToast(`探测成功：${r.tools?.length || 0} 个工具`);
+          await loadOverview();
+        } else if (dBtn) {
+          await api('/api/mcp/servers', { method: 'POST', body: { action: 'remove', id: dBtn.dataset.mcpDel } });
+          showToast('已移除 MCP 服务');
+          await loadOverview();
+        }
+      } catch (err) { showToast(err.message, true); }
+    });
     on('traceFilterChannel', 'change', () => loadTraces());
     on('traceFilterStage', 'change', () => loadTraces());
     on('btnRefreshTraces', 'click', () => loadTraces());

@@ -261,6 +261,7 @@ export function createPersonaEngine(configStore) {
     queryText = '',
     allowArchiveDirective = false,
     allowBrowserDirective = false,
+    mcpToolsText = '',
     now = Date.now(),
   } = {}) {
     const cfg = configStore.load();
@@ -321,6 +322,7 @@ export function createPersonaEngine(configStore) {
         + '  [[READ_URL: https://...]]'
         + browserLine
         + archiveLine
+        + (mcpToolsText ? `\n${mcpToolsText}` : '')
         + '\n每查完一轮系统会把累计资料递给你，由你自己判断够不够回答——够了就直接自然作答，不够再换词或深挖。',
       );
     }

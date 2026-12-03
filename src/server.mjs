@@ -40,6 +40,8 @@ import { createImageSourceFinder, hasImageSourceIntent } from './image-source.mj
 import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from './capability-import.mjs';
 import { importMemoriesIncremental } from './memory-import.mjs';
 import { CAPABILITY_ROLES, resolveRoleTarget } from './capability-router.mjs';
+import { createMcpClient } from './mcp-client.mjs';
+import { bootstrapWorkspace, getOnboardingStatus } from './onboarding.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(APP_ROOT, 'ui');
@@ -159,9 +161,10 @@ export function createXiaoJingApp({
     traceHub,
   });
   const imageSourceFinder = createImageSourceFinder({ traceHub });
+  const mcpClient = createMcpClient({ configStore, traceHub, fetchImpl, ...(spawnImpl ? { spawnImpl } : {}) });
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
-    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
+    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
   });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,
@@ -343,6 +346,8 @@ export function createXiaoJingApp({
           qq,
           autonomous,
           independence,
+          onboarding: getOnboardingStatus(configStore),
+          mcpServers: mcpClient.getServers({ includeDisabled: true }),
           explore: {
             hasEgoBrowser: webExplorer.hasEgoBrowser(),
             egoBrowserPath: webExplorer.egoBrowserPath(),
@@ -566,6 +571,61 @@ export function createXiaoJingApp({
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/onboarding/status') {
+        sendJson(res, 200, { ok: true, ...getOnboardingStatus(configStore) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/onboarding/bootstrap') {
+        const body = await readJsonBody(req);
+        const out = bootstrapWorkspace(configStore, body);
+        traceHub.record({ channel: 'system', stage: 'info', summary: `完成新手引导初始化（创建 ${out.createdFiles.length} 个基础文件）` });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/mcp/servers') {
+        sendJson(res, 200, { ok: true, servers: mcpClient.getServers({ includeDisabled: true }) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/mcp/servers') {
+        const body = await readJsonBody(req);
+        const cur = [...(configStore.load()?.mcp?.servers || [])];
+        if (body.action === 'remove' && body.id) {
+          const next = cur.filter((s) => s.id !== body.id);
+          configStore.save({ mcp: { servers: next } });
+          sendJson(res, 200, { ok: true, servers: next });
+          return;
+        }
+        const id = String(body.id || `mcp-${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+        const item = {
+          id,
+          name: String(body.name || id).slice(0, 48),
+          transport: body.transport === 'http' ? 'http' : 'stdio',
+          command: String(body.command || '').trim(),
+          args: Array.isArray(body.args) ? body.args.map(String) : String(body.args || '').split(/\s+/).filter(Boolean),
+          url: String(body.url || '').trim(),
+          headers: body.headers && typeof body.headers === 'object' ? body.headers : {},
+          enabled: body.enabled !== false,
+          allowInGroup: Boolean(body.allowInGroup),
+          tools: Array.isArray(body.tools) ? body.tools : (cur.find((x) => x.id === id)?.tools || []),
+        };
+        const idx = cur.findIndex((s) => s.id === id);
+        if (idx >= 0) cur[idx] = item;
+        else cur.push(item);
+        configStore.save({ mcp: { servers: cur } });
+        sendJson(res, 200, { ok: true, server: item, servers: cur });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/mcp/test') {
+        const body = await readJsonBody(req);
+        const probed = await mcpClient.testServer(body.server || body.id);
+        sendJson(res, 200, probed);
+        return;
+      }
+
       // ── 模型连通性测试（只读 /models，不扣生成费用） ──
       if (req.method === 'POST' && pathname === '/api/llm/test') {
         const body = await readJsonBody(req);
@@ -701,6 +761,7 @@ export function createXiaoJingApp({
             biliExplorer,
             egoExplorer,
             visionEngine,
+            mcpClient,
             traceHub,
             channel: 'direct',
             personaChannel: 'direct',
