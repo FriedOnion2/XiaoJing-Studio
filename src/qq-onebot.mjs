@@ -224,8 +224,8 @@ export function createQqOneBotService({
     }
   }
 
-  async function processOneBotMessageEvent(event, eventEpoch = sessionEpoch) {
-    if (eventEpoch !== sessionEpoch) return;
+  function prepareInboundMessage(event, eventEpoch) {
+    if (eventEpoch !== sessionEpoch) return null;
     const cfg = configStore.load();
     const qq = cfg.qq || {};
     const isGroup = event.message_type === 'group';
@@ -295,7 +295,13 @@ export function createQqOneBotService({
       meta: { convKey, senderId, messageType: event.message_type },
     });
 
-    if (!plainText && !hasAnyImage) return;
+    if (!plainText && !hasAnyImage) return null;
+    return { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage };
+  }
+  async function processOneBotMessageEvent(event, eventEpoch = sessionEpoch) {
+    const inbound = prepareInboundMessage(event, eventEpoch);
+    if (!inbound) return;
+    const { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage } = inbound;
 
     try {
       // 2. 按严格范围召回记忆（群聊绝不跨入私聊/owner记忆）

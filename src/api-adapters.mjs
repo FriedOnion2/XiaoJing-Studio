@@ -2,6 +2,37 @@
  * 外部 API 多协议适配器（零第三方依赖：OpenAI 兼容 / Google Gemini 原生 / Anthropic）。
  */
 import { redactSensitiveText } from './trace.mjs';
+export async function readSseFrames(res, { maxFrameBytes = 1024 * 1024, onFrame } = {}) {
+  const reader = res?.body?.getReader?.();
+  if (!reader) return;
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  const emitLine = (rawLine) => {
+    const line = String(rawLine || '').trim();
+    if (!line.startsWith('data:')) return;
+    const data = line.slice(5).trim();
+    if (data && data !== '[DONE]') onFrame?.(data);
+  };
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      if (Buffer.byteLength(buffer, 'utf8') > maxFrameBytes) {
+        throw new Error(`SSE 单帧超出大小上限 (${maxFrameBytes} 字节)`);
+      }
+      const lines = buffer.split(/\r?\n/);
+      buffer = done ? '' : (lines.pop() || '');
+      for (const rawLine of lines) emitLine(rawLine);
+      if (done) break;
+    }
+  } catch (err) {
+    try { await reader.cancel(); } catch {}
+    throw err;
+  } finally {
+    try { reader.releaseLock?.(); } catch {}
+  }
+}
+
 
 export function normalizeProtocol(protocol, baseURL = '') {
   const p = String(protocol || '').trim().toLowerCase();
@@ -112,33 +143,7 @@ export async function callOpenAiChat({
   let usage = { prompt_tokens: 0, completion_tokens: 0 };
 
   if (stream && res.body) {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buf = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() || '';
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (!data || data === '[DONE]') continue;
-        try {
-          const chunk = JSON.parse(data);
-          const d = chunk?.choices?.[0]?.delta || {};
-          if (typeof d.reasoning_content === 'string' && d.reasoning_content) reasoning += d.reasoning_content;
-          if (typeof d.content === 'string' && d.content) {
-            content += d.content;
-            if (typeof onDelta === 'function') onDelta(d.content);
-          }
-          if (chunk?.usage) usage = chunk.usage;
-        } catch {}
-      }
-    }
-  } else {
+    await readSseFrames(res, { onFrame: (data) => { try { const chunk=JSON.parse(data); const d=chunk?.choices?.[0]?.delta||{}; if(typeof d.reasoning_content==='string') reasoning+=d.reasoning_content; if(typeof d.content==='string'&&d.content){content+=d.content;if(typeof onDelta==='function')onDelta(d.content)} if(chunk?.usage)usage=chunk.usage } catch {} } });  } else {
     const data = await res.json();
     const msg = data?.choices?.[0]?.message || {};
     content = String(msg.content ?? '');
@@ -209,24 +214,7 @@ export async function callGeminiChat({
   };
 
   if (stream && res.body) {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buf = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() || '';
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (!data || data === '[DONE]') continue;
-        try { consume(JSON.parse(data)); } catch {}
-      }
-    }
-  } else {
+    await readSseFrames(res, { onFrame: (data) => { try { consume(JSON.parse(data)); } catch {} } });  } else {
     consume(await res.json());
   }
   return { text: content, reasoning: reasoning.trim(), requestId: '', usage };
@@ -285,20 +273,8 @@ export async function callAnthropicChat({
   let usage = { prompt_tokens: 0, completion_tokens: 0 };
 
   if (stream && res.body) {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buf = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() || '';
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (!data || data === '[DONE]') continue;
+    await readSseFrames(res, {
+      onFrame: (data) => {
         try {
           const ev = JSON.parse(data);
           if (ev.type === 'content_block_delta') {
@@ -313,8 +289,8 @@ export async function callAnthropicChat({
             usage.completion_tokens = Number(ev.usage.output_tokens || 0);
           }
         } catch {}
-      }
-    }
+      },
+    });
   } else {
     const data = await res.json();
     for (const blk of (data?.content || [])) {

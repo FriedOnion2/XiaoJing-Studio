@@ -12,6 +12,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFile } from './config.mjs';
 import * as sqlite from 'node:sqlite';
 import { callEmbeddingAdapter, joinEndpoint } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
@@ -429,18 +430,24 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     if (cfg.memory?.enabled === false) {
       return { text: '', items: [], mode: 'disabled', chars: 0, recoveredArchived: 0 };
     }
+    const q = String(query ?? '').trim();
+    const qVec = q.length >= 2 ? await embedQueryBge(q) : null;
     const items = withDb((db) => {
       const where = scopeWhereClause(viewer);
       const rows = db.prepare(`SELECT * FROM events WHERE ${where.sql} ORDER BY seq ASC`).all(...where.params).map(decodeEventRow);
       const all = projectMemoryEvents(rows).filter((it) => it.status === 'active' || it.status === 'archived');
 
-      // 同时查已有向量（若有）
+      // 仅取当前可见候选的向量，分批限制 SQL 参数数量。
       const vecMap = new Map();
       try {
-        const vRows = db.prepare('SELECT aggregate_id, dimensions, vector FROM continuity_vectors').all();
-        for (const r of vRows) {
-          const vec = decodeVector(r.vector, r.dimensions);
-          if (vec) vecMap.set(String(r.aggregate_id), vec);
+        for (let i = 0; qVec && i < all.length; i += 500) {
+          const ids = all.slice(i, i + 500).map((item) => item.id);
+          const params = ids.map(() => '?').join(',');
+          const rows = db.prepare(`SELECT aggregate_id, dimensions, vector FROM continuity_vectors WHERE aggregate_id IN (${params})`).all(...ids);
+          for (const row of rows) {
+            const vec = decodeVector(row.vector, row.dimensions);
+            if (vec) vecMap.set(String(row.aggregate_id), vec);
+          }
         }
       } catch {}
       return { all, vecMap };
@@ -450,9 +457,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       return { text: '', items: [], mode: 'empty', chars: 0, recoveredArchived: 0 };
     }
 
-    const q = String(query ?? '').trim();
     const qTerms = tokenize(q);
-    const qVec = q.length >= 2 ? await embedQueryBge(q) : null;
     const minSim = Number(cfg.memory?.minVectorSimilarity ?? 0.58);
     const archiveRecoverSim = Number(cfg.memory?.archiveRecoverSimilarity ?? 0.68);
     const heat = loadHeat();
@@ -758,42 +763,62 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     if (path.resolve(src) === path.resolve(dest)) {
       throw new Error('源路径与独立客户端目标路径相同，无需复制');
     }
-    if (fs.existsSync(dest)) {
-      configStore.backupFile(dest, 'continuity-pre-clone');
+    const tmpDest = dest + '.clone-' + crypto.randomUUID();
+    const digest = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    async function snapshot(from, to) {
+      const db = new sqlite.DatabaseSync(from, { readOnly: true });
+      try {
+        if (typeof sqlite.backup === 'function') await sqlite.backup(db, to);
+        else db.prepare('VACUUM INTO ?').run(to);
+      } finally { db.close(); }
     }
-    const tmpDest = `${dest}.clone-${Date.now()}.tmp`;
-    const srcDb = new sqlite.DatabaseSync(src, { readOnly: true });
+    function verify(file) {
+      const db = new sqlite.DatabaseSync(file, { readOnly: true });
+      try {
+        const rows = db.prepare('PRAGMA integrity_check').all();
+        if (rows.length !== 1 || rows[0].integrity_check !== 'ok') throw new Error('SQLite 完整性校验失败');
+        return Number(db.prepare('SELECT COUNT(*) AS c FROM events').get().c);
+      } finally { db.close(); }
+    }
+    let switched = false;
+    let backup;
+    let oldConfig;
     try {
-      if (typeof sqlite.backup === 'function') {
-        await sqlite.backup(srcDb, tmpDest);
-      } else {
-        fs.copyFileSync(src, tmpDest);
+      await snapshot(src, tmpDest);
+      const sha256 = digest(tmpDest);
+      const events = verify(tmpDest);
+      if (digest(tmpDest) !== sha256) throw new Error('临时快照 SHA256 与基线不一致');
+      oldConfig = fs.readFileSync(configStore.configFile, 'utf8');
+      if (fs.existsSync(dest)) {
+        const dir = path.join(configStore.backupsDir, 'continuity-pre-clone');
+        fs.mkdirSync(dir, { recursive: true });
+        backup = path.join(dir, crypto.randomUUID() + '-continuity.sqlite');
+        // 拒绝切换仍有其他活动连接的目标；由 SQLite 自行收束 WAL。
+        const db = new sqlite.DatabaseSync(dest);
+        try {
+          db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT');
+          db.prepare('VACUUM INTO ?').run(backup);
+          verify(backup);
+          if (db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get().busy) throw new Error('目标库正在使用');
+        } finally { db.close(); }
       }
-    } finally {
-      try { srcDb.close(); } catch {}
-    }
-
-    // 校验克隆库完整性
-    const verifyDb = new sqlite.DatabaseSync(tmpDest, { readOnly: true });
-    let eventCount = 0;
-    try {
-      const chk = verifyDb.prepare('PRAGMA integrity_check').all();
-      if (!chk.every((r) => r.integrity_check === 'ok')) {
-        throw new Error('克隆后的 SQLite 完整性校验失败');
+      fs.renameSync(tmpDest, dest);
+      switched = true;
+      if (digest(dest) !== sha256) throw new Error('切换后 SHA256 与临时快照不一致');
+      configStore.save({ paths: { continuityDb: dest } });
+      return { ok: true, source: src, destination: dest, events, sha256 };
+    } catch (err) {
+      if (switched) {
+        if (backup) {
+          fs.copyFileSync(backup, tmpDest);
+          fs.renameSync(tmpDest, dest);
+        } else fs.unlinkSync(dest);
+        if (fs.readFileSync(configStore.configFile, 'utf8') !== oldConfig) atomicWriteFile(configStore.configFile, oldConfig);
       }
-      eventCount = Number(verifyDb.prepare('SELECT COUNT(*) AS c FROM events').get()?.c || 0);
+      throw err;
     } finally {
-      try { verifyDb.close(); } catch {}
+      for (const suffix of ['', '-wal', '-shm', '-journal']) fs.rmSync(tmpDest + suffix, { force: true });
     }
-
-    // 清理旧 wal/shm 再原子替换
-    for (const suffix of ['-wal', '-shm']) {
-      try { fs.rmSync(`${dest}${suffix}`, { force: true }); } catch {}
-    }
-    fs.renameSync(tmpDest, dest);
-    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(dest)).digest('hex');
-    configStore.save({ paths: { continuityDb: dest } });
-    return { ok: true, source: src, destination: dest, events: eventCount, sha256 };
   }
 
   return {

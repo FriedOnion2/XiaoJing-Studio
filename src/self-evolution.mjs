@@ -381,7 +381,7 @@ export function createSelfEvolutionEngine({
     }
 
     // 提案创建阶段绝不提前运行未获人工批准的变更代码，只做静态规则 + 语法 + diff 校验
-    const verification = verifyCodeProposalInSandbox({ appRoot, edits, runTests: false && runSandboxTests });
+    const verification = await verifyCodeProposalInSandbox({ appRoot, edits, runTests: false && runSandboxTests });
     const proposal = store.addProposal({
       kind: 'code',
       title,

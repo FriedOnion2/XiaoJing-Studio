@@ -1,3 +1,4 @@
+import { readResponseBytesLimited } from './http-utils.mjs';
 /**
  * 直连本地 voxd TTS 客户端（127.0.0.1:8765，完全不依赖 DSH）。
  * 音频按内容哈希缓存在 data/voice-cache/ 中。
@@ -38,6 +39,7 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
     }
   }
 
+  const inFlight = new Map();
   async function synthesize(text) {
     const cfg = configStore.load();
     const tts = cfg.tts || {};
@@ -52,6 +54,8 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
       return { ok: true, key, audioUrl: `/api/tts/audio/${key}`, cached: true, text: spoken };
     }
 
+    if (inFlight.has(key)) return inFlight.get(key);
+    const task = (async () => {
     const body = { text: spoken, format: 'wav', sr: 24000, cache: true };
     if (tts.character) body.character = String(tts.character);
 
@@ -65,10 +69,13 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
       const detail = await res.text().catch(() => '');
       throw new Error(`本地 TTS 返回 ${res.status}：${detail.slice(0, 160)}`);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
+    const buf = await readResponseBytesLimited(res, 16 * 1024 * 1024);
     if (buf.length <= 44) throw new Error('本地 TTS 返回了空音频');
     fs.writeFileSync(wavFile, buf);
     return { ok: true, key, audioUrl: `/api/tts/audio/${key}`, cached: false, text: spoken };
+    })();
+    inFlight.set(key, task);
+    try { return await task; } finally { if (inFlight.get(key) === task) inFlight.delete(key); }
   }
 
   function readAudio(key) {

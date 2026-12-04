@@ -21,13 +21,12 @@
   }
 
   async function api(url, opts = {}) {
-    const res = await fetch(url, {
-      ...opts,
-      headers: { 'content-type': 'application/json', 'x-xj-token': token, ...(opts.headers || {}) },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
+    if (window.XJCommon?.api) return window.XJCommon.api(url, opts);
+    const headers = { 'content-type': 'application/json', 'x-xj-token': token, ...(opts.headers || {}) };
+    const body = opts.body && typeof opts.body === 'object' ? JSON.stringify(opts.body) : opts.body;
+    const res = await fetch(url, { ...opts, headers, ...(body !== undefined ? { body } : {}) });
+    let data; try { data = await res.json(); } catch { throw new Error('服务器返回非 JSON 响应'); }
+    if (!res.ok || data.ok === false) throw new Error(data.error || 'HTTP ' + res.status); return data;
   }
 
   function renderSkills(skills = []) {

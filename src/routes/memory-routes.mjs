@@ -1,0 +1,85 @@
+import { importMemoriesIncremental } from '../memory-import.mjs';
+import { readJsonBody, sendJson } from './http.mjs';
+
+export function createMemoryRoutes({
+  configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle,
+}) {
+  return [
+    ['GET /api/memory/list', async (_req, res, urlObj) => {
+      const status = urlObj.searchParams.get('status') || 'active';
+      const scope = urlObj.searchParams.get('scope') || 'all';
+      const limit = Number(urlObj.searchParams.get('limit') || 100);
+      const viewer = scope === 'private'
+        ? { includeGlobal: false, privateKeys: ['direct', 'pet', ...(configStore.load().qq?.ownerQQ ? [`private:${configStore.load().qq.ownerQQ}`] : [])] }
+        : scope === 'group'
+          ? { includeGlobal: false, includeAllGroups: true }
+          : { includeGlobal: true, privateKeys: ['direct', 'pet', ...(configStore.load().qq?.ownerQQ ? [`private:${configStore.load().qq.ownerQQ}`] : [])], includeAllGroups: true };
+      const items = memoryEngine.listItems({ viewer, status, limit });
+      sendJson(res, 200, { ok: true, stats: memoryEngine.stats(), items });
+    }],
+    ['GET /api/memory/lifecycle', async (_req, res) => {
+      sendJson(res, 200, { ok: true, lifecycle: memoryLifecycle.status(), vault: memoryVault.stats(), memory: memoryEngine.stats() });
+    }],
+    ['POST /api/memory/consolidate', async (req, res) => {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, { ok: true, result: await memoryLifecycle.consolidateStaging({ useLlm: Boolean(body.useLlm), forceAll: Boolean(body.forceAll) }) });
+    }],
+    ['POST /api/memory/archive-search', async (req, res) => {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, memoryVault.searchArchive({ query: body.query || '', limit: body.limit || 5, kind: body.kind || '' }));
+    }],
+    ['POST /api/memory/recall', async (req, res) => {
+      const body = await readJsonBody(req);
+      const channel = body.channel || 'direct';
+      const viewer = channel === 'qq_group'
+        ? { includeGlobal: false, groupId: body.groupId || '', includeAllGroups: !body.groupId }
+        : { includeGlobal: true, privateKeys: ['direct', 'pet', ...(configStore.load().qq?.ownerQQ ? [`private:${configStore.load().qq.ownerQQ}`] : [])] };
+      const result = await memoryEngine.recall({
+        query: body.query || '',
+        viewer,
+        maxChars: Number(body.maxChars) || 2200,
+        limit: Number(body.limit) || 8,
+      });
+      sendJson(res, 200, { ok: true, result });
+    }],
+    ['POST /api/memory/add', async (req, res) => {
+      const body = await readJsonBody(req);
+      const added = memoryEngine.addMemory(body);
+      traceHub.record({ channel: 'system', stage: 'info', summary: `新增连续性记忆：${added.id}` });
+      sendJson(res, 200, { ok: true, added, stats: memoryEngine.stats() });
+    }],
+    ['POST /api/memory/action', async (req, res) => {
+      const body = await readJsonBody(req);
+      const resAct = memoryEngine.updateMemoryAction(body.id, body.action);
+      traceHub.record({ channel: 'system', stage: 'info', summary: `记忆操作 ${body.action}：${body.id}` });
+      sendJson(res, 200, { ok: true, result: resAct, stats: memoryEngine.stats() });
+    }],
+    ['POST /api/memory/clone-dsh', async (req, res) => {
+      const body = await readJsonBody(req);
+      const cloned = await memoryEngine.cloneFromDshSource(body.sourcePath || '');
+      traceHub.record({
+        channel: 'system',
+        stage: 'info',
+        summary: `已只读克隆 DSH 连续性库至独立目录（${cloned.events} 事件 · SQLite 完整性检查通过 · 快照 SHA256 ${cloned.sha256}）`,
+      });
+      sendJson(res, 200, { ok: true, cloned, stats: memoryEngine.stats() });
+    }],
+    ['POST /api/memory/import', async (req, res) => {
+      const body = await readJsonBody(req, 4 * 1024 * 1024);
+      const result = await importMemoriesIncremental(memoryEngine, body);
+      if (!result.dryRun) {
+        traceHub.record({
+          channel: 'system',
+          stage: 'info',
+          summary: `增量导入记忆 ${result.importedCount} 条（跳过重复 ${result.skippedDuplicates} 条 · 向量 ${result.vectorsUpdated}）`,
+        });
+      }
+      sendJson(res, 200, { ...result, stats: memoryEngine.stats() });
+    }],
+    ['POST /api/memory/rebuild-vectors', async (req, res) => {
+      const body = await readJsonBody(req);
+      const result = await memoryEngine.backfillVectors(Number(body.limit) || 40, { forceRebuild: Boolean(body.forceRebuild) });
+      sendJson(res, 200, { ok: true, result, stats: memoryEngine.stats() });
+    }],
+  ];
+}

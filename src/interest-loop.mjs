@@ -55,6 +55,7 @@ export function createInterestLoop({
 }) {
   const graphFile = path.join(configStore.dataDir, 'interest-graph.json');
   const cardsFile = path.join(configStore.dataDir, 'knowledge-cards.md');
+  const curiosityInFlight = new Set();
 
   function readDaemonTopics() {
     const autoDir = configStore.load()?.paths?.autonomousDir || '';
@@ -273,7 +274,17 @@ export function createInterestLoop({
     return added;
   }
 
-  async function runCuriosityCycle({
+  async function runCuriosityCycle(options = {}) {
+    const requested = String(options.topic || '').trim();
+    const graph = loadGraph();
+    const selected = requested ? null : graph.topics.filter((t) => t.status === 'queued').sort((a, b) => (b.priority || 0) - (a.priority || 0))[0];
+    const key = requested ? `topic:${requested.toLowerCase()}` : selected ? `id:${selected.id}` : 'queue:empty';
+    if (curiosityInFlight.has(key)) throw new Error(`正在探索主题：${requested || selected?.topic || '队列'}，请勿重复并发触发`);
+    curiosityInFlight.add(key);
+    try { return await runCuriosityCycleCore(options); } finally { curiosityInFlight.delete(key); }
+  }
+
+  async function runCuriosityCycleCore({
     topic = '',
     sourceHint = '',
     useLlm = false,
@@ -452,12 +463,13 @@ export function createInterestLoop({
     }
 
     if (chosen.id) {
-      const target = g.topics.find((t) => t.id === chosen.id);
+      const latest = loadGraph();
+      const target = latest.topics.find((t) => t.id === chosen.id);
       if (target) {
         target.status = 'done';
         target.lastExploredAt = new Date().toISOString();
         target.cardSummary = cardText;
-        saveGraph(g);
+        saveGraph(latest);
       }
     }
 

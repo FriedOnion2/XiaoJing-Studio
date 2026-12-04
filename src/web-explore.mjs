@@ -13,7 +13,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { extractHtmlImageUrls } from './vision.mjs';
+import { extractHtmlImageUrls, readResponseBytesLimited, readResponseTextLimited } from './http-utils.mjs';
+export { extractHtmlImageUrls, readResponseBytesLimited } from './http-utils.mjs';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -121,29 +122,6 @@ export async function safeFetchPublic(rawUrl, {
   throw new Error('重定向次数过多');
 }
 
-export async function readResponseBytesLimited(res, maxBytes = 1_500_000) {
-  if (!res?.body?.getReader) {
-    const ab = await res.arrayBuffer();
-    const buf = Buffer.from(ab);
-    if (buf.length > maxBytes) throw new Error(`响应体积超过上限 (${maxBytes} 字节)`);
-    return buf;
-  }
-  const reader = res.body.getReader();
-  const chunks = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = Buffer.from(value);
-    total += chunk.length;
-    if (total > maxBytes) {
-      try { await reader.cancel(); } catch {}
-      throw new Error(`响应体积超过上限 (${maxBytes} 字节)`);
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, total);
-}
 
 export function parseDdgHtml(html, limit = 8) {
   const rows = [];

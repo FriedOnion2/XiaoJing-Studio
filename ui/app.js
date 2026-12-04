@@ -1,4 +1,4 @@
-(() => {
+﻿(() => {
   'use strict';
 
   const TOKEN = window.__XJ_TOKEN__ || '';
@@ -51,17 +51,11 @@
   }
 
   async function api(url, options = {}) {
-    const headers = { 'x-xj-token': TOKEN, ...(options.headers || {}) };
-    if (options.body && typeof options.body === 'object' && !(options.body instanceof FormData)) {
-      headers['content-type'] = 'application/json';
-      options = { ...options, body: JSON.stringify(options.body) };
-    }
-    const res = await fetch(url, { ...options, headers });
-    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-    if (!res.ok || data.ok === false) {
-      throw new Error(data.error || `请求失败 (${res.status})`);
-    }
-    return data;
+    if (window.XJCommon?.api) return window.XJCommon.api(url, options);
+    const body = options.body && typeof options.body === 'object' ? JSON.stringify(options.body) : options.body;
+    const res = await fetch(url, { ...options, headers: { 'content-type': 'application/json', 'x-xj-token': TOKEN, ...(options.headers || {}) }, ...(body !== undefined ? { body } : {}) });
+    let data; try { data = await res.json(); } catch { throw new Error('服务器返回非 JSON 响应'); }
+    if (!res.ok || data.ok === false) throw new Error(data.error || 'HTTP ' + res.status); return data;
   }
 
   function splitCsv(val) {
@@ -204,24 +198,35 @@
     )).join('');
   }
 
+  let readingImages = 0;
   function addImageFiles(fileList) {
     const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith('image/'));
     for (const f of files) {
-      if (state.pendingImages.length >= 3) { showToast('单次最多附带 3 张图片', true); break; }
+      if (state.pendingImages.length + readingImages >= 3) { showToast('单次最多附带 3 张图片', true); break; }
       if (f.size > 4 * 1024 * 1024) { showToast(`图片 ${f.name || ''} 超过 4MB，已跳过`, true); continue; }
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string' && state.pendingImages.length < 3) {
-          state.pendingImages.push(reader.result);
-          renderPendingImages();
-        }
-      };
-      reader.readAsDataURL(f);
+      if (!/^image\/(?:png|jpe?g|gif|webp)$/i.test(f.type)) { showToast('不支持该图片格式', true); continue; }
+      readingImages++;
+      try {
+        const reader = new FileReader();
+        reader.onload = () => {
+          readingImages--;
+          if (typeof reader.result === 'string') {
+            state.pendingImages.push(reader.result);
+            renderPendingImages();
+          }
+        };
+        reader.onerror = reader.onabort = () => { readingImages--; };
+        reader.readAsDataURL(f);
+      } catch {
+        readingImages--;
+        showToast('图片读取失败', true);
+      }
     }
   }
 
   async function sendChatMessage() {
     if (state.chatSending) return;
+    if (readingImages) { showToast('图片正在读取，请稍候', true); return; }
     const input = $('chatInput');
     const text = input.value.trim();
     const images = state.pendingImages.slice(0, 3);
@@ -302,7 +307,7 @@
                 const src = authUrl(payload.audio.audioUrl);
                 $('chatAudioBox').innerHTML = `<audio id="chatAudioPlayer" controls autoplay src="${esc(src)}" style="width:100%"></audio>`;
               }
-              void loadOverview();
+              void loadOverview({ applyForms: false });
             } else if (evName === 'error') {
               gotTerminalEvent = true;
               throw new Error(payload.message || '上游模型调用失败');
@@ -335,13 +340,13 @@
   function fillPersonaConfigForm(cfg) {
     const p = cfg.persona || {};
     const b = p.budgets || {};
-    $('budgetDirect').value = b.directChatChars ?? 5200;
-    $('budgetQqPrivate').value = b.qqPrivateChars ?? 3600;
-    $('budgetQqGroup').value = b.qqGroupChars ?? 2800;
-    $('budgetAutonomous').value = b.autonomousChars ?? 4200;
-    $('chkHumanStyle').checked = p.includeHumanStyleProtocol !== false;
-    $('chkQunSummary').checked = Boolean(p.includeQunSummaryInGroup);
-    $('chkKnowledge').checked = Boolean(p.includeKnowledgeInChat);
+    setFieldValueSafe('budgetDirect', b.directChatChars ?? 5200);
+    setFieldValueSafe('budgetQqPrivate', b.qqPrivateChars ?? 3600);
+    setFieldValueSafe('budgetQqGroup', b.qqGroupChars ?? 2800);
+    setFieldValueSafe('budgetAutonomous', b.autonomousChars ?? 4200);
+    setFieldValueSafe('chkHumanStyle', p.includeHumanStyleProtocol !== false);
+    setFieldValueSafe('chkQunSummary', Boolean(p.includeQunSummaryInGroup));
+    setFieldValueSafe('chkKnowledge', Boolean(p.includeKnowledgeInChat));
   }
 
   async function loadPersonaInspect() {
@@ -406,7 +411,7 @@
     }
     await api('/api/config', { method: 'POST', body: { persona: { pinnedHeadings: pinned, excludedHeadings: excluded } } });
     showToast('章节策略已热生效');
-    await loadOverview();
+    await loadOverview({ applyForms: false, force: true });
     await loadPersonaInspect();
   }
 
@@ -424,7 +429,7 @@
     ].map(([k, v]) => `<div class="kv-box"><div class="kv-label">${esc(k)}</div><div class="kv-val">${esc(v)}</div></div>`).join('');
 
     if (cfg?.paths?.dshSourceContinuityDb && !$('dshSourceInput').value) {
-      $('dshSourceInput').value = cfg.paths.dshSourceContinuityDb;
+      setFieldValueSafe('dshSourceInput', cfg.paths.dshSourceContinuityDb);
     }
   }
 
@@ -476,18 +481,18 @@
     $('budgetBarPct').textContent = maxCNY > 0 ? `${pct}%` : '不限';
     $('budgetBarFill').style.width = `${pct}%`;
 
-    $('cfgDailyMaxCNY').value = b.dailyMaxCNY ?? 20;
-    $('cfgDailyMaxTokens').value = b.dailyMaxTokens ?? 0;
-    $('cfgCapDirect').value = b.perChannelCNY?.direct ?? 0;
-    $('cfgCapQq').value = b.perChannelCNY?.qq ?? 20;
-    $('cfgCapAuto').value = b.perChannelCNY?.autonomous ?? 5;
-    $('cfgAlertRatio').value = b.alertRatio ?? 0.8;
+    setFieldValueSafe('cfgDailyMaxCNY', b.dailyMaxCNY ?? 20);
+    setFieldValueSafe('cfgDailyMaxTokens', b.dailyMaxTokens ?? 0);
+    setFieldValueSafe('cfgCapDirect', b.perChannelCNY?.direct ?? 0);
+    setFieldValueSafe('cfgCapQq', b.perChannelCNY?.qq ?? 20);
+    setFieldValueSafe('cfgCapAuto', b.perChannelCNY?.autonomous ?? 5);
+    setFieldValueSafe('cfgAlertRatio', b.alertRatio ?? 0.8);
 
     const llm = cfg.llm || {};
-    $('cfgTemp').value = llm.temperature ?? 0.85;
-    $('cfgMaxTokens').value = llm.maxTokens ?? 1600;
-    $('cfgTimeoutMs').value = llm.timeoutMs ?? 60000;
-    $('cfgHistoryTurns').value = llm.historyTurns ?? 16;
+    setFieldValueSafe('cfgTemp', llm.temperature ?? 0.85);
+    setFieldValueSafe('cfgMaxTokens', llm.maxTokens ?? 1600);
+    setFieldValueSafe('cfgTimeoutMs', llm.timeoutMs ?? 60000);
+    setFieldValueSafe('cfgHistoryTurns', llm.historyTurns ?? 16);
 
     const providers = llm.providers || [];
     const secrets = ov.secrets?.providers || {};
@@ -559,16 +564,16 @@
       ['消息统计', `收 ${st.received || 0} / 过滤 ${st.filtered || 0} / 发 ${st.replied || 0} / 拦 ${st.blocked || 0}`],
     ].map(([k, v]) => `<div class="kv-box"><div class="kv-label">${esc(k)}</div><div class="kv-val">${esc(v)}</div></div>`).join('');
 
-    $('qqWsUrl').value = qqCfg.wsUrl || '';
-    $('qqHttpUrl').value = qqCfg.httpUrl || '';
-    $('qqSnowlumaHome').value = qqCfg.snowlumaHomeDir || '';
-    $('qqOwner').value = qqCfg.ownerQQ || '';
-    $('qqAllowedGroups').value = (qqCfg.allowedGroups || []).join(', ');
-    $('qqAllowedPrivates').value = (qqCfg.allowedPrivates || []).join(', ');
-    $('qqProtectedNames').value = (qqCfg.protectedNames || []).join(', ');
-    $('qqProtectedIds').value = (qqCfg.protectedIds || []).join(', ');
-    $('chkGroupMention').checked = qqCfg.groupRequireMention !== false;
-    $('chkSplitLong').checked = qqCfg.splitLongReplies !== false;
+    setFieldValueSafe('qqWsUrl', qqCfg.wsUrl || '');
+    setFieldValueSafe('qqHttpUrl', qqCfg.httpUrl || '');
+    setFieldValueSafe('qqSnowlumaHome', qqCfg.snowlumaHomeDir || '');
+    setFieldValueSafe('qqOwner', qqCfg.ownerQQ || '');
+    setFieldValueSafe('qqAllowedGroups', (qqCfg.allowedGroups || []).join(', '));
+    setFieldValueSafe('qqAllowedPrivates', (qqCfg.allowedPrivates || []).join(', '));
+    setFieldValueSafe('qqProtectedNames', (qqCfg.protectedNames || []).join(', '));
+    setFieldValueSafe('qqProtectedIds', (qqCfg.protectedIds || []).join(', '));
+    setFieldValueSafe('chkGroupMention', qqCfg.groupRequireMention !== false);
+    setFieldValueSafe('chkSplitLong', qqCfg.splitLongReplies !== false);
     $('qqWsTokenMask').textContent = secQq.wsToken?.configured ? `(${secQq.wsToken.masked})` : '(自动探测)';
     $('qqHttpTokenMask').textContent = secQq.httpToken?.configured ? `(${secQq.httpToken.masked})` : '(自动探测)';
 
@@ -578,10 +583,10 @@
     const autoPill = $('autoRunPill');
     autoPill.textContent = auto.running ? '定时运行中' : '待机';
     autoPill.className = `pill ${auto.running ? 'pill-ok' : 'pill-muted'}`;
-    $('autoInterval').value = autoCfg.intervalMinutes ?? 60;
-    $('autoStartH').value = autoCfg.activeHoursStart ?? 0;
-    $('autoEndH').value = autoCfg.activeHoursEnd ?? 0;
-    $('chkAutoUseLlm').checked = Boolean(autoCfg.useLlmOnWake);
+    setFieldValueSafe('autoInterval', autoCfg.intervalMinutes ?? 60);
+    setFieldValueSafe('autoStartH', autoCfg.activeHoursStart ?? 0);
+    setFieldValueSafe('autoEndH', autoCfg.activeHoursEnd ?? 0);
+    setFieldValueSafe('chkAutoUseLlm', Boolean(autoCfg.useLlmOnWake));
 
     const outbox = auto.outbox || [];
     $('autoOutboxList').innerHTML = outbox.length
@@ -593,10 +598,10 @@
 
     // TTS
     const ttsCfg = cfg.tts || {};
-    $('ttsBaseUrl').value = ttsCfg.baseUrl || 'http://127.0.0.1:8765';
-    $('ttsCharacter').value = ttsCfg.character || '';
-    $('ttsMaxChars').value = ttsCfg.maxChars ?? 140;
-    $('chkTtsEnabled').checked = Boolean(ttsCfg.enabled);
+    setFieldValueSafe('ttsBaseUrl', ttsCfg.baseUrl || 'http://127.0.0.1:8765');
+    setFieldValueSafe('ttsCharacter', ttsCfg.character || '');
+    setFieldValueSafe('ttsMaxChars', ttsCfg.maxChars ?? 140);
+    setFieldValueSafe('chkTtsEnabled', Boolean(ttsCfg.enabled));
   }
 
   // ── Tab 6: 链路诊断 & 去DSH ──
@@ -727,17 +732,45 @@
       </div>`).join('');
   }
 
-  async function loadOverview() {
-    const ov = await api('/api/overview');
+  const dirtyFormIds = new Set();
+  function isFieldProtected(id) {
+    const el = $(id);
+    return Boolean(el && (dirtyFormIds.has(id) || document.activeElement === el));
+  }
+  function setFieldValueSafe(id, value, { force = false } = {}) {
+    const el = $(id);
+    if (!el || (!force && isFieldProtected(id))) return;
+    if (el.type === 'checkbox') el.checked = Boolean(value);
+    else el.value = value ?? '';
+  }
+  function clearDirtyFormIds(ids = null) {
+    if (ids) for (const id of ids) dirtyFormIds.delete(id);
+    else dirtyFormIds.clear();
+  }
+  document.addEventListener?.('input', (event) => { if (event.target?.id) dirtyFormIds.add(event.target.id); });
+  document.addEventListener?.('change', (event) => { if (event.target?.id) dirtyFormIds.add(event.target.id); });
+
+  let overviewReqSeq = 0;
+  function clearPanelDirty(panelId) {
+    const controls = document.getElementById(panelId)?.querySelectorAll?.('input[id], textarea[id], select[id]') || [];
+    for (const el of controls) dirtyFormIds.delete(el.id);
+  }
+  async function loadOverview({ applyForms = true, force = false } = {}) {
+    const reqSeq = ++overviewReqSeq;
+    const ov = await (window.XJCommon?.fetchOverview ? window.XJCommon.fetchOverview({ force }) : api('/api/overview'));
+    if (reqSeq !== overviewReqSeq) return;
+    const protectedValues = new Map();
+    if (applyForms) for (const el of (document.querySelectorAll?.('input[id], textarea[id], select[id]') || [])) {
+      if (isFieldProtected(el.id)) protectedValues.set(el.id, { value: el.value, checked: el.checked });
+    }
     state.overview = ov;
     renderSidebarAndTopbar(ov);
-    fillPersonaConfigForm(ov.config || {});
+    if (applyForms) fillPersonaConfigForm(ov.config || {});
     renderMemoryStats(ov.memory, ov.config);
-    renderModelsAndBudget(ov);
-    renderChannels(ov);
-    renderExploreMeta(ov);
+    if (applyForms) { renderModelsAndBudget(ov); renderChannels(ov); renderExploreMeta(ov); }
     renderDiagnostics(ov);
     renderOnboardingAndMcp(ov);
+    for (const [id, draft] of protectedValues) { const el = $(id); if (el) { el.value = draft.value; if (el.type === 'checkbox') el.checked = draft.checked; } }
   }
 
   function renderOnboardingAndMcp(ov) {
@@ -779,12 +812,12 @@
     });
   };
 
-  function bindEvents() {
+  function bindCoreAndChatEvents() {
     $('navTabs').addEventListener('click', (e) => {
       const btn = e.target.closest('.nav-item');
       if (btn?.dataset.tab) switchTab(btn.dataset.tab);
     });
-    on('btnRefreshOverview', 'click', async () => { await loadOverview(); showToast('全局状态已刷新'); });
+    on('btnRefreshOverview', 'click', async () => { clearDirtyFormIds(); await loadOverview({ force: true }); showToast('全局状态已刷新'); });
     on('btnRestartBackend', 'click', async () => {
       if (window.chrome?.webview?.postMessage) {
         showToast('正在重启本地服务并重载窗口…');
@@ -832,6 +865,10 @@
       showToast('对话历史已清空');
     });
 
+
+  }
+
+  function bindPersonaAndMemoryEvents() {
     // Persona
     on('personaChannel', 'change', () => loadPersonaInspect());
     on('btnInspectPersona', 'click', () => loadPersonaInspect());
@@ -852,7 +889,7 @@
           },
         },
       });
-      await loadOverview();
+      clearPanelDirty('tab-models'); await loadOverview({ force: true });
       await loadPersonaInspect();
       showToast('人格预算与通道参数已保存');
     });
@@ -881,7 +918,7 @@
       const sourcePath = $('dshSourceInput').value.trim();
       const res = await api('/api/memory/clone-dsh', { method: 'POST', body: { sourcePath } });
       showToast(`只读克隆成功：${res.cloned?.events || 0} 条事件`);
-      await loadOverview();
+      await loadOverview({ applyForms: false, force: true });
       await loadMemoryList();
     });
     on('btnRunRecall', 'click', async () => {
@@ -929,6 +966,10 @@
       } catch (err) { showToast(err.message, true); }
     });
 
+
+  }
+
+  function bindModelsAndChannelsEvents() {
     // Models & Budget
     on('btnSaveBudget', 'click', async () => {
       await api('/api/config', {
@@ -946,7 +987,7 @@
           },
         },
       });
-      await loadOverview();
+      clearPanelDirty('tab-models'); await loadOverview({ force: true });
       showToast('统一每日额度已保存');
     });
     on('btnSaveLlmParams', 'click', async () => {
@@ -961,7 +1002,7 @@
           },
         },
       });
-      await loadOverview();
+      clearPanelDirty('tab-channels'); await loadOverview({ force: true });
       showToast('推理参数已保存');
     });
     on('btnAddProvider', 'click', async () => {
@@ -1034,21 +1075,21 @@
     on('btnLaunchSnowluma', 'click', async () => {
       showToast('正在拉起本机 SnowLuma，请稍候…');
       const res = await api('/api/qq/launch-snowluma', { method: 'POST' });
-      await loadOverview();
+      await loadOverview({ applyForms: false, force: true });
       showToast(res.result?.http3000 || res.result?.ws3001 ? 'SnowLuma OneBot 已在线！' : (res.result?.note || 'SnowLuma 已拉起'));
     });
     on('btnQqSendTest', 'click', async () => {
       const res = await api('/api/qq/send-test', { method: 'POST', body: {} });
       showToast(`私聊测试消息已发出 (msgId=${res.messageId ?? '--'})`);
     });
-    on('btnQqStart', 'click', async () => { await api('/api/qq/start', { method: 'POST', body: { force: false } }); await loadOverview(); showToast('独立 QQ 桥已启动'); });
+    on('btnQqStart', 'click', async () => { await api('/api/qq/start', { method: 'POST', body: { force: false } }); await loadOverview({ applyForms: false, force: true }); showToast('独立 QQ 桥已启动'); });
     on('btnQqForceStart', 'click', async () => {
       if (!confirm('检测到旧桥冲突时强制启动可能导致重复回复，确认继续？')) return;
       await api('/api/qq/start', { method: 'POST', body: { force: true } });
-      await loadOverview();
+      await loadOverview({ applyForms: false, force: true });
       showToast('独立 QQ 桥已强制启动');
     });
-    on('btnQqStop', 'click', async () => { await api('/api/qq/stop', { method: 'POST' }); await loadOverview(); showToast('独立 QQ 桥已停止'); });
+    on('btnQqStop', 'click', async () => { await api('/api/qq/stop', { method: 'POST' }); await loadOverview({ applyForms: false, force: true }); showToast('独立 QQ 桥已停止'); });
     on('btnSaveQqCfg', 'click', async () => {
       await api('/api/config', {
         method: 'POST',
@@ -1071,7 +1112,7 @@
       const httpTok = $('qqHttpTokenInput').value.trim();
       if (wsTok) { await api('/api/secrets', { method: 'POST', body: { key: 'qq:wsToken', value: wsTok } }); $('qqWsTokenInput').value = ''; }
       if (httpTok) { await api('/api/secrets', { method: 'POST', body: { key: 'qq:httpToken', value: httpTok } }); $('qqHttpTokenInput').value = ''; }
-      await loadOverview();
+      clearPanelDirty('tab-channels'); await loadOverview({ force: true });
       showToast('QQ 独立通道配置已保存');
     });
 
@@ -1090,16 +1131,16 @@
           },
         },
       });
-      await loadOverview();
+      clearPanelDirty('tab-channels'); await loadOverview({ force: true });
       showToast('自主循环参数已保存');
     });
-    on('btnAutoStart', 'click', async () => { await api('/api/autonomous/start', { method: 'POST' }); await loadOverview(); showToast('自主定时循环已启动'); });
-    on('btnAutoStop', 'click', async () => { await api('/api/autonomous/stop', { method: 'POST' }); await loadOverview(); showToast('自主定时循环已停止'); });
-    on('btnWakeSnapshot', 'click', async () => { await api('/api/autonomous/wake-once', { method: 'POST', body: { withLlm: false } }); await loadOverview(); showToast('已完成一次免费本地状态快照'); });
+    on('btnAutoStart', 'click', async () => { await api('/api/autonomous/start', { method: 'POST' }); await loadOverview({ applyForms: false, force: true }); showToast('自主定时循环已启动'); });
+    on('btnAutoStop', 'click', async () => { await api('/api/autonomous/stop', { method: 'POST' }); await loadOverview({ applyForms: false, force: true }); showToast('自主定时循环已停止'); });
+    on('btnWakeSnapshot', 'click', async () => { await api('/api/autonomous/wake-once', { method: 'POST', body: { withLlm: false } }); await loadOverview({ applyForms: false, force: true }); showToast('已完成一次免费本地状态快照'); });
     on('btnWakeLlm', 'click', async () => {
       showToast('正在执行一次自主思考唤醒…');
       await api('/api/autonomous/wake-once', { method: 'POST', body: { withLlm: true } });
-      await loadOverview();
+      await loadOverview({ applyForms: false, force: true });
       showToast('自主思考唤醒已写入收件箱');
     });
 
@@ -1115,7 +1156,7 @@
           },
         },
       });
-      await loadOverview();
+      clearPanelDirty('tab-channels'); await loadOverview({ force: true });
       showToast('语音配置已保存');
     });
     on('btnTestTts', 'click', async () => {
@@ -1127,6 +1168,10 @@
       }
     });
 
+
+  }
+
+  function bindExploreAndMcpEvents() {
     // Explore & Bilibili
     const doReadWeb = async (url, renderJs = $('chkRenderJs').checked) => {
       $('webReadUrl').value = url;
@@ -1393,6 +1438,12 @@
     on('btnRefreshTraces', 'click', () => loadTraces());
   }
 
+  function bindEvents() {
+    bindCoreAndChatEvents();
+    bindPersonaAndMemoryEvents();
+    bindModelsAndChannelsEvents();
+    bindExploreAndMcpEvents();
+  }
   async function boot() {
     bindEvents();
     connectTraceSse();
@@ -1406,3 +1457,5 @@
 
   boot();
 })();
+
+

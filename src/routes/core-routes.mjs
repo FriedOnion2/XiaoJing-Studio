@@ -1,0 +1,202 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { isAgyCliProvider } from '../llm.mjs';
+import { AGY_INSTALL_CMD, resolveAgyBinary } from '../agy-cli.mjs';
+import { probeTcpPort } from '../qq-onebot.mjs';
+import { getOnboardingStatus } from '../onboarding.mjs';
+import { readJsonBody, sendJson } from './http.mjs';
+
+export function createCoreRoutes({
+  configStore, traceHub, personaEngine, memoryEngine, budgetLedger, memoryVault, memoryLifecycle,
+  webExplorer, biliExplorer, ttsClient, exploreCache, interestLoop, mcpClient, qqService,
+  autonomousLoop,
+}) {
+  let probeCache = { at: 0, data: null, pending: null };
+
+  async function getCachedRuntimeProbes() {
+    const now = Date.now();
+    if (probeCache.data && (now - probeCache.at) < 8000) return probeCache.data;
+    if (probeCache.pending) return probeCache.pending;
+    probeCache.pending = Promise.all([
+      memoryEngine.probeBge().catch(() => ({ ok: false })),
+      ttsClient.probe().catch(() => ({ ok: false })),
+      probeTcpPort(43129).catch(() => false),
+      probeTcpPort(3100).catch(() => false),
+    ]).then(([bge, tts, dshPort43129, surfcorePort3100]) => {
+      const data = { bge, tts, dshPort43129, surfcorePort3100 };
+      probeCache = { at: Date.now(), data, pending: null };
+      return data;
+    }).catch((err) => {
+      probeCache.pending = null;
+      throw err;
+    });
+    return probeCache.pending;
+  }
+
+  async function buildIndependenceStatus(cfg, mem) {
+    const { bge, tts, dshPort43129, surfcorePort3100 } = await getCachedRuntimeProbes();
+    const secrets = configStore.getMaskedSecretsSummary(cfg);
+    const activeProvider = (cfg.llm?.providers || []).find((p) => p.id === cfg.llm?.activeProviderId) || cfg.llm?.providers?.[0];
+    const isAgy = Boolean(activeProvider && isAgyCliProvider(activeProvider));
+    const agyInfo = isAgy ? resolveAgyBinary(activeProvider.cliPath || '') : null;
+    const providerKeyReady = activeProvider
+      ? (isAgy
+        ? Boolean(agyInfo?.found)
+        : (secrets.providers[activeProvider.id]?.configured || /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(activeProvider.baseURL || '')))
+      : false;
+
+    const dbIsShared = Boolean(
+      cfg.paths?.dshSourceContinuityDb
+      && mem.path
+      && path.resolve(mem.path) === path.resolve(cfg.paths.dshSourceContinuityDb),
+    );
+    const items = [
+      {
+        key: 'runtime',
+        title: '运行底座（脱离 DSH 进程）',
+        independent: true,
+        detail: `Node ${process.version} 独立运行，无第三方 npm 或 DSH 插件依赖`,
+      },
+      {
+        key: 'identity',
+        title: '核心人格真相源（与原通路共享）',
+        independent: fs.existsSync(cfg.paths?.identityFile || ''),
+        detail: cfg.paths?.identityFile || '未配置',
+      },
+      {
+        key: 'llm',
+        title: '直连推理通道（绕开 DSH Harness）',
+        independent: providerKeyReady,
+        detail: activeProvider
+          ? isAgy
+            ? `${activeProvider.name} · ${activeProvider.model}${providerKeyReady ? `（已就绪 · ${agyInfo.bin}）` : `（待安装 agy CLI：${AGY_INSTALL_CMD}）`}`
+            : `${activeProvider.name} · ${activeProvider.model}${providerKeyReady ? '（已就绪）' : '（待填 API Key）'}`
+          : '未配置模型通道',
+      },
+      {
+        key: 'memory',
+        title: '共享连续性记忆库 (SQLite WAL)',
+        independent: mem.exists && mem.integrity === 'ok',
+        detail: mem.exists
+          ? `${dbIsShared ? '与原通路共享同一份记忆库（WAL 并发安全）' : '使用独立副本库'} · ${mem.events} 事件 / ${mem.active} 活动记忆`
+          : '尚未初始化（自动共享现有库或首次写入时初始化）',
+      },
+      {
+        key: 'bge',
+        title: bge.mode === 'external' ? '外部向量 Embedding API' : '本机 BGE-M3 语义召回 (127.0.0.1:8098)',
+        independent: bge.ok,
+        detail: bge.ok ? `在线 · ${bge.model}` : '未在线（自动降级为本地词项检索，不影响运行）',
+      },
+      {
+        key: 'tts',
+        title: '本机语音合成 voxd (127.0.0.1:8765)',
+        independent: tts.ok,
+        detail: tts.ok ? '在线 · 可播放语音回复' : '未在线（文字对话不受影响）',
+      },
+      {
+        key: 'dsh_coexist',
+        title: '当前本机旧 DSH / SurfCore 状态',
+        independent: !dshPort43129 && !surfcorePort3100,
+        detail: `DSH(43129): ${dshPort43129 ? '运行中' : '未运行'} · SurfCore(3100): ${surfcorePort3100 ? '运行中' : '未运行'}`,
+      },
+    ];
+    return {
+      detachedScore: items.filter((i) => i.key !== 'dsh_coexist' && i.independent).length,
+      totalCore: items.length - 1,
+      items,
+      dshPort43129,
+      surfcorePort3100,
+    };
+  }
+
+  return [
+    ['GET /api/overview', async (_req, res) => {
+      const cfg = configStore.load();
+      const persona = personaEngine.inspect('direct');
+      const memory = memoryEngine.stats();
+      const budget = budgetLedger.checkGate('direct');
+      const qq = await qqService.status();
+      const autonomous = autonomousLoop.status();
+      const independence = await buildIndependenceStatus(cfg, memory);
+      sendJson(res, 200, {
+        ok: true,
+        config: cfg,
+        secrets: configStore.getMaskedSecretsSummary(cfg),
+        persona,
+        memory,
+        memoryLifecycle: memoryLifecycle.status(),
+        memoryVault: memoryVault.stats(),
+        budget,
+        qq,
+        autonomous,
+        independence,
+        onboarding: getOnboardingStatus(configStore),
+        mcpServers: mcpClient.getServers({ includeDisabled: true }),
+        explore: {
+          hasEgoBrowser: webExplorer.hasEgoBrowser(),
+          egoBrowserPath: webExplorer.egoBrowserPath(),
+          hasHeadlessBrowser: webExplorer.hasHeadlessBrowser(),
+          bili: biliExplorer.status(),
+          cacheCount: exploreCache.listRecent(60).length,
+          interestGraph: interestLoop.loadGraph(),
+        },
+        traceStats: traceHub.stats(),
+      });
+    }],
+    ['POST /api/config', async (req, res) => {
+      const body = await readJsonBody(req);
+      const updated = configStore.save(body);
+      if (body.autonomous && typeof body.autonomous === 'object') {
+        if (updated.autonomous?.enabled) {
+          autonomousLoop.stop();
+          autonomousLoop.start();
+        } else if (body.autonomous.enabled === false) {
+          autonomousLoop.stop();
+        }
+      }
+      traceHub.record({ channel: 'system', stage: 'info', summary: '运行配置已更新（自动备份并热生效）' });
+      sendJson(res, 200, { ok: true, config: updated, secrets: configStore.getMaskedSecretsSummary(updated) });
+    }],
+    ['POST /api/secrets', async (req, res) => {
+      const body = await readJsonBody(req);
+      const result = configStore.setSecret(body.key, body.value);
+      traceHub.record({ channel: 'system', stage: 'info', summary: `凭据已更新：${result.key}（${result.configured ? result.masked : '已清除'}）` });
+      sendJson(res, 200, { ok: true, result, secrets: configStore.getMaskedSecretsSummary() });
+    }],
+    ['GET /api/persona/inspect', async (_req, res, urlObj) => {
+      const channel = urlObj.searchParams.get('channel') || 'direct';
+      const sampleQuery = urlObj.searchParams.get('query') || '';
+      const info = personaEngine.inspect(channel);
+      const memPreview = sampleQuery
+        ? await memoryEngine.recall({
+          query: sampleQuery,
+          viewer: channel === 'qq_group'
+            ? { includeGlobal: false, includeAllGroups: true }
+            : { includeGlobal: true, privateKeys: ['direct', 'pet'] },
+          maxChars: channel === 'qq_group' ? 1600 : 2200,
+        })
+        : { text: '', items: [], mode: 'skipped', chars: 0 };
+      const assembled = personaEngine.buildSystemPrompt({ channel, memoryBlock: memPreview.text });
+      sendJson(res, 200, { ok: true, inspect: info, assembled, memoryPreview: memPreview });
+    }],
+    ['GET /api/persona/raw', async (_req, res) => {
+      sendJson(res, 200, { ok: true, ...personaEngine.getIdentityRaw() });
+    }],
+    ['POST /api/persona/raw', async (req, res) => {
+      const body = await readJsonBody(req);
+      const saved = personaEngine.saveIdentityRaw(body.content);
+      const audit = personaEngine.audit();
+      traceHub.record({
+        channel: 'system',
+        stage: 'info',
+        summary: `已保存 IDENTITY.md（rev:${saved.revision} · ${saved.chars}字，已自动备份）`,
+      });
+      sendJson(res, 200, { ok: true, saved, audit });
+    }],
+    ['GET /api/traces', async (_req, res, urlObj) => {
+      const channel = urlObj.searchParams.get('channel') || '';
+      const stage = urlObj.searchParams.get('stage') || '';
+      sendJson(res, 200, { ok: true, stats: traceHub.stats(), events: traceHub.list({ channel, stage }) });
+    }],
+  ];
+}

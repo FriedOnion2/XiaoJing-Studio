@@ -71,6 +71,7 @@ export function createAutonomousLoop({
   humanVerify = null,
   traceHub,
 }) {
+  const morningBriefInFlight = new Map();
   let timer = null;
   let dmTimer = null;
   let inFlight = null;
@@ -588,6 +589,17 @@ export function createAutonomousLoop({
   }
 
   async function sendMorningBriefOnce({ force = false, useLlm = null, now = Date.now() } = {}) {
+    if (!force) {
+      const todayKey = new Date(now).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+      if (morningBriefInFlight.has(todayKey)) return morningBriefInFlight.get(todayKey);
+      const pending = sendMorningBriefCore({ force, useLlm, now });
+      morningBriefInFlight.set(todayKey, pending);
+      try { return await pending; } finally { if (morningBriefInFlight.get(todayKey) === pending) morningBriefInFlight.delete(todayKey); }
+    }
+    return sendMorningBriefCore({ force, useLlm, now });
+  }
+
+  async function sendMorningBriefCore({ force = false, useLlm = null, now = Date.now() } = {}) {
     const cfg = configStore.load();
     if (!force && cfg.autonomous?.morningBriefEnabled === false) return { ok: false, reason: 'disabled' };
     if (!qqService?.sendOwnerMessage || !cfg.qq?.ownerQQ) return { ok: false, reason: 'qq_unavailable' };

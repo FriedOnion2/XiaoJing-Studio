@@ -7,7 +7,7 @@
  *   3. 静态扫描拦截危险模式（读取凭据、删除目录、eval/new Function、篡改出站隐私拦截）；
  *   4. 所有代码升级提案必须在隔离临时副本中通过 `node --check` 与全套自动化测试。
  */
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -109,11 +109,25 @@ function copyDirShallow(srcDir, dstDir) {
   }
 }
 
-export function verifyCodeProposalInSandbox({
+async function runNodeWithTimeout(nodeBin, args, options = {}, timeoutMs = 45000) {
+  return new Promise((resolve) => {
+    const child = spawn(nodeBin, args, { ...options, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', settled = false;
+    const finish = (result) => { if (settled) return; settled = true; clearTimeout(timer); resolve({ ...result, stdout, stderr }); };
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (x) => { stdout += x; }); child.stderr.on('data', (x) => { stderr += x; });
+    const timer = setTimeout(() => { child.kill(); finish({ status: null, timedOut: true }); }, timeoutMs);
+    child.on('error', (error) => finish({ status: null, error }));
+    child.on('close', (code, signal) => finish({ status: code, signal, timedOut: false }));
+  });
+}
+
+export async function verifyCodeProposalInSandbox({
   appRoot,
   edits = [],
   runTests = true,
   nodeBin = process.execPath,
+  timeoutMs = 45000,
 }) {
   const startedAt = Date.now();
   if (!Array.isArray(edits) || !edits.length) {
@@ -148,7 +162,7 @@ export function verifyCodeProposalInSandbox({
     const touchedMjs = [...touchedMjsMap.values()];
 
     for (const f of touchedMjs) {
-      const chk = spawnSync(nodeBin, ['--check', f.sbxFile], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+      const chk = await runNodeWithTimeout(nodeBin, ['--check', f.sbxFile], {}, 15000);
       if (chk.status !== 0) {
         return {
           ok: false,
@@ -176,15 +190,16 @@ export function verifyCodeProposalInSandbox({
         HOME: sbxTmp,
         USERPROFILE: sbxTmp,
       };
-      const tr = spawnSync(nodeBin, [path.join(sandbox, 'tests', 'test-all.mjs')], {
+      const effectiveTimeout = Math.max(100, Number(timeoutMs) || 45000);
+      const tr = await runNodeWithTimeout(nodeBin, [path.join(sandbox, 'tests', 'test-all.mjs')], {
         cwd: sandbox,
         env: cleanEnv,
         encoding: 'utf8',
-        timeout: 45000,
-        windowsHide: true,
-      });
+        timeout: effectiveTimeout,
+      }, effectiveTimeout);
       testOutput = `${tr.stdout || ''}\n${tr.stderr || ''}`.trim().slice(-800);
-      testsOk = tr.status === 0;
+      testsOk = tr.status === 0 && !tr.timedOut;
+      if (tr.timedOut) testOutput = `沙盒自动化测试超时（已超过 ${effectiveTimeout}ms 强制终止）`;
       testsExecuted = true;
     }
 

@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
+import { resolveProactiveSearchLimits } from './proactive-search.mjs';
 import { HUMAN_STYLE_PROTOCOL } from './guards.mjs';
 
 function readTextSafe(filePath) {
@@ -218,6 +219,13 @@ export function auditCoreIndependence({ identityText, loopText = '', qunText = '
   };
 }
 
+export function resolveChannelBudget(cfg = {}, channel = 'direct') {
+  const defaults = { direct: 5200, qq_private: 3600, qq_group: 2800, autonomous: 4200 };
+  const keys = { direct: 'directChatChars', qq_private: 'qqPrivateChars', qq_group: 'qqGroupChars', autonomous: 'autonomousChars' };
+  const value = Number(cfg.persona?.budgets?.[keys[channel]]);
+  return Number.isFinite(value) && value > 0 ? value : (defaults[channel] ?? 4800);
+}
+
 export function createPersonaEngine(configStore) {
   function readCoreFiles() {
     const cfg = configStore.load();
@@ -235,14 +243,8 @@ export function createPersonaEngine(configStore) {
   function inspect(channel = 'direct') {
     const cfg = configStore.load();
     const files = readCoreFiles();
-    const budgetMap = {
-      direct: cfg.persona?.budgets?.directChatChars ?? 5200,
-      qq_private: cfg.persona?.budgets?.qqPrivateChars ?? 3600,
-      qq_group: cfg.persona?.budgets?.qqGroupChars ?? 2800,
-      autonomous: cfg.persona?.budgets?.autonomousChars ?? 4200,
-    };
     const selection = selectPersonaByBudget(files.identityText, {
-      budgetChars: budgetMap[channel] || 4800,
+      budgetChars: resolveChannelBudget(cfg, channel),
       pinnedHeadings: cfg.persona?.pinnedHeadings || [],
       excludedHeadings: cfg.persona?.excludedHeadings || [],
     });
@@ -271,14 +273,8 @@ export function createPersonaEngine(configStore) {
   } = {}) {
     const cfg = configStore.load();
     const files = readCoreFiles();
-    const budgetMap = {
-      direct: cfg.persona?.budgets?.directChatChars ?? 5600,
-      qq_private: cfg.persona?.budgets?.qqPrivateChars ?? 4800,
-      qq_group: cfg.persona?.budgets?.qqGroupChars ?? 3400,
-      autonomous: cfg.persona?.budgets?.autonomousChars ?? 4800,
-    };
     const selected = selectPersonaByBudget(files.identityText, {
-      budgetChars: budgetMap[channel] || 5600,
+      budgetChars: resolveChannelBudget(cfg, channel),
       pinnedHeadings: cfg.persona?.pinnedHeadings || [],
       excludedHeadings: cfg.persona?.excludedHeadings || [],
     });
@@ -307,9 +303,7 @@ export function createPersonaEngine(configStore) {
     }
 
     if (cfg.explore?.enabled !== false && (channel === 'direct' || channel === 'qq_private' || channel === 'qq_group')) {
-      const maxRounds = Math.max(1, Math.min(20, Number(cfg.explore?.maxProactiveRounds) || 12));
-      const maxPerRound = Math.max(1, Math.min(8, Number(cfg.explore?.maxDirectivesPerRound) || 4));
-      const maxLookups = Math.max(maxRounds, Math.min(48, Number(cfg.explore?.maxTotalLookups) || 24));
+      const { maxRounds, maxDirectivesPerRound: maxPerRound, maxTotalLookups: maxLookups } = resolveProactiveSearchLimits(cfg.explore || {});
       const archiveLine = allowArchiveDirective
         ? '\n  [[RECALL_ARCHIVE: 关键词]]（翻查你自己的历史日记、研究笔记与旧会话冷档案，仅限私域）'
         : '';

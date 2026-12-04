@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { decodeHtmlText } from './web-explore.mjs';
+import { decodeHtmlText, safeFetchPublic } from './web-explore.mjs';
 import { findOutboundLeaks, normalizeHumanReply } from './guards.mjs';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -70,7 +70,7 @@ function mapVideoCard(v) {
   };
 }
 
-export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, home = os.homedir() } = {}) {
+export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, home = os.homedir(), lookupImpl } = {}) {
   function resolveBiliHeaders(allowAuthenticated = true) {
     if (!allowAuthenticated) {
       return {
@@ -230,7 +230,9 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
           const subUrlRaw = pl?.data?.subtitle?.subtitles?.[0]?.subtitle_url || '';
           const subUrl = subUrlRaw.startsWith('//') ? `https:${subUrlRaw}` : subUrlRaw;
           if (/^https:\/\//i.test(subUrl)) {
-            const subRes = await fetchImpl(subUrl, { headers: reqHeaders, signal: AbortSignal.timeout(6000) });
+            const { res: subRes } = await safeFetchPublic(subUrl, {
+              fetchImpl, lookupImpl, headers: { 'user-agent': UA }, timeoutMs: 6000,
+            });
             if (subRes.ok) {
               const subJson = await subRes.json().catch(() => ({}));
               const lines = Array.isArray(subJson?.body) ? subJson.body.map((b) => String(b?.content || '').trim()).filter(Boolean) : [];

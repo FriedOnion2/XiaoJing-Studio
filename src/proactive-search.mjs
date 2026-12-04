@@ -13,6 +13,14 @@ const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
 
+export function resolveProactiveSearchLimits(cfg = {}) {
+  const source = cfg.explore || cfg.proactiveSearch || cfg.proactive || cfg;
+  const maxRounds = Math.max(1, Math.min(20, Number(source.maxRounds ?? source.maxProactiveRounds) || 12));
+  const maxDirectivesPerRound = Math.max(1, Math.min(8, Number(source.maxDirectivesPerRound) || 4));
+  const maxTotalLookups = Math.max(maxRounds, Math.min(48, Number(source.maxTotalLookups) || 24));
+  return { maxRounds, maxDirectivesPerRound, maxTotalLookups };
+}
+
 export function parseProactiveDirectives(text, maxCount = 2) {
   const src = String(text || '');
   const out = [];
@@ -260,9 +268,8 @@ export async function runChatWithProactiveSearch({
   const mcpOwner = !isGroupCtx && (allowMcp == null ? true : Boolean(allowMcp));
   const mcpToolsText = mcpEnabled ? (mcpClient.buildMcpPromptSection?.({ isGroup: isGroupCtx, isOwner: mcpOwner }) || '') : '';
   const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled || browserEnabled || mcpToolsText));
-  const roundLimit = Math.max(1, Math.min(20, Number(maxRounds) || 12));
-  const perRoundLimit = Math.max(1, Math.min(8, Number(maxDirectivesPerRound) || 4));
-  const totalLookupLimit = Math.max(roundLimit, Math.min(48, Number(maxTotalLookups) || 24));
+  const limits = resolveProactiveSearchLimits({ maxRounds, maxDirectivesPerRound, maxTotalLookups });
+  const { maxRounds: roundLimit, maxDirectivesPerRound: perRoundLimit, maxTotalLookups: totalLookupLimit } = limits;
   const evidenceBlocks = [];
   if (initialOnline?.text) evidenceBlocks.push(initialOnline.text);
 

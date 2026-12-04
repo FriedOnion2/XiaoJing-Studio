@@ -14,7 +14,9 @@ import path from 'node:path';
 import { resolveAgyBinary } from './agy-cli.mjs';
 import { callHttpAdapter, normalizeProtocol, stripReasoningTags } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
-import { assertSafePublicUrl, readResponseBytesLimited, safeFetchPublic } from './web-explore.mjs';
+import { assertSafePublicUrl, safeFetchPublic } from './web-explore.mjs';
+import { extractHtmlImageUrls, readResponseBytesLimited } from './http-utils.mjs';
+export { extractHtmlImageUrls } from './http-utils.mjs';
 import { redactSensitiveText } from './trace.mjs';
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
@@ -52,34 +54,6 @@ function sniffImageMagic(buf) {
   return null;
 }
 
-export function extractHtmlImageUrls(html, pageUrl = '', maxCount = 2) {
-  const src = String(html || '');
-  const out = [];
-  const seen = new Set();
-  const pushUrl = (raw) => {
-    let u = normalizeMediaUrl(raw);
-    if (!u || u.startsWith('data:')) return;
-    try {
-      if (pageUrl) u = new URL(u, pageUrl).href;
-    } catch { return; }
-    if (!/^https?:\/\//i.test(u)) return;
-    if (/(?:favicon|icon|logo|avatar|sprite|badge|emoji|1x1|pixel|\.svg(?:[?#]|$))/i.test(u)) return;
-    if (seen.has(u)) return;
-    seen.add(u);
-    out.push(u);
-  };
-
-  for (const m of src.matchAll(/<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["']([^"']+)["']/gi)) {
-    pushUrl(m[1]);
-    if (out.length >= maxCount) return out;
-  }
-  for (const m of src.matchAll(/<img[^>]+(?:data-src|src)=["']([^"']+)["'][^>]*>/gi)) {
-    if (/(?:width|height)=["']?(?:[1-4]?\d)["']?/i.test(m[0])) continue;
-    pushUrl(m[1]);
-    if (out.length >= maxCount) return out;
-  }
-  return out;
-}
 
 export function createVisionEngine({ configStore, traceHub = null, budgetLedger = null, fetchImpl = globalThis.fetch, spawnImpl = spawn, lookupImpl = undefined }) {
   async function downloadImageToDir(rawUrl, destDir, idx, headers = {}) {

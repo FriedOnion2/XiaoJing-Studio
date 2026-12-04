@@ -1,3 +1,4 @@
+import { readResponseTextLimited } from './http-utils.mjs';
 /**
  * 零依赖 MCP (Model Context Protocol) 客户端：
  *   - 支持 Stdio (JSON-RPC 2.0 over stdin/stdout) 与 Streamable HTTP (JSON / SSE) 两种传输；
@@ -43,28 +44,7 @@ function parseSseOrJson(text, expectId = null) {
   return payloads[payloads.length - 1];
 }
 
-async function readTextLimited(res, maxBytes = MAX_MCP_HTTP_BYTES) {
-  if (!res?.body?.getReader) {
-    const t = await res.text();
-    if (Buffer.byteLength(t, 'utf8') > maxBytes) throw new Error(`MCP 响应超过 ${maxBytes} 字节上限`);
-    return t;
-  }
-  const reader = res.body.getReader();
-  const chunks = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = Buffer.from(value);
-    total += chunk.length;
-    if (total > maxBytes) {
-      try { await reader.cancel(); } catch {}
-      throw new Error(`MCP 响应超过 ${maxBytes} 字节上限`);
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, total).toString('utf8');
-}
+const readTextLimited = readResponseTextLimited;
 
 function flattenToolResult(result) {
   if (typeof result === 'string') return result;

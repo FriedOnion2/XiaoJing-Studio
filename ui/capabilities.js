@@ -37,15 +37,12 @@
   }
 
   async function api(url, opts = {}) {
-    const headers = { 'x-xj-token': TOKEN, ...(opts.headers || {}) };
-    if (opts.body && typeof opts.body === 'object') {
-      headers['content-type'] = 'application/json';
-      opts = { ...opts, body: JSON.stringify(opts.body) };
-    }
-    const res = await fetch(url, { ...opts, headers });
-    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-    if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
+    if (window.XJCommon?.api) return window.XJCommon.api(url, opts);
+    const headers = { 'content-type': 'application/json', 'x-xj-token': TOKEN, ...(opts.headers || {}) };
+    const body = opts.body && typeof opts.body === 'object' ? JSON.stringify(opts.body) : opts.body;
+    const res = await fetch(url, { ...opts, headers, ...(body !== undefined ? { body } : {}) });
+    let data; try { data = await res.json(); } catch { throw new Error('服务器返回非 JSON 响应'); }
+    if (!res.ok || data.ok === false) throw new Error(data.error || 'HTTP ' + res.status); return data;
   }
 
   function renderCard(spec, slot, providers, cfg) {
@@ -147,7 +144,7 @@
 
   async function refreshCapabilities() {
     try {
-      const [ov, caps] = await Promise.all([api('/api/overview'), api('/api/capabilities/overview')]);
+      const [ov, caps] = await Promise.all([(window.XJCommon?.fetchOverview ? window.XJCommon.fetchOverview() : api('/api/overview')), api('/api/capabilities/overview')]);
       capState = {
         slots: caps.slots || {},
         cfg: ov.config || {},
