@@ -1,4 +1,4 @@
-﻿(() => {
+(() => {
   'use strict';
 
   const TOKEN = window.__XJ_TOKEN__ || '';
@@ -145,7 +145,24 @@
   }
 
   // ── Tab 1: 对话舱 ──
-  function appendChatBubble(role, text, metaText = '') {
+  function renderBubbleImages(container, images = []) {
+    if (!Array.isArray(images) || !images.length) return;
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-top:8px';
+    for (const item of images) {
+      const src = typeof item === 'string' ? item : item?.dataUrl;
+      if (!src || !/^data:image\//i.test(src)) continue;
+      const img = document.createElement('img');
+      img.src = src;
+      img.alt = item?.name || '小鲸发送的图片';
+      img.style.cssText = 'max-width:260px;max-height:260px;border-radius:10px;border:1px solid rgba(255,255,255,.14);cursor:pointer;object-fit:contain;background:rgba(0,0,0,.2)';
+      img.addEventListener('click', () => { window.open(src, '_blank', 'noopener'); });
+      wrap.appendChild(img);
+    }
+    if (wrap.childElementCount > 0) container.appendChild(wrap);
+  }
+
+  function appendChatBubble(role, text, metaText = '', images = []) {
     const box = $('chatMessages');
     const hint = box.querySelector('.empty-hint');
     if (hint) hint.remove();
@@ -155,6 +172,7 @@
     bodyEl.className = 'msg-body';
     bodyEl.textContent = text;
     div.appendChild(bodyEl);
+    renderBubbleImages(div, images);
     const metaEl = document.createElement('div');
     metaEl.className = 'msg-meta';
     metaEl.textContent = metaText;
@@ -177,7 +195,7 @@
       const meta = m.role === 'assistant'
         ? [m.model, m.latencyMs ? `${m.latencyMs}ms` : '', m.usage?.costCNY != null ? `¥${Number(m.usage.costCNY).toFixed(4)}` : '', m.revision ? `rev:${m.revision}` : ''].filter(Boolean).join(' · ')
         : String(m.at || '').replace('T', ' ').slice(0, 19);
-      appendChatBubble(m.role === 'user' ? 'user' : 'assistant', m.content || '', meta);
+      appendChatBubble(m.role === 'user' ? 'user' : 'assistant', m.content || '', meta, m.images || []);
     }
   }
 
@@ -297,6 +315,10 @@
             } else if (evName === 'done') {
               gotTerminalEvent = true;
               assistantBubble.bodyEl.textContent = payload.text || fullText || '(空回复)';
+              if (Array.isArray(payload.images) && payload.images.length) {
+                renderBubbleImages(assistantBubble.div, payload.images);
+                $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
+              }
               const u = payload.usage || {};
               assistantBubble.metaEl.textContent = `${payload.model || ''} · ${payload.latencyMs || 0}ms · ${u.totalTokens || 0} tok · ¥${Number(u.costCNY || 0).toFixed(4)} · rev:${payload.revision || '--'}`;
               assistantBubble.metaEl.classList.remove('hidden');

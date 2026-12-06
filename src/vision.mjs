@@ -14,7 +14,7 @@ import path from 'node:path';
 import { resolveAgyBinary } from './agy-cli.mjs';
 import { callHttpAdapter, normalizeProtocol, stripReasoningTags } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
-import { assertSafePublicUrl, safeFetchPublic } from './web-explore.mjs';
+import { assertSafePublicUrl, ensureDomesticNoProxy, safeFetchPublic } from './web-explore.mjs';
 import { extractHtmlImageUrls, readResponseBytesLimited } from './http-utils.mjs';
 export { extractHtmlImageUrls } from './http-utils.mjs';
 import { redactSensitiveText } from './trace.mjs';
@@ -59,6 +59,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
   async function downloadImageToDir(rawUrl, destDir, idx, headers = {}) {
     const cleanUrl = normalizeMediaUrl(rawUrl);
     if (!cleanUrl) return null;
+    ensureDomesticNoProxy();
     await assertSafePublicUrl(cleanUrl, { lookupImpl });
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
@@ -227,15 +228,18 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
         const item = stageDataUrlToDir(du, stageDir, idx);
         if (item) { staged.push(item); idx += 1; }
       }
+      let downloadErr = '';
       for (const u of (urls || []).slice(0, 4)) {
         if (staged.length >= 4) break;
         try {
           const item = await downloadImageToDir(u, stageDir, idx, headers);
           if (item) { staged.push(item); idx += 1; }
-        } catch {}
+        } catch (err) {
+          downloadErr = String(err?.cause?.message || err?.message || err || '').slice(0, 140);
+        }
       }
 
-      if (!staged.length) return { ok: false, count: 0, description: '', reason: 'no_valid_images' };
+      if (!staged.length) return { ok: false, count: 0, description: '', reason: 'no_valid_images', ...(downloadErr ? { error: downloadErr } : {}) };
 
       let usedModel = primary.provider?.model || '';
       let description = '';

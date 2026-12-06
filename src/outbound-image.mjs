@@ -1,0 +1,181 @@
+/**
+ * 小鲸出站发图与公开配图检索模块（零外部依赖，带 SSRF 防护与本地白名单隔离）。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { APP_ROOT } from './config.mjs';
+import { readResponseBytesLimited } from './http-utils.mjs';
+import { ensureDomesticNoProxy, safeFetchPublic } from './web-explore.mjs';
+
+const SEND_IMAGE_RE = /\[\[\s*SEND_IMAGE\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
+const MAX_OUTBOUND_IMAGE_BYTES = 6 * 1024 * 1024;
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
+
+export function sniffImageMagic(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return { ext: '.png', mime: 'image/png' };
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpg', mime: 'image/jpeg' };
+  if (buf.slice(0, 3).toString('ascii') === 'GIF') return { ext: '.gif', mime: 'image/gif' };
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return { ext: '.webp', mime: 'image/webp' };
+  return null;
+}
+
+export function parseSendImageDirectives(text, maxCount = 3) {
+  const out = [];
+  const seen = new Set();
+  for (const m of String(text || '').matchAll(SEND_IMAGE_RE)) {
+    const raw = String(m[1] || '').trim().replace(/^["'<>]|["'<>]$/g, '');
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    out.push(raw);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+export function stripSendImageDirectives(text) {
+  return String(text || '').replace(SEND_IMAGE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+export function isAllowedOutboundLocalImage(rawPath, { dataDir = path.join(APP_ROOT, 'data') } = {}) {
+  const s = String(rawPath || '').trim().replace(/^local:/i, '').replace(/^file:\/\/\//i, '');
+  if (!s || !path.isAbsolute(s)) return '';
+  try {
+    const resolved = fs.realpathSync(s);
+    if (!fs.statSync(resolved).isFile()) return '';
+    const low = resolved.toLowerCase();
+    if (low.includes(`${path.sep}.ssh${path.sep}`) || low.includes(`${path.sep}.gemini${path.sep}`)) return '';
+    const roots = [
+      path.join(dataDir, 'explore-cache', 'shots'),
+      path.join(dataDir, 'tmp'),
+      path.join(APP_ROOT, 'ui', 'character'),
+      'F:\\鱼\\qq\\outbox',
+    ].map((r) => {
+      try { return fs.realpathSync(r).toLowerCase(); } catch { return path.resolve(r).toLowerCase(); }
+    });
+    if (roots.some((r) => low === r || low.startsWith(r.endsWith(path.sep) ? r : `${r}${path.sep}`))) return resolved;
+    const exactFiles = ['f:\\小鲸_qq头像.png', 'f:\\小鲸_b站头像.png'];
+    if (exactFiles.includes(low)) return resolved;
+  } catch {}
+  return '';
+}
+
+function extraHeadersForImageUrl(url) {
+  const h = { 'user-agent': UA, accept: 'image/*,*/*;q=0.8' };
+  if (/yandex\.(?:ru|net)|mds\.yandex/i.test(url)) h.referer = 'https://yandex.ru/';
+  else if (/pximg\.net/i.test(url)) h.referer = 'https://www.pixiv.net/';
+  else if (/hdslb\.com|bilibili\.com/i.test(url)) h.referer = 'https://www.bilibili.com/';
+  return h;
+}
+
+export async function loadOutboundImage(target, {
+  dataDir = path.join(APP_ROOT, 'data'),
+  fetchImpl = globalThis.fetch,
+  lookupImpl = undefined,
+  maxBytes = MAX_OUTBOUND_IMAGE_BYTES,
+} = {}) {
+  const raw = String(target || '').trim();
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) {
+    ensureDomesticNoProxy();
+    const { res } = await safeFetchPublic(raw, {
+      fetchImpl,
+      lookupImpl,
+      timeoutMs: 12000,
+      headers: extraHeadersForImageUrl(raw),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const buffer = await readResponseBytesLimited(res, maxBytes);
+    const magic = sniffImageMagic(buffer);
+    if (!magic) throw new Error('返回内容不是有效图片格式');
+    const fileName = `img-${Date.now()}${magic.ext}`;
+    return { buffer, mime: magic.mime, dataUrl: `data:${magic.mime};base64,${buffer.toString('base64')}`, fileName, source: 'url', url: raw };
+  }
+  const safePath = isAllowedOutboundLocalImage(raw, { dataDir });
+  if (!safePath) throw new Error('本地图片不在允许发送的安全目录内');
+  const buffer = fs.readFileSync(safePath);
+  if (!buffer.length || buffer.length > maxBytes) throw new Error('本地图片为空或超过体积限制');
+  const magic = sniffImageMagic(buffer);
+  if (!magic) throw new Error('本地文件不是有效图片');
+  return { buffer, mime: magic.mime, dataUrl: `data:${magic.mime};base64,${buffer.toString('base64')}`, fileName: path.basename(safePath), source: 'local', path: safePath };
+}
+
+export async function prepareOutboundImages(replyText, opts = {}) {
+  const targets = parseSendImageDirectives(replyText, opts.maxCount ?? 3);
+  const cleanText = stripSendImageDirectives(replyText);
+  const images = [];
+  const errors = [];
+  for (const target of targets) {
+    try {
+      const img = await loadOutboundImage(target, opts);
+      if (img) images.push(img);
+    } catch (err) {
+      errors.push({ target, error: String(err?.message || err).slice(0, 120) });
+    }
+  }
+  return { cleanText, targets, images, errors };
+}
+
+export async function searchPublicImages(query, {
+  webExplorer = null,
+  biliExplorer = null,
+  fetchImpl = globalThis.fetch,
+  lookupImpl = undefined,
+  limit = 4,
+} = {}) {
+  const q = String(query || '').trim().slice(0, 100);
+  if (!q) return { ok: false, query: q, images: [] };
+  ensureDomesticNoProxy();
+  const images = [];
+  const seen = new Set();
+  const pushImg = (url, title, source) => {
+    const u = String(url || '').trim();
+    if (!/^https?:\/\//i.test(u) || seen.has(u)) return;
+    if (/(?:avatar|logo|icon|favicon|badge|emoji|1x1|blank|sprite)\b/i.test(u)) return;
+    seen.add(u);
+    images.push({ url: u, title: String(title || '').slice(0, 60), source });
+  };
+
+  try {
+    const api = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=6&gsrsearch=${encodeURIComponent(q)}&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1000&format=json`;
+    const { res } = await safeFetchPublic(api, { fetchImpl, lookupImpl, timeoutMs: 8000, headers: { 'user-agent': 'XiaoJingStudio/1.0' } });
+    if (res.ok) {
+      const j = await res.json();
+      for (const p of Object.values(j?.query?.pages || {})) {
+        const info = p?.imageinfo?.[0];
+        if (!info || !/^image\/(jpeg|png|webp|gif)$/i.test(info.mime || '')) continue;
+        if ((info.width || 0) < 160 || (info.height || 0) < 160) continue;
+        pushImg(info.thumburl || info.url, String(p.title || '').replace(/^File:/, ''), 'Wikimedia');
+        if (images.length >= limit) break;
+      }
+    }
+  } catch {}
+
+  if (images.length < limit && webExplorer?.search && webExplorer?.readPage) {
+    try {
+      const ws = await webExplorer.search({ query: q, limit: 3 });
+      for (const hit of (ws?.results || []).slice(0, 2)) {
+        if (images.length >= limit) break;
+        try {
+          const page = await webExplorer.readPage({ url: hit.url, maxChars: 1200 });
+          for (const imgUrl of (page?.images || []).slice(0, 3)) {
+            pushImg(imgUrl, page.title || hit.title, '网页配图');
+            if (images.length >= limit) break;
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  if (images.length < 2 && biliExplorer?.searchVideos) {
+    try {
+      const bv = await biliExplorer.searchVideos({ keyword: q, limit: 3 });
+      for (const v of bv?.videos || []) {
+        if (v.pic) pushImg(v.pic.startsWith('//') ? `https:${v.pic}` : v.pic, v.title, 'B站封面');
+        if (images.length >= limit) break;
+      }
+    } catch {}
+  }
+
+  return { ok: images.length > 0, query: q, images: images.slice(0, limit) };
+}

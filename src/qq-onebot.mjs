@@ -25,6 +25,7 @@ import {
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
+import { prepareOutboundImages } from './outbound-image.mjs';
 
 function readOneBotAccountFiles(homeDir) {
   const candidates = [];
@@ -85,6 +86,7 @@ export function createQqOneBotService({
   interestLoop = null,
   humanVerify = null,
   fetchImpl = globalThis.fetch,
+  lookupImpl = undefined,
   WebSocketImpl = globalThis.WebSocket,
 }) {
   let ws = null;
@@ -98,6 +100,7 @@ export function createQqOneBotService({
   let lastError = '';
   const recentHistory = new Map(); // convKey -> [{role, content}]
   const recentImages = new Map(); // convKey -> { urls: string[], files?: string[], at: number }
+  const recentVisionCache = new Map(); // convKey -> { key: string, description: string, model: string, at: number }
   const convQueues = new Map(); // 按 convKey 串行处理，防连续消息竞态乱序
   const stats = { received: 0, filtered: 0, replied: 0, blockedByGuard: 0, errors: 0 };
 
@@ -367,37 +370,63 @@ export function createQqOneBotService({
         : { urls: [], localFiles: [] };
 
       let imageContext = '';
-      if ((resolvedImgs.urls.length || resolvedImgs.localFiles.length) && visionEngine && cfg.vision?.enabled !== false && cfg.vision?.enableInQq !== false) {
-        const vis = await visionEngine.describeImages({
-          urls: resolvedImgs.urls,
-          localFiles: resolvedImgs.localFiles,
-          prompt: '对方刚在 QQ 聊天里发了或提到了这些图片。请客观简洁地描述图里的主体画面、头像/角色特征、表情梗、截图文字或关键细节，方便小鲸结合上下文自然回应（220字以内，纯文本）。',
-          channel: 'qq',
-          correlationId: corrId,
-        });
-        if (vis?.ok && vis.description) {
-          imageContext = `【QQ 聊天里的图片内容（视觉模型 ${vis.model} 识别）】\n${vis.description}`;
+      let visDescription = '';
+      const visKey = [...resolvedImgs.urls, ...resolvedImgs.localFiles].join('|');
+      if (visKey && visionEngine && cfg.vision?.enabled !== false && cfg.vision?.enableInQq !== false) {
+        const cachedVis = recentVisionCache.get(convKey);
+        if (cachedVis && cachedVis.key === visKey && (Date.now() - cachedVis.at) <= 5 * 60 * 1000) {
+          visDescription = cachedVis.description;
+          imageContext = `【QQ 聊天里的图片内容（复用近期识图 · ${cachedVis.model}）】\n${visDescription}`;
+          traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'recall', summary: `复用近期 QQ 识图结果（${visDescription.length}字 · 0ms）` });
         } else {
-          const reason = vis?.error || vis?.reason || 'unknown';
-          traceHub.record({
-            correlationId: corrId,
+          const vis = await visionEngine.describeImages({
+            urls: resolvedImgs.urls,
+            localFiles: resolvedImgs.localFiles,
+            prompt: '对方刚在 QQ 聊天里发了或提到了这些图片。请客观简洁地描述图里的主体画面、头像/角色特征、表情梗、截图文字或关键细节；若图中有明显画师水印/@ID或截屏需裁切的主体范围（可附0~1000坐标 [ymin,xmin,ymax,xmax]），也顺手简短标出，方便小鲸结合上下文自然回应（260字以内，纯文本）。',
             channel: 'qq',
-            stage: 'info',
-            level: 'warn',
-            summary: `QQ 识图未返回有效内容：${reason}`,
+            correlationId: corrId,
           });
-          imageContext = `【注意：对方确实发了图片且消息里含图，但本轮视觉识图通道暂未成功返回（${String(reason).slice(0, 80)}）。请如实告诉对方“图到了但刚才识图有点卡/失败”，绝不要编造图里的内容，也不要错说“只看到[图片]占位没送到”。】`;
+          if (vis?.ok && vis.description) {
+            visDescription = vis.description;
+            recentVisionCache.set(convKey, { key: visKey, description: visDescription, model: vis.model, at: Date.now() });
+            imageContext = `【QQ 聊天里的图片内容（视觉模型 ${vis.model} 识别）】\n${visDescription}`;
+          } else {
+            const reason = vis?.error || vis?.reason || 'unknown';
+            traceHub.record({
+              correlationId: corrId,
+              channel: 'qq',
+              stage: 'info',
+              level: 'warn',
+              summary: `QQ 识图未返回有效内容：${reason}`,
+            });
+            imageContext = `【注意：对方确实发了图片且消息里含图，但本轮视觉识图通道暂未成功返回（${String(reason).slice(0, 80)}）。请如实告诉对方“图到了但刚才识图有点卡/失败”，绝不要编造图里的内容，也不要错说“只看到[图片]占位没送到”。】`;
+          }
         }
       } else if (hasAnyImage && !(resolvedImgs.urls.length || resolvedImgs.localFiles.length)) {
         imageContext = '【注意：对方发了图片消息，但未附带可下载链接且 get_image 未取回原图文件。请自然请对方再发一遍原图。】';
       }
 
-      // 2.45 以图搜图“找来源”（仅在明确要出处/图源/番名/画师时触发）
+      // 2.45 以图搜图“找来源”（仅在明确要出处/图源/番名/画师时前置触发，其余可由 [[FIND_SOURCE:...]] 自主触发）
       let imageSourceContext = '';
+      const activeImageInput = resolvedImgs.urls[0]
+        ? { imageUrl: resolvedImgs.urls[0] }
+        : (resolvedImgs.localFiles[0] ? { filePath: resolvedImgs.localFiles[0] } : null);
+      const cachedImg = !activeImageInput ? recentImages.get(convKey) : null;
+      const fallbackRecentInput = (cachedImg && (Date.now() - cachedImg.at) <= 15 * 60 * 1000 && cachedImg.urls?.[0])
+        ? { imageUrl: cachedImg.urls[0] }
+        : null;
+      const latestImages = activeImageInput ? [activeImageInput] : (fallbackRecentInput ? [fallbackRecentInput] : []);
       if (wantSource) {
-        const targetImgUrl = resolvedImgs.urls[0] || '';
-        if (targetImgUrl) {
-          const srcRes = await imageSourceFinder.findSource({ imageUrl: targetImgUrl, channel: 'qq', correlationId: corrId });
+        if (activeImageInput) {
+          const boxMatch = /截屏|截图|桌面|边框|拼图/.test(visDescription)
+            ? /\[(\d{1,4}\s*,\s*\d{1,4}\s*,\s*\d{1,4}\s*,\s*\d{1,4})\]/.exec(visDescription)
+            : null;
+          const srcRes = await imageSourceFinder.findSource({
+            ...activeImageInput,
+            ...(boxMatch ? { box2d: boxMatch[1] } : {}),
+            channel: 'qq',
+            correlationId: corrId,
+          });
           if (srcRes?.contextText) imageSourceContext = srcRes.contextText;
         } else {
           imageSourceContext = '【对方想找图片来源，但当前消息及最近15分钟聊天里没有可用图片。请自然提示对方附带图片或引用那张图再来问。】';
@@ -450,6 +479,8 @@ export function createQqOneBotService({
         biliExplorer,
         egoExplorer: isOwnerPrivate ? egoExplorer : null,
         visionEngine,
+        imageSourceFinder,
+        latestImages,
         mcpClient: allowThisMcp ? mcpClient : null,
         traceHub,
         channel: 'qq',
@@ -470,46 +501,59 @@ export function createQqOneBotService({
         correlationId: corrId,
       });
 
-      const replyText = normalizeHumanReply(result.text);
-      if (!replyText) {
+      const imgOut = await prepareOutboundImages(result.text, { dataDir: configStore.dataDir, fetchImpl, lookupImpl });
+      if (imgOut.errors.length) {
+        traceHub.record({
+          correlationId: corrId,
+          channel: 'qq',
+          stage: 'info',
+          level: 'warn',
+          summary: `QQ 出站图片加载失败 ${imgOut.errors.length} 张：${imgOut.errors.map((e) => e.error).join('；').slice(0, 120)}`,
+          meta: { convKey, errors: imgOut.errors },
+        });
+      }
+      const replyText = normalizeHumanReply(imgOut.cleanText);
+      if (!replyText && !imgOut.images.length) {
         traceHub.record({
           correlationId: corrId,
           channel: 'qq',
           stage: 'filtered',
           level: 'warn',
-          summary: '模型回复经清洗后为空，未发送到 QQ',
+          summary: '模型回复经清洗后为空且无有效图片，未发送到 QQ',
           meta: { convKey, rawLength: String(result.text || '').length },
         });
         return;
       }
 
       // 4. 出站安全硬闸
-      const leaks = findOutboundLeaks(replyText, {
-        isPublicOrGroup: isGroup || !isOwnerPrivate,
-        protectedIds: [...(qq.protectedIds || []), ...(qq.ownerQQ ? [qq.ownerQQ] : [])],
-        protectedNames: qq.protectedNames || [],
-      });
-      if (leaks.length > 0) {
-        stats.blockedByGuard += 1;
-        traceHub.record({
-          correlationId: corrId,
-          channel: 'qq',
-          stage: 'guard_blocked',
-          level: 'warn',
-          summary: `出站安全闸拦截（${leaks.map((l) => l.label).join('、')}），未发送到 QQ`,
-          meta: { convKey, leaks },
+      if (replyText) {
+        const leaks = findOutboundLeaks(replyText, {
+          isPublicOrGroup: isGroup || !isOwnerPrivate,
+          protectedIds: [...(qq.protectedIds || []), ...(qq.ownerQQ ? [qq.ownerQQ] : [])],
+          protectedNames: qq.protectedNames || [],
         });
-        return;
+        if (leaks.length > 0) {
+          stats.blockedByGuard += 1;
+          traceHub.record({
+            correlationId: corrId,
+            channel: 'qq',
+            stage: 'guard_blocked',
+            level: 'warn',
+            summary: `出站安全闸拦截（${leaks.map((l) => l.label).join('、')}），未发送到 QQ`,
+            meta: { convKey, leaks },
+          });
+          return;
+        }
       }
 
-      // 5. 分段发送回 OneBot HTTP
+      // 5. 分段发送文字与图片回 OneBot HTTP
       if (eventEpoch !== sessionEpoch) {
         traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'filtered', summary: 'QQ 通道已停止，取消发送已生成的回复', meta: { convKey } });
         return;
       }
-      const segments = qq.splitLongReplies !== false
-        ? splitMessageBySentences(replyText, qq.maxSingleMessageChars || 450)
-        : [replyText];
+      const segments = replyText
+        ? (qq.splitLongReplies !== false ? splitMessageBySentences(replyText, qq.maxSingleMessageChars || 450) : [replyText])
+        : [];
 
       let sentAnySegment = false;
       for (const seg of segments) {
@@ -524,22 +568,35 @@ export function createQqOneBotService({
         }
         sentAnySegment = true;
       }
+      let sentImagesCount = 0;
+      for (const img of imgOut.images) {
+        if (eventEpoch !== sessionEpoch) return;
+        const imgSeg = [{ type: 'image', data: { file: `base64://${img.buffer.toString('base64')}` } }];
+        if (isGroup) {
+          await callOneBotHttp('send_group_msg', { group_id: Number(groupId), message: imgSeg });
+        } else {
+          await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: imgSeg });
+        }
+        sentAnySegment = true;
+        sentImagesCount += 1;
+      }
       if (!sentAnySegment) return;
 
+      const recordedReply = replyText || `[发送了 ${sentImagesCount} 张图片]`;
       if (memoryLifecycle) {
         memoryLifecycle.appendConversationTurn(historyKey, {
-          userContent: userLine, assistantContent: replyText, keepRecent: 12,
+          userContent: userLine, assistantContent: recordedReply, keepRecent: 12,
           ...(isOwnerPrivate ? { ownerChannel: 'qq_private' } : {}),
         });
         memoryLifecycle.ingestChatTurn({
           title: isGroup ? `群聊(${groupId})` : 'QQ私聊',
-          userText: plainText, replyText, speakerLabel: isOwnerPrivate ? '老爹' : '对方',
+          userText: plainText, replyText: recordedReply, speakerLabel: isOwnerPrivate ? '老爹' : '对方',
           visibility: isGroup ? 'group' : 'private', platform: 'qq', scopeKey: isGroup ? groupId : convKey,
           sourceKind: 'qq_direct_bridge', importanceBoost: isOwnerPrivate ? 10 : 0,
         });
       } else {
         pushHistory(convKey, 'user', userLine);
-        pushHistory(convKey, 'assistant', replyText);
+        pushHistory(convKey, 'assistant', recordedReply);
       }
 
       stats.replied += 1;
@@ -547,8 +604,8 @@ export function createQqOneBotService({
         correlationId: corrId,
         channel: 'qq',
         stage: 'sent',
-        summary: `已发送 ${segments.length} 段回复到 ${convKey}`,
-        meta: { convKey, segments: segments.length, chars: replyText.length, model: result.model },
+        summary: `已发送 ${segments.length} 段回复${sentImagesCount ? ` + ${sentImagesCount} 张图片` : ''}到 ${convKey}`,
+        meta: { convKey, segments: segments.length, imagesSent: sentImagesCount, chars: replyText.length, model: result.model },
       });
     } catch (error) {
       stats.errors += 1;

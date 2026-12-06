@@ -268,6 +268,7 @@ export function createPersonaEngine(configStore) {
     queryText = '',
     allowArchiveDirective = false,
     allowBrowserDirective = false,
+    allowFindSourceDirective = false,
     mcpToolsText = '',
     now = Date.now(),
   } = {}) {
@@ -310,19 +311,25 @@ export function createPersonaEngine(configStore) {
       const browserLine = allowBrowserDirective
         ? '\n  [[BROWSE: https://...]]（调用你专属的真实浏览器打开动态页面、滚动读取并截图识图，仅限主人私聊）'
         : '';
+      const findSourceLine = allowFindSourceDirective
+        ? '\n  [[FIND_SOURCE: {"box_2d":[ymin,xmin,ymax,xmax],"watermark":"水印/作者ID"}]]（对当前/近期图片反查出处、画师或番剧；遇手机截图/多格拼图先用 box_2d 0..1000 框出主体去杂边再搜，整图写 [[FIND_SOURCE: 原图]]）'
+        : '';
       staticParts.push(
         '【自主理解后再多轮联网与档案检索能力】你已接入本机实时联网搜索、网页正文抓取与 B 站只读检索。'
         + `请先结合对话上下文彻底理解对方真正在问什么，再自行决定是否需要查以及查几轮（最多 ${maxRounds} 轮、每轮最多 ${maxPerRound} 条并行指令、累计最多 ${maxLookups} 次检索，资料够了就立刻停下来回答）：\n`
         + '- 普通闲聊、情感互动或你已确定的事：直接自然回复，不要输出检索指令；\n'
         + `- 需要查最新信息/攻略/配队/参数/新闻/新梗、或需要翻查过去写过的日记/研究、或答不上来时：先提炼 1～${maxPerRound} 组精准关键词，只输出指令行（不要附带其他文字）：\n`
         + `  [[SEARCH: 精准关键词]]（每轮最多 ${maxPerRound} 行并行搜）\n`
+        + '  [[FIND_IMAGE: 关键词]]（搜公开可直发的真实配图候选，支持后续用 [[SEND_IMAGE: 地址]] 发图）\n'
         + '  [[BILI: 精准关键词]]\n'
         + '  [[WATCH_BILI: BV号]]（深度读取某个 B 站视频的口播字幕、多帧画面识图、弹幕与热评）\n'
         + '  [[READ_URL: https://...]]'
         + browserLine
+        + findSourceLine
         + archiveLine
         + (mcpToolsText ? `\n${mcpToolsText}` : '')
-        + '\n每查完一轮系统会把累计资料递给你，由你自己判断够不够回答——够了就直接自然作答，不够再换词或深挖。',
+        + '\n- 如需在最终回复里直接把图片发给对方（支持 QQ 与桌面端）：在正文后附加 [[SEND_IMAGE: 图片URL]]（单轮最多 3 张，只能填本轮 [[FIND_IMAGE:]]、找图源或网页截图里实际拿到的真实图片地址，严禁编造 URL）。\n'
+        + '每查完一轮系统会把累计资料递给你，由你自己判断够不够回答——够了就直接自然作答，不够再换词或深挖。',
       );
     }
 

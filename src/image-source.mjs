@@ -7,6 +7,8 @@
  */
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { cropImageByBox, parseBox2d, searchGoogleLensWithEgo } from './image-crop.mjs';
+import { ensureDomesticNoProxy } from './web-explore.mjs';
 
 const DEFAULT_SCRIPT = 'F:\\鱼\\tools\\找来源.mjs';
 
@@ -40,7 +42,7 @@ function cleanResultUrl(rawUrl) {
 
 function isUnscrapedLensHit(r) {
   const url = Array.isArray(r?.链接) ? String(r.链接[0] || '') : '';
-  return r?.引擎 === 'Google Lens' || /点开看|要浏览器渲染/.test(String(r?.标题 || '')) || /google\.com(?:\.hk)?\/search\?.*vsrid=/i.test(url);
+  return !url || /点开看|要浏览器渲染/.test(String(r?.标题 || '')) || /google\.com(?:\.hk)?\/search\?.*vsrid=/i.test(url);
 }
 
 function formatReport(report, formatFn) {
@@ -60,23 +62,46 @@ function formatReport(report, formatFn) {
   for (const [, list] of byEngine) {
     const sorted = list.slice().sort((a, b) => (parseFloat(b?.相似度) || 0) - (parseFloat(a?.相似度) || 0));
     for (const r of sorted.slice(0, 2)) {
-      if (lines.length >= 6) break;
+      if (lines.length >= 8) break;
       const sim = r.相似度 ? ` ${r.相似度}` : '';
       const detail = r.详情 ? `（${r.详情}）` : '';
       const url = Array.isArray(r.链接) && r.链接[0] ? cleanResultUrl(r.链接[0]) : '';
-      lines.push(`- [${r.引擎}${sim}] ${r.标题 || '未知标题'}${detail}${url ? ` ${url}` : ''}`);
+      const imgUrl = typeof r.图 === 'string' && /^https?:\/\//i.test(r.图) ? r.图 : '';
+      lines.push(`- [${r.引擎}${sim}] ${r.标题 || '未知标题'}${detail}${url ? ` ${url}` : ''}${imgUrl ? `（可发图: ${imgUrl}）` : ''}`);
     }
   }
   return lines.join('\n');
 }
 
+function hasUsableHits(report) {
+  const hits = (Array.isArray(report?.结果) ? report.结果 : []).filter((r) => !isUnscrapedLensHit(r));
+  return hits.some((r) => {
+    if (r?.引擎 === 'SauceNAO') return (parseFloat(r?.相似度) || 0) >= 55;
+    return Boolean(r?.标题 || (Array.isArray(r?.链接) && r.链接.length));
+  });
+}
+
+function sniffMime(buf) {
+  if (!buf || buf.length < 12) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buf.slice(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+  return 'image/jpeg';
+}
+
 export function createImageSourceFinder({
   scriptPath = DEFAULT_SCRIPT,
   traceHub = null,
+  webExplorer = null,
+  cropImageFn = cropImageByBox,
+  lensEgoFn = undefined,
+  fetchImpl = globalThis.fetch,
   finderFn = null,
   formatFn = null,
 } = {}) {
   let cachedMod = null;
+  const effectiveLensFn = typeof lensEgoFn === 'function' ? lensEgoFn : (!finderFn ? searchGoogleLensWithEgo : null);
 
   async function loadModule() {
     if (finderFn) return { 找来源: finderFn, 说人话: formatFn };
@@ -88,49 +113,143 @@ export function createImageSourceFinder({
     return cachedMod;
   }
 
+  async function resolveBytesForCrop({ dataUrl, imageUrl, filePath }) {
+    if (dataUrl) return dataUrlToImageInput(dataUrl);
+    if (filePath && fs.existsSync(filePath)) {
+      const buf = fs.readFileSync(filePath);
+      return buf.length ? { 字节: buf, 类型: sniffMime(buf) } : null;
+    }
+    if (imageUrl && /^https?:\/\//i.test(imageUrl) && typeof fetchImpl === 'function') {
+      try {
+        ensureDomesticNoProxy();
+        const res = await fetchImpl(imageUrl, { signal: AbortSignal.timeout(12000) });
+        if (!res.ok) return null;
+        const buf = Buffer.from(await res.arrayBuffer());
+        return buf.length ? { 字节: buf, 类型: sniffMime(buf) } : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
   async function findSource({
     imageUrl = '',
     dataUrl = '',
     filePath = '',
+    box2d = null,
+    watermark = '',
     only = undefined,
     channel = 'direct',
     correlationId = '',
-    timeoutMs = 50000,
+    timeoutMs = 18000,
+    useLensEgo = true,
   } = {}) {
-    const input = dataUrl ? dataUrlToImageInput(dataUrl) : (imageUrl || filePath);
-    if (!input) {
+    const origInput = dataUrl ? dataUrlToImageInput(dataUrl) : (imageUrl || filePath);
+    if (!origInput) {
       return { ok: false, error: 'missing_image', results: [], contextText: '' };
     }
+    const cleanBox = parseBox2d(box2d);
+    const cleanWatermark = String(watermark || '').trim().slice(0, 80);
     const started = Date.now();
     try {
       const mod = await loadModule();
       const opts = { only: Array.isArray(only) && only.length ? only : ['saucenao', 'iqdb', 'trace.moe', 'yandex'] };
-      let timer;
-      const report = await Promise.race([
-        mod.找来源(input, opts),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`以图搜图超时 (${timeoutMs}ms)`)), timeoutMs);
-        }),
-      ]).finally(() => clearTimeout(timer));
+      const runEngine = async (input) => {
+        let timer;
+        return Promise.race([
+          mod.找来源(input, opts),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`以图搜图超时 (${timeoutMs}ms)`)), timeoutMs);
+          }),
+        ]).finally(() => clearTimeout(timer));
+      };
+
+      const rawBytes = (cleanBox || (useLensEgo && effectiveLensFn))
+        ? await resolveBytesForCrop({ dataUrl, imageUrl, filePath })
+        : null;
+
+      let croppedInput = null;
+      if (cleanBox && typeof cropImageFn === 'function' && rawBytes?.字节) {
+        try {
+          croppedInput = await cropImageFn({ bytes: rawBytes.字节, mime: rawBytes.类型, box2d: cleanBox });
+        } catch {}
+      }
+
+      const activeBytes = croppedInput?.字节 ? croppedInput : rawBytes;
+      const lensPromise = (useLensEgo && effectiveLensFn && activeBytes?.字节)
+        ? Promise.resolve(effectiveLensFn({ bytes: activeBytes.字节, mime: activeBytes.类型, timeoutMs: 20000 })).catch(() => null)
+        : Promise.resolve(null);
+
+      let sourceMode = 'original';
+      let report;
+      if (croppedInput?.字节) {
+        sourceMode = 'cropped';
+        report = await runEngine({ 字节: croppedInput.字节, 类型: croppedInput.类型 });
+        if (!hasUsableHits(report)) {
+          sourceMode = 'crop_fallback_original';
+          report = await runEngine(origInput);
+        }
+      } else {
+        report = await runEngine(origInput);
+      }
+
+      const lensRes = await lensPromise;
+      if (lensRes?.ok && Array.isArray(lensRes.results) && lensRes.results.length) {
+        report = {
+          成功: [...(Array.isArray(report?.成功) ? report.成功 : []), 'Google Lens'],
+          失败: Array.isArray(report?.失败) ? report.失败 : [],
+          结果: [...lensRes.results, ...(Array.isArray(report?.结果) ? report.结果 : [])],
+        };
+      } else if (lensRes?.needsHuman || lensRes?.blockedPolicy) {
+        report = {
+          成功: Array.isArray(report?.成功) ? report.成功 : [],
+          失败: [...(Array.isArray(report?.失败) ? report.失败 : []), { 引擎: 'Google Lens', 原因: lensRes.needsHuman ? '触发人机验证门禁' : '受 Google 内容策略限制' }],
+          结果: Array.isArray(report?.结果) ? report.结果 : [],
+        };
+      }
+
+      let watermarkText = '';
+      if (cleanWatermark && !hasUsableHits(report) && webExplorer?.search) {
+        try {
+          const ws = await webExplorer.search({ query: cleanWatermark, limit: 4 });
+          if (ws?.ok && Array.isArray(ws.results) && ws.results.length) {
+            watermarkText = '\n水印线索补搜：\n' + ws.results.slice(0, 3)
+              .map((r) => `- ${r.title || '网页'} ${r.url || ''}${r.snippet ? `（${String(r.snippet).slice(0, 80)}）` : ''}`)
+              .join('\n');
+          }
+        } catch {}
+      }
 
       const results = Array.isArray(report?.结果) ? report.结果 : [];
       const enginesOk = Array.isArray(report?.成功) ? report.成功 : [];
       const enginesFail = Array.isArray(report?.失败) ? report.失败 : [];
       const formatted = formatReport(report, formatFn);
+      const modeLabel = sourceMode === 'cropped'
+        ? `裁剪主体 [${cleanBox.join(',')}]`
+        : sourceMode === 'crop_fallback_original'
+          ? `裁剪 [${cleanBox.join(',')}] 未命中，已自动回退原图`
+          : '原图';
+      const wmLine = cleanWatermark ? ` · 水印线索「${cleanWatermark}」` : '';
       const contextText = [
-        '【本轮以图搜图“找来源”实测结果（只依据下方实际命中的条目与网址用人话回复；没查到就直说没找到，不要贴超长搜索跳转链接，也不要啰嗦解释哪个引擎需要浏览器渲染）】',
+        `【本轮以图搜图“找来源”实测结果（${modeLabel}${wmLine}；若命中相似度偏低或只是搬运站/帖子，在私域可用 [[BROWSE: 网址]] 或 [[READ_URL: 网址]] 点进去核对画师/原图；确实都没命中再直说没找到，不要贴超长搜索跳转链接）】`,
         formatted,
-      ].join('\n').slice(0, 1800);
+        watermarkText,
+      ].filter(Boolean).join('\n').slice(0, 1800);
 
       traceHub?.record({
         correlationId,
         channel,
         stage: 'recall',
-        summary: `以图搜图找来源完成（${Date.now() - started}ms）：命中 ${results.length} 条 · 成功 ${enginesOk.join('/') || '无'}`,
-        meta: { hits: results.length, enginesOk, failCount: enginesFail.length },
+        summary: `以图搜图找来源完成（${Date.now() - started}ms · ${sourceMode}）：命中 ${results.length} 条 · 成功 ${enginesOk.join('/') || '无'}`,
+        meta: { hits: results.length, enginesOk, failCount: enginesFail.length, sourceMode, cropped: Boolean(croppedInput), watermark: cleanWatermark },
       });
 
-      return { ok: true, results, enginesOk, enginesFail, summary: formatted, contextText };
+      return {
+        ok: true, results, enginesOk, enginesFail, sourceMode,
+        cropped: Boolean(croppedInput), watermark: cleanWatermark,
+        summary: formatted, contextText,
+      };
     } catch (err) {
       const msg = String(err?.message || err).slice(0, 140);
       traceHub?.record({

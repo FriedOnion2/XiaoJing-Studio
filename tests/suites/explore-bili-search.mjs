@@ -13,7 +13,8 @@ import { createBudgetLedger, createLlmEngine } from "../../src/llm.mjs";
 import { createTraceHub } from "../../src/trace.mjs";
 import { evaluateGroupReadPolicy, extractImageUrlsFromOneBotMessage, findOutboundLeaks, normalizeHumanReply, splitMessageBySentences } from "../../src/guards.mjs";
 import { createXiaoJingApp } from "../../src/server.mjs";
-import { assertSafePublicUrl, createWebExplorer, findExistingDomainProfile } from "../../src/web-explore.mjs";
+import { assertSafePublicUrl, createWebExplorer, ensureDomesticNoProxy, findExistingDomainProfile } from "../../src/web-explore.mjs";
+import { isAllowedOutboundLocalImage, parseSendImageDirectives, stripSendImageDirectives } from "../../src/outbound-image.mjs";
 import { createBiliExplorer } from "../../src/bili-explore.mjs";
 import { createExploreCache } from "../../src/explore-cache.mjs";
 import { createAuthorityExplorer } from "../../src/authority-sources.mjs";
@@ -29,6 +30,7 @@ import { createVisionEngine, extractHtmlImageUrls } from "../../src/vision.mjs";
 import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from "../../src/capability-import.mjs";
 import { importMemoriesIncremental } from "../../src/memory-import.mjs";
 import { createImageSourceFinder, dataUrlToImageInput, hasImageSourceIntent } from "../../src/image-source.mjs";
+import { parseBox2d } from "../../src/image-crop.mjs";
 import { detectKnowledgeGapFallback, parseProactiveDirective, runChatWithProactiveSearch, stripProactiveDirectives } from "../../src/proactive-search.mjs";
 import { createMcpClient } from "../../src/mcp-client.mjs";
 import { bootstrapWorkspace, getOnboardingStatus } from "../../src/onboarding.mjs";
@@ -725,6 +727,203 @@ await test('proactive-search: 模型答不上来主动 [[SEARCH:]] 与盲区兜�
       assert.equal(page.mode, 'fxtwitter');
       assert.ok(page.text.includes('Project Sekai new art!'));
       assert.ok(page.images.includes('https://pbs.twimg.com/media/abc.jpg'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('find-source-crop & directive: box_2d裁剪、原图双兜底、水印补搜与FIND_SOURCE自主指令', async () => {
+    assert.deepEqual(parseBox2d([100, 120, 860, 880]), [100, 120, 860, 880]);
+    assert.equal(parseBox2d([0, 0, 1000, 1000]), null, '全图框无需裁剪');
+    assert.equal(parseBox2d([10, 10, 20, 20]), null, '过小框应忽略');
+
+    const parsedDir = parseProactiveDirective('[[FIND_SOURCE: {"box_2d":[120,80,880,920],"watermark":"@miku_art"}]]');
+    assert.equal(parsedDir?.kind, 'find_source');
+    assert.deepEqual(parsedDir?.box2d, [120, 80, 880, 920]);
+    assert.equal(parsedDir?.watermark, '@miku_art');
+    assert.equal(stripProactiveDirectives('先找找\n[[FIND_SOURCE: 原图]]'), '先找找');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-fscrop-'));
+    try {
+      const store = makeIsoStore(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const calls = [];
+      let webQueried = '';
+      const finder = createImageSourceFinder({
+        traceHub: trace,
+        webExplorer: {
+          search: async ({ query }) => {
+            webQueried = query;
+            return { ok: true, results: [{ title: '@miku_art 原帖', url: 'https://x.com/miku_art/status/1', snippet: '插画原图' }] };
+          },
+        },
+        cropImageFn: async ({ box2d }) => ({ 字节: Buffer.from('CROPPED'), 类型: 'image/png', box2d }),
+        finderFn: async (input) => {
+          const tag = Buffer.isBuffer(input?.字节) ? input.字节.toString('utf8') : String(input);
+          calls.push(tag);
+          if (tag === 'CROPPED') return { 成功: [], 失败: [], 结果: [] };
+          return { 成功: [], 失败: [], 结果: [] };
+        },
+      });
+      const fbRes = await finder.findSource({
+        dataUrl: 'data:image/png;base64,' + Buffer.from('ORIG').toString('base64'),
+        box2d: [100, 100, 800, 800],
+        watermark: '@miku_art',
+      });
+      assert.deepEqual(calls, ['CROPPED', 'ORIG'], '裁剪未命中时应自动回退原图');
+      assert.equal(fbRes.sourceMode, 'crop_fallback_original');
+      assert.equal(webQueried, '@miku_art');
+      assert.ok(fbRes.contextText.includes('x.com/miku_art/status/1'));
+
+      let sawAllowFindSource = false;
+      let turn = 0;
+      const hitFinder = createImageSourceFinder({
+        traceHub: trace,
+        cropImageFn: async ({ box2d }) => ({ 字节: Buffer.from('CROPPED_OK'), 类型: 'image/png', box2d }),
+        finderFn: async (input) => {
+          assert.equal(input.字节.toString('utf8'), 'CROPPED_OK');
+          return {
+            成功: ['SauceNAO'],
+            失败: [],
+            结果: [{ 引擎: 'SauceNAO', 相似度: '93.1%', 标题: '初音', 链接: ['https://www.pixiv.net/artworks/777'] }],
+          };
+        },
+      });
+      const chatRes = await runChatWithProactiveSearch({
+        llmEngine: {
+          chat: async () => {
+            turn += 1;
+            if (turn === 1) return { text: '[[FIND_SOURCE: {"box_2d":[120,80,860,900],"watermark":"@miku_art"}]]', model: 'mock' };
+            return { text: '查到了，是 Pixiv 777 那张图。', model: 'mock' };
+          },
+        },
+        personaEngine: {
+          buildSystemPrompt: ({ allowFindSourceDirective = false, extraContext = '' }) => {
+            if (allowFindSourceDirective) sawAllowFindSource = true;
+            return { prompt: `SYS|${extraContext}`, revision: 'r1' };
+          },
+        },
+        imageSourceFinder: hitFinder,
+        latestImages: [{ dataUrl: 'data:image/png;base64,' + Buffer.from('ORIG2').toString('base64') }],
+        messages: [{ role: 'user', content: '这图谁画的' }],
+        userText: '这图谁画的',
+      });
+      assert.equal(sawAllowFindSource, true);
+      assert.equal(chatRes.roundsUsed, 1);
+      assert.ok(chatRes.result.text.includes('Pixiv 777'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('outbound-image & qq-no-proxy: QQ图片直连绕过代理 + FIND_IMAGE检索与OneBot发图段', async () => {
+    ensureDomesticNoProxy();
+    assert.ok(String(process.env.NO_PROXY || '').includes('multimedia.nt.qq.com.cn'));
+    assert.deepEqual(parseSendImageDirectives('看这张[[SEND_IMAGE: https://a.example/1.png]]'), ['https://a.example/1.png']);
+    assert.equal(stripSendImageDirectives('看这张\n[[SEND_IMAGE: https://a.example/1.png]]'), '看这张');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-outimg-'));
+    try {
+      assert.equal(isAllowedOutboundLocalImage('C:\\Windows\\win.ini', { dataDir: tmp }), '');
+      const store = makeIsoStore(tmp);
+      store.save({ qq: { enabled: true, ownerQQ: '2000', allowedPrivates: ['2000'] } });
+      const trace = createTraceHub({ dataDir: tmp });
+      const mem = createMemoryEngine(store, trace);
+      const persona = createPersonaEngine(store);
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82]);
+      const sentPayloads = [];
+      let turn = 0;
+
+      const qq = createQqOneBotService({
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        webExplorer: {
+          search: async () => ({ ok: true, results: [{ title: '座头鲸图库', url: 'https://img.example.com/page' }] }),
+          readPage: async () => ({ title: '座头鲸图库', url: 'https://img.example.com/page', text: '正文', images: ['https://img.example.com/whale.png'] }),
+        },
+        llmEngine: {
+          chat: async () => {
+            turn += 1;
+            if (turn === 1) return { text: '[[FIND_IMAGE: 座头鲸]]', model: 'mock' };
+            return { text: '找到啦，发给你看看[[SEND_IMAGE: https://img.example.com/whale.png]]', model: 'mock' };
+          },
+        },
+        traceHub: trace,
+        lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetchImpl: async (url, opts) => {
+          const u = String(url);
+          if (u.includes('commons.wikimedia.org')) return new Response('{}', { status: 404 });
+          if (u === 'https://img.example.com/whale.png') return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+          if (u.includes('send_private_msg')) {
+            sentPayloads.push(JSON.parse(opts.body));
+            return Response.json({ status: 'ok', retcode: 0, data: { message_id: sentPayloads.length } });
+          }
+          return Response.json({ status: 'ok', retcode: 0, data: {} });
+        },
+      });
+
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'private', user_id: 2000, self_id: 9999,
+        message: [{ type: 'text', data: { text: '发张座头鲸的图看看' } }],
+      });
+      assert.equal(sentPayloads.length, 2, '应分别发送文字与图片消息段');
+      assert.equal(sentPayloads[0].message, '找到啦，发给你看看');
+      assert.equal(sentPayloads[1].message[0].type, 'image');
+      assert.ok(String(sentPayloads[1].message[0].data.file).startsWith('base64://'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('lens-ego & qq-vision-cache: Google Lens浏览器引擎接入 + QQ同图识图缓存复用', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-lensego-'));
+    try {
+      const trace = createTraceHub({ dataDir: tmp });
+      const finder = createImageSourceFinder({
+        traceHub: trace,
+        lensEgoFn: async () => ({
+          ok: true,
+          results: [{ 引擎: 'Google Lens', 相似度: '', 标题: '初音海边壁纸原帖', 详情: 'www.pixiv.net', 链接: ['https://www.pixiv.net/artworks/998877'] }],
+        }),
+        finderFn: async () => ({ 成功: ['SauceNAO'], 失败: [], 结果: [{ 引擎: 'SauceNAO', 相似度: '38%', 标题: '无关匹配', 链接: ['https://example.com/x'] }] }),
+      });
+      const res = await finder.findSource({ dataUrl: 'data:image/png;base64,' + Buffer.from('IMG').toString('base64') });
+      assert.ok(res.enginesOk.includes('Google Lens'));
+      assert.ok(res.contextText.includes('pixiv.net/artworks/998877'), '应保留 Google Lens 真实抓取结果');
+      assert.ok(res.contextText.includes('[[BROWSE:'), '应引导小鲸可点进低分/搬运页核实');
+
+      const store = makeIsoStore(tmp);
+      store.save({ qq: { enabled: true, ownerQQ: '2000', allowedPrivates: ['2000'] } });
+      const mem = createMemoryEngine(store, trace);
+      const persona = createPersonaEngine(store);
+      let visCalls = 0;
+      let gotBox = null;
+      const qq = createQqOneBotService({
+        configStore: store,
+        personaEngine: persona,
+        memoryEngine: mem,
+        visionEngine: {
+          describeImages: async () => {
+            visCalls += 1;
+            return { ok: true, model: 'mock-vis', count: 1, description: '这是一张手机桌面截图，壁纸主体区域约 [120, 40, 820, 960]。' };
+          },
+        },
+        imageSourceFinder: {
+          findSource: async (opts) => {
+            gotBox = opts.box2d || null;
+            return { ok: true, results: [], contextText: '【找图结果】未命中' };
+          },
+        },
+        llmEngine: { chat: async () => ({ text: '看过了', model: 'mock' }) },
+        traceHub: trace,
+        fetchImpl: async () => Response.json({ status: 'ok', retcode: 0, data: {} }),
+      });
+
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'private', user_id: 2000, self_id: 9999,
+        message: [{ type: 'image', data: { url: 'https://img.example.com/screen.png' } }],
+      });
+      await qq.handleOneBotEvent({
+        post_type: 'message', message_type: 'private', user_id: 2000, self_id: 9999,
+        message: [{ type: 'text', data: { text: '帮我找出处' } }],
+      });
+      assert.equal(visCalls, 1, '5分钟内同图追问出处应复用识图缓存，不再重跑识图');
+      assert.equal(String(gotBox).replace(/\s+/g, ''), '120,40,820,960');
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 

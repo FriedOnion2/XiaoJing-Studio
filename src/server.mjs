@@ -22,7 +22,7 @@ import { createBudgetLedger, createLlmEngine } from './llm.mjs';
 import { createQqOneBotService, probeTcpPort } from './qq-onebot.mjs';
 import { createAutonomousLoop } from './autonomous.mjs';
 import { createTtsClient } from './tts.mjs';
-import { createWebExplorer } from './web-explore.mjs';
+import { createWebExplorer, ensureDomesticNoProxy } from './web-explore.mjs';
 import { createBiliExplorer } from './bili-explore.mjs';
 import { createExploreCache } from './explore-cache.mjs';
 import { createAuthorityExplorer } from './authority-sources.mjs';
@@ -83,6 +83,7 @@ export function createXiaoJingApp({
   lookupImpl = undefined,
   renderImpl = undefined,
 } = {}) {
+  ensureDomesticNoProxy();
   const configStore = createConfigStore({ dataDir });
   const traceHub = createTraceHub({ dataDir });
   const personaEngine = createPersonaEngine(configStore);
@@ -140,11 +141,11 @@ export function createXiaoJingApp({
     visionEngine,
     traceHub,
   });
-  const imageSourceFinder = createImageSourceFinder({ traceHub });
+  const imageSourceFinder = createImageSourceFinder({ traceHub, webExplorer, fetchImpl });
   const mcpClient = createMcpClient({ configStore, traceHub, fetchImpl, ...(spawnImpl ? { spawnImpl } : {}) });
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
-    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, interestLoop, humanVerify, fetchImpl, WebSocketImpl,
+    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, interestLoop, humanVerify, fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,

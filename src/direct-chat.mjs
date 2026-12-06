@@ -5,6 +5,7 @@ import { normalizeHumanReply } from './guards.mjs';
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
+import { prepareOutboundImages } from './outbound-image.mjs';
 
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
@@ -53,7 +54,7 @@ export function createDirectChatService({
     if (images.length > 0 && cfg.vision?.enabled !== false && cfg.vision?.enableInDirect !== false) {
       const vis = await visionEngine.describeImages({
         dataUrls: images,
-        prompt: '老爹刚在独立舱里发了这些图片给你看。请客观简洁地描述图里的画面主体、文字内容、表情梗或细节（240字内，纯文本）。',
+        prompt: '老爹刚在独立舱里发了这些图片给你看。请客观简洁地描述图里的画面主体、文字内容、表情梗或细节；若图中有明显画师水印/@ID或截图需裁切的主体区域（可附0~1000坐标 [ymin,xmin,ymax,xmax]），也顺手简明标出（260字内，纯文本）。',
         channel: 'direct',
         correlationId: corrId,
       });
@@ -62,10 +63,11 @@ export function createDirectChatService({
         visionInfo = { model: vis.model, count: vis.count };
       }
     }
+    const activeDataUrl = images[0] || ((Date.now() - lastDirectImages.at) <= 15 * 60 * 1000 ? lastDirectImages.urls[0] : '');
+    const latestImages = activeDataUrl ? [{ dataUrl: activeDataUrl }] : [];
     if (hasImageSourceIntent(userText)) {
-      const targetDataUrl = images[0] || ((Date.now() - lastDirectImages.at) <= 15 * 60 * 1000 ? lastDirectImages.urls[0] : '');
-      if (targetDataUrl) {
-        const srcRes = await imageSourceFinder.findSource({ dataUrl: targetDataUrl, channel: 'direct', correlationId: corrId });
+      if (activeDataUrl) {
+        const srcRes = await imageSourceFinder.findSource({ dataUrl: activeDataUrl, channel: 'direct', correlationId: corrId });
         if (srcRes?.contextText) directSourceContext = srcRes.contextText;
       } else {
         directSourceContext = '【老爹想找图片来源，但当前消息及最近15分钟对话里没有图片。请提示老爹附上图片再来找。】';
@@ -132,6 +134,8 @@ export function createDirectChatService({
         biliExplorer,
         egoExplorer,
         visionEngine,
+        imageSourceFinder,
+        latestImages,
         mcpClient,
         traceHub,
         channel: 'direct',
@@ -156,8 +160,9 @@ export function createDirectChatService({
         }),
       });
       const result = chatOut.result;
-
-      const cleanReply = normalizeHumanReply(result.text) || result.text;
+      const imgOut = await prepareOutboundImages(result.text, { dataDir });
+      const cleanReply = normalizeHumanReply(imgOut.cleanText) || imgOut.cleanText || (imgOut.images.length ? `[发送了 ${imgOut.images.length} 张图片]` : '');
+      const outImages = imgOut.images.map((im) => ({ dataUrl: im.dataUrl, name: im.fileName, mime: im.mime }));
       const nowIso = new Date().toISOString();
       if (directHistoryEpoch === turnHistoryEpoch) {
         const latestHistory = readDirectHistory();
@@ -166,6 +171,7 @@ export function createDirectChatService({
           id: `a-${Date.now()}`,
           role: 'assistant',
           content: cleanReply,
+          ...(outImages.length ? { images: outImages } : {}),
           at: nowIso,
           model: result.model,
           requestId: result.requestId,
@@ -188,6 +194,7 @@ export function createDirectChatService({
 
       emit('done', {
         text: cleanReply,
+        images: outImages,
         reasoning: result.reasoning || '',
         model: result.model,
         providerName: result.providerName,

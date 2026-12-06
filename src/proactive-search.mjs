@@ -6,9 +6,12 @@
  *   2. 盲区兜底（非流式通道如 QQ）：若模型忘记发指令而直接说“不知道/查不到/没法上网”，自动反查一次并补答。
  */
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
+import { parseBox2d } from './image-crop.mjs';
+import { searchPublicImages } from './outbound-image.mjs';
 
-const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE)\s*[:：]\s*([^\]]+?)\s*\]\]/gi;
-const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE)\s*[:：][^\]]*(?:\]\]|\]?$)/gi;
+const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
+const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_IMAGE)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
 
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
@@ -19,6 +22,28 @@ export function resolveProactiveSearchLimits(cfg = {}) {
   const maxDirectivesPerRound = Math.max(1, Math.min(8, Number(source.maxDirectivesPerRound) || 4));
   const maxTotalLookups = Math.max(maxRounds, Math.min(48, Number(source.maxTotalLookups) || 24));
   return { maxRounds, maxDirectivesPerRound, maxTotalLookups };
+}
+
+function parseFindSourcePayload(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /^(?:原图|full|latest|auto)$/i.test(s)) return { box2d: null, watermark: '' };
+  if (s.startsWith('{')) {
+    try {
+      const j = JSON.parse(s);
+      if (j && typeof j === 'object') {
+        return {
+          box2d: parseBox2d(j.box_2d || j.box2d || j.box),
+          watermark: String(j.watermark || j.wm || '').trim().slice(0, 80),
+        };
+      }
+    } catch {}
+  }
+  const boxMatch = /(?:box(?:_?2d)?\s*[=:]\s*|^\s*)(\[?\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\]?)/i.exec(s);
+  const wmMatch = /(?:watermark|wm)\s*[=:]\s*(.+)$/i.exec(s) || /\|\s*(.+)$/.exec(s);
+  const box2d = boxMatch ? parseBox2d(boxMatch[1]) : null;
+  let watermark = wmMatch ? wmMatch[1].trim() : '';
+  if (!box2d && !wmMatch) watermark = s;
+  return { box2d, watermark: watermark.replace(/^["']|["']$/g, '').slice(0, 80) };
 }
 
 export function parseProactiveDirectives(text, maxCount = 2) {
@@ -50,11 +75,15 @@ export function parseProactiveDirectives(text, maxCount = 2) {
         }
       }
       item = { kind: 'mcp_tool', serverId: mm[1], toolName: mm[2], args };
+    } else if (kindRaw === 'FIND_IMAGE') {
+      item = { kind: 'find_image', query: payload };
+    } else if (kindRaw === 'FIND_SOURCE') {
+      item = { kind: 'find_source', ...parseFindSourcePayload(rawPayload) };
     } else if (kindRaw === 'RECALL_ARCHIVE') item = { kind: 'archive_search', query: payload };
     else if ((kindRaw === 'BROWSE' || kindRaw === 'EGO') && /^https?:\/\//i.test(payload)) item = { kind: 'browser_browse', url: payload };
     else if (kindRaw === 'READ_URL' && /^https?:\/\//i.test(payload)) item = { kind: 'web_url', url: payload };
     else item = { kind: 'web_search', query: payload };
-    const key = `${item.kind}:${item.serverId ? `${item.serverId}.${item.toolName}:${JSON.stringify(item.args)}` : (item.query || item.keyword || item.bvid || item.url)}`;
+    const key = directiveKey(item);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(item);
@@ -94,6 +123,8 @@ export async function executeProactiveLookup({
   biliExplorer = null,
   egoExplorer = null,
   visionEngine = null,
+  imageSourceFinder = null,
+  latestImages = [],
   mcpClient = null,
   memoryVault = null,
   allowArchive = false,
@@ -105,6 +136,39 @@ export async function executeProactiveLookup({
   correlationId = '',
 }) {
   if (!directive) return { text: '', info: null };
+  if (directive.kind === 'find_image') {
+    const res = await searchPublicImages(directive.query, { webExplorer, biliExplorer });
+    traceHub?.record({
+      correlationId,
+      channel,
+      stage: 'recall',
+      summary: `小鲸主动搜图（${directive.query.slice(0, 24)}）：找到 ${res.images.length} 张候选图`,
+    });
+    if (!res.images.length) {
+      return { text: `【公开配图检索结果为空】未搜到「${directive.query}」可直接发送的清晰公开图片，请换更具体的英文/中文关键词再搜，或如实说明没找到合适图片。`, info: { engine: 'find_image', count: 0 } };
+    }
+    const lines = res.images.map((im, i) => `${i + 1}. [${im.source}] ${im.title || '图片'}\n   可发图地址：${im.url}`);
+    return {
+      text: `【公开配图候选（如需直接发图给对方，请从下方挑选真实地址输出 [[SEND_IMAGE: 地址]]）】\n${lines.join('\n')}`,
+      info: { engine: 'find_image', count: res.images.length },
+    };
+  }
+  if (directive.kind === 'find_source') {
+    if (!imageSourceFinder || !Array.isArray(latestImages) || !latestImages.length) {
+      return { text: '【以图搜图未执行：当前对话近期没有可用图片，请请对方附上或引用图片后再查。】', info: { engine: 'find_source_missing', count: 0 } };
+    }
+    const res = await imageSourceFinder.findSource({
+      ...latestImages[0],
+      box2d: directive.box2d || null,
+      watermark: directive.watermark || '',
+      channel,
+      correlationId,
+    });
+    return {
+      text: res?.contextText || '【以图搜图未返回有效结果】',
+      info: { engine: `find_source:${res?.sourceMode || 'original'}`, count: res?.results?.length || 0 },
+    };
+  }
   if (directive.kind === 'archive_search') {
     if (!allowArchive || !memoryVault || channel === 'qq_group') return { text: '', info: null };
     const { text, count } = await memoryVault.searchArchive({ query: directive.query });
@@ -199,7 +263,7 @@ function createStreamDirectiveGuard(onDelta) {
       holding = start >= 0;
     },
     flushIfUnreleased() {
-      const safe = buffered.replace(DIRECTIVE_STRIP_RE, '');
+      const safe = buffered.replace(STREAM_DIRECTIVE_STRIP_RE, '');
       if (safe) onDelta?.(safe);
       buffered = '';
     },
@@ -212,6 +276,9 @@ function directiveKey(d) {
   }
   if (d.kind === 'bili_video') {
     return `${d.kind}:${String(d.bvid || '').trim()}`;
+  }
+  if (d.kind === 'find_source') {
+    return `${d.kind}:${d.box2d ? d.box2d.join(',') : 'full'}:${String(d.watermark || '').trim().toLowerCase()}`;
   }
   return `${d.kind}:${String(d.query || d.keyword || d.url || '').trim().toLowerCase()}`;
 }
@@ -236,6 +303,8 @@ export async function runChatWithProactiveSearch({
   biliExplorer = null,
   egoExplorer = null,
   visionEngine = null,
+  imageSourceFinder = null,
+  latestImages = [],
   mcpClient = null,
   memoryVault = null,
   allowArchive = false,
@@ -267,7 +336,8 @@ export async function runChatWithProactiveSearch({
   const mcpEnabled = Boolean(mcpClient && (allowMcp == null ? !isGroupCtx : allowMcp));
   const mcpOwner = !isGroupCtx && (allowMcp == null ? true : Boolean(allowMcp));
   const mcpToolsText = mcpEnabled ? (mcpClient.buildMcpPromptSection?.({ isGroup: isGroupCtx, isOwner: mcpOwner }) || '') : '';
-  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled || browserEnabled || mcpToolsText));
+  const findSourceEnabled = Boolean(imageSourceFinder && Array.isArray(latestImages) && latestImages.length > 0);
+  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled || browserEnabled || mcpToolsText || findSourceEnabled));
   const limits = resolveProactiveSearchLimits({ maxRounds, maxDirectivesPerRound, maxTotalLookups });
   const { maxRounds: roundLimit, maxDirectivesPerRound: perRoundLimit, maxTotalLookups: totalLookupLimit } = limits;
   const evidenceBlocks = [];
@@ -290,6 +360,7 @@ export async function runChatWithProactiveSearch({
       queryText: queryText || userText,
       allowArchiveDirective: archiveEnabled,
       allowBrowserDirective: browserEnabled,
+      allowFindSourceDirective: findSourceEnabled,
       mcpToolsText,
     });
     const canAskMore = canDirectiveProbe && roundsUsed < roundLimit && allDirectives.length < totalLookupLimit;
@@ -315,6 +386,7 @@ export async function runChatWithProactiveSearch({
     if (!archiveEnabled) directives = directives.filter((d) => d.kind !== 'archive_search');
     if (!browserEnabled) directives = directives.filter((d) => d.kind !== 'browser_browse');
     if (!mcpEnabled) directives = directives.filter((d) => d.kind !== 'mcp_tool');
+    if (!findSourceEnabled) directives = directives.filter((d) => d.kind !== 'find_source');
     const remainingLookups = Math.max(0, totalLookupLimit - allDirectives.length);
     const fresh = directives.filter((d) => !seenKeys.has(directiveKey(d))).slice(0, remainingLookups);
     if (!fresh.length) {
@@ -366,6 +438,8 @@ export async function runChatWithProactiveSearch({
       biliExplorer,
       egoExplorer,
       visionEngine,
+      imageSourceFinder,
+      latestImages,
       mcpClient,
       traceHub,
       channel: isGroupCtx ? 'qq_group' : channel,

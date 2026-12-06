@@ -18,6 +18,32 @@ export { extractHtmlImageUrls, readResponseBytesLimited } from './http-utils.mjs
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const DOMESTIC_NO_PROXY_HOSTS = [
+  'localhost', '127.0.0.1', '::1',
+  'multimedia.nt.qq.com.cn', '.qq.com', '.qpic.cn', '.gtimg.cn',
+  '.bilibili.com', '.hdslb.com', '.bilivideo.com',
+];
+
+export function ensureDomesticNoProxy() {
+  const cur = String(process.env.NO_PROXY || process.env.no_proxy || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const seen = new Set(cur.map((s) => s.toLowerCase()));
+  let changed = false;
+  for (const h of DOMESTIC_NO_PROXY_HOSTS) {
+    if (!seen.has(h.toLowerCase())) {
+      cur.push(h);
+      seen.add(h.toLowerCase());
+      changed = true;
+    }
+  }
+  if (changed) {
+    const val = cur.join(',');
+    process.env.NO_PROXY = val;
+    process.env.no_proxy = val;
+  }
+}
 
 export function decodeHtmlText(input) {
   return String(input ?? '')
