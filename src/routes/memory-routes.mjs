@@ -78,7 +78,18 @@ export function createMemoryRoutes({
     }],
     ['POST /api/memory/rebuild-vectors', async (req, res) => {
       const body = await readJsonBody(req);
-      const result = await memoryEngine.backfillVectors(Number(body.limit) || 40, { forceRebuild: Boolean(body.forceRebuild) });
+      const result = await memoryEngine.backfillVectors(Number(body.limit) || 40, {
+        forceRebuild: Boolean(body.forceRebuild),
+        purgeMismatch: Boolean(body.purgeMismatch),
+      });
+      sendJson(res, 200, { ok: true, result, stats: memoryEngine.stats() });
+    }],
+    ['POST /api/memory/clear-vectors', async (req, res) => {
+      const body = await readJsonBody(req);
+      const result = memoryEngine.purgeMismatchedVectors({
+        targetModel: body.targetModel || '',
+        targetDimensions: Number(body.targetDimensions || 0),
+      });
       sendJson(res, 200, { ok: true, result, stats: memoryEngine.stats() });
     }],
   ];

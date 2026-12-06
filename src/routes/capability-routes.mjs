@@ -19,6 +19,7 @@ export function createCapabilityRoutes({
           protocol: p.protocol || 'openai-chat',
           baseURL: p.baseURL || '',
           model: p.model || '',
+          ...(p.dimensions != null ? { dimensions: Number(p.dimensions || 0) } : {}),
           hasKey: Boolean(secrets.roles?.[role]?.configured || resolved.apiKey),
           maskedKey: secrets.roles?.[role]?.masked || '',
         };
@@ -55,6 +56,12 @@ export function createCapabilityRoutes({
       const body = await readJsonBody(req);
       const out = bootstrapWorkspace(configStore, body);
       traceHub.record({ channel: 'system', stage: 'info', summary: `完成新手引导初始化（创建 ${out.createdFiles.length} 个基础文件）` });
+      sendJson(res, 200, out);
+    }],
+    ['POST /api/onboarding/quick-setup', async (req, res) => {
+      const body = await readJsonBody(req);
+      const out = bootstrapWorkspace(configStore, body);
+      traceHub.record({ channel: 'system', stage: 'info', summary: '完成云端极简开箱引导配置' });
       sendJson(res, 200, out);
     }],
     ['GET /api/mcp/servers', async (_req, res) => {

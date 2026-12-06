@@ -7,6 +7,7 @@ import { createMemoryLifecycle } from "../../src/memory-lifecycle.mjs";
 import { createMemoryVaultBridge } from "../../src/memory-vault.mjs";
 import { createQqOneBotService } from "../../src/qq-onebot.mjs";
 import path from "node:path";
+import { createConfigStore, createDefaultConfig } from "../../src/config.mjs";
 import { createPersonaEngine, selectPersonaByBudget } from "../../src/persona.mjs";
 import { createMemoryEngine } from "../../src/memory.mjs";
 import { createBudgetLedger, createLlmEngine } from "../../src/llm.mjs";
@@ -160,10 +161,17 @@ await test('config & llm: 密钥脱敏、单一真相源每日额度闸、上游
 await test('agy-cli: 默认通道为 gemini-4-hydrogen-low，支持流式输出与 agy models 探测', async () => {
   const tmp = makeTempDir();
   try {
-    const cfgStore = testConfig(tmp);
+    const defWithAgy = createDefaultConfig(tmp, { hasAgy: true });
+    assert.equal(defWithAgy.llm.activeProviderId, 'antigravity-hydrogen-low');
+    assert.equal(defWithAgy.llm.providers[0].model, 'gemini-4-hydrogen-low');
+    const defNoAgy = createDefaultConfig(tmp, { hasAgy: false });
+    assert.equal(defNoAgy.llm.activeProviderId, 'default-openai');
+    assert.equal(defNoAgy.thinking.mode, 'inherit');
+    assert.equal(defNoAgy.tts.mode, 'browser');
+
+    const cfgStore = testConfig(tmp, { llm: { activeProviderId: 'antigravity-hydrogen-low' } });
     const cfg = cfgStore.load();
     assert.equal(cfg.llm.activeProviderId, 'antigravity-hydrogen-low');
-    assert.equal(cfg.llm.providers[0].model, 'gemini-4-hydrogen-low');
 
     const traceHub = createTraceHub({ dataDir: tmp });
     const ledger = createBudgetLedger(cfgStore);

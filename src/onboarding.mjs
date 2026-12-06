@@ -9,6 +9,16 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveAgyBinary } from './agy-cli.mjs';
 import { atomicWriteFile, createConfigStore } from './config.mjs';
+import { joinEndpoint } from './api-adapters.mjs';
+
+export const CLOUD_LLM_PRESETS = [
+  { id: 'deepseek', name: 'DeepSeek', protocol: 'openai-chat', baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat', supportsVision: false, needsKey: true },
+  { id: 'dashscope', name: '通义千问 DashScope', protocol: 'openai-chat', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', supportsVision: false, needsKey: true },
+  { id: 'openrouter', name: 'OpenRouter', protocol: 'openai-chat', baseURL: 'https://openrouter.ai/api/v1', model: 'google/gemini-2.5-flash', supportsVision: true, needsKey: true },
+  { id: 'gemini', name: 'Google Gemini', protocol: 'gemini-native', baseURL: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash', supportsVision: true, needsKey: true },
+  { id: 'anthropic', name: 'Anthropic Claude', protocol: 'anthropic', baseURL: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-5', supportsVision: true, needsKey: true },
+  { id: 'ollama', name: '本地 Ollama', protocol: 'openai-chat', baseURL: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b', supportsVision: false, needsKey: false },
+];
 
 export function buildStarterIdentity({ roleName = '小鲸', ownerTitle = '主人' } = {}) {
   const r = String(roleName || '小鲸').trim();
@@ -46,9 +56,10 @@ export function getOnboardingStatus(configStore) {
   const secrets = configStore.getMaskedSecretsSummary(cfg);
   const providers = cfg.llm?.providers || [];
   const active = providers.find((p) => p.id === cfg.llm?.activeProviderId) || providers[0];
+  const hasAgy = Boolean(resolveAgyBinary(active?.cliPath || '').found);
   let modelReady = false;
   if (active?.transport === 'agy-cli') {
-    modelReady = Boolean(resolveAgyBinary(active.cliPath || '').found);
+    modelReady = hasAgy;
   } else if (active) {
     modelReady = Boolean(secrets.providers?.[active.id]?.configured)
       || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(String(active.baseURL || ''));
@@ -59,6 +70,10 @@ export function getOnboardingStatus(configStore) {
     identityReady,
     identityTooShort,
     modelReady,
+    hasAgy,
+    activeProviderId: active?.id || '',
+    activeTransport: active?.transport || '',
+    cloudPresets: CLOUD_LLM_PRESETS,
     qqConfigured: Boolean(cfg.qq?.ownerQQ || cfg.qq?.enabled),
     identityPath: idPath,
     onebotAdapters: [
@@ -69,6 +84,29 @@ export function getOnboardingStatus(configStore) {
   };
 }
 
+export async function probeLocalEmbeddingOnFirstBoot(configStore, { fetchImpl = globalThis.fetch, timeoutMs = 500 } = {}) {
+  const cfg = configStore.load();
+  const emb = cfg.memory?.embedding || {};
+  if (emb.mode === 'external' || emb.mode === 'keyword' || cfg.memory?.bgeEnabled === false) {
+    return { probed: false, bgeOnline: false, mode: emb.mode || 'keyword' };
+  }
+  const base = String(cfg.memory?.bgeBaseUrl || 'http://127.0.0.1:8098').replace(/\/+$/, '');
+  let online = false;
+  try {
+    const res = await fetchImpl(joinEndpoint(base, '/models', { ensureVersionPrefix: true }), { signal: AbortSignal.timeout(timeoutMs) });
+    online = Boolean(res?.ok);
+  } catch {
+    online = false;
+  }
+  if (!online) {
+    configStore.save({ memory: { bgeEnabled: false, embedding: { mode: 'keyword', enabled: false } } });
+    configStore.clearFirstBootFlag?.();
+    return { probed: true, bgeOnline: false, mode: 'keyword' };
+  }
+  configStore.clearFirstBootFlag?.();
+  return { probed: true, bgeOnline: true, mode: 'bge-local' };
+}
+
 export function bootstrapWorkspace(configStore, {
   roleName = '小鲸',
   ownerTitle = '主人',
@@ -76,6 +114,7 @@ export function bootstrapWorkspace(configStore, {
   httpUrl = '',
   ownerQQ = '',
   overwrite = false,
+  provider = null,
 } = {}) {
   const cfg = configStore.load();
   const coreDir = cfg.paths?.coreDir || path.join(path.dirname(configStore.dataDir), 'workspace', 'core');
@@ -112,12 +151,44 @@ export function bootstrapWorkspace(configStore, {
       ...(ownerQQ ? { ownerQQ: String(ownerQQ).trim() } : {}),
     };
   }
+  if (provider && typeof provider === 'object') {
+    const preset = CLOUD_LLM_PRESETS.find((x) => x.id === provider.presetId) || null;
+    const protocol = String(provider.protocol || preset?.protocol || 'openai-chat').trim();
+    const baseURL = String(provider.baseURL || preset?.baseURL || '').trim();
+    const model = String(provider.model || preset?.model || '').trim();
+    const name = String(provider.name || preset?.name || '云端模型接口').trim();
+    const supportsVision = Boolean(provider.supportsVision ?? preset?.supportsVision);
+    if (baseURL && model) {
+      const targetId = provider.presetId === 'ollama' ? 'local-ollama' : (String(provider.id || '').trim() || 'default-openai');
+      const list = [...(cfg.llm?.providers || [])];
+      const nextEntry = {
+        id: targetId,
+        name,
+        transport: protocol === 'openai-chat' ? 'openai' : protocol,
+        protocol,
+        baseURL,
+        model,
+        apiKeyEnv: targetId === 'default-openai' ? 'XIAOJING_API_KEY' : '',
+        supportsVision,
+        inputPricePer1MCNY: 0,
+        outputPricePer1MCNY: 0,
+      };
+      const idx = list.findIndex((p) => p.id === targetId);
+      if (idx >= 0) list[idx] = { ...list[idx], ...nextEntry };
+      else list.push(nextEntry);
+      patch.llm = { activeProviderId: targetId, providers: list };
+      const apiKey = String(provider.apiKey || '').trim();
+      if (apiKey) configStore.setSecret(`provider:${targetId}`, apiKey);
+    }
+  }
   const saved = configStore.save(patch);
   return { ok: true, createdFiles, config: saved, onboarding: getOnboardingStatus(configStore) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const store = createConfigStore();
+  const isFirst = store.isFirstBootConfig?.();
+  if (isFirst) await probeLocalEmbeddingOnFirstBoot(store);
   const before = getOnboardingStatus(store);
   const res = bootstrapWorkspace(store, {
     roleName: store.load().persona?.roleName || '小鲸',

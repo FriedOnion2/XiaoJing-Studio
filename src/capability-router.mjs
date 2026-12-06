@@ -121,6 +121,9 @@ export function resolveRoleTarget(configStore, role = 'chat', { overrideProvider
     const v = cfg.vision || {};
     const isFb = role === 'vision_fallback';
     const mode = isFb ? (v.fallbackMode || 'agy-cli') : (v.mode || 'agy-cli');
+    if (mode === 'inherit') {
+      return { ...resolveChatDefault(configStore, cfg), mode: 'inherit' };
+    }
     if (mode === 'external') {
       const slot = isFb ? { baseURL: v.fallbackBaseURL, protocol: v.fallbackProtocol, model: v.fallbackModel, apiKeyEnv: v.fallbackApiKeyEnv, timeoutMs: v.timeoutMs, maxTokens: v.maxTokens } : v;
       if (slot.baseURL && slot.model) {
@@ -143,6 +146,17 @@ export function resolveRoleTarget(configStore, role = 'chat', { overrideProvider
 
   if (role === 'memory_embed') {
     const emb = cfg.memory?.embedding || {};
+    if (emb.mode === 'keyword') {
+      return {
+        mode: 'keyword',
+        enabled: false,
+        baseURL: String(emb.baseURL || '').trim(),
+        model: String(emb.model || '').trim(),
+        dimensions: Number(emb.dimensions || 0),
+        timeoutMs: 3500,
+        apiKey: '',
+      };
+    }
     if (emb.mode === 'external' && emb.baseURL) {
       return {
         mode: 'external',

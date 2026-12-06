@@ -205,7 +205,7 @@ namespace XiaoJingStudio
         {
             try
             {
-                _splash.Text = "正在拉起内置 QQ 协议端与小鲸本地服务…";
+                _splash.Text = "正在启动小鲸独立舱本地服务…";
                 bool ok = await Task.Run(() =>
                 {
                     EnsureSnowLumaRunning();
@@ -302,7 +302,7 @@ namespace XiaoJingStudio
             string node = FindNodeExe();
             if (string.IsNullOrEmpty(node))
             {
-                MessageBox.Show("未找到 Node.js（已查找 F:\\SnowLuma\\node.exe）。", "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("未找到 Node.js（≥ 22.13）。请先安装 Node.js 24+ (https://nodejs.org) 并确认 PATH 中包含 node.exe。", "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
             string entry = Path.Combine(_appDir, "src", "server.mjs");

@@ -2,6 +2,7 @@
  * 外部 API 多协议适配器（零第三方依赖：OpenAI 兼容 / Google Gemini 原生 / Anthropic）。
  */
 import { redactSensitiveText } from './trace.mjs';
+import { readResponseBytesLimited } from './http-utils.mjs';
 export async function readSseFrames(res, { maxFrameBytes = 1024 * 1024, onFrame } = {}) {
   const reader = res?.body?.getReader?.();
   if (!reader) return;
@@ -52,7 +53,7 @@ export function joinEndpoint(baseURL, suffix, { ensureVersionPrefix = false } = 
   const clean = String(baseURL || '').trim().replace(/\/+$/, '');
   const s = suffix.startsWith('/') ? suffix : `/${suffix}`;
   if (!clean) return s;
-  if (ensureVersionPrefix && !/\/v\d+(?:alpha|beta)?$/i.test(clean)) return `${clean}/v1${s}`;
+  if (ensureVersionPrefix && !/\/v\d+(?:alpha|beta)?(?:\/|$)/i.test(clean)) return `${clean}/v1${s}`;
   return `${clean}${s}`;
 }
 
@@ -385,4 +386,28 @@ export async function callEmbeddingAdapter({
   const vectors = list.map((d) => (Array.isArray(d?.embedding) ? d.embedding : null));
   const dims = vectors[0]?.length || 0;
   return { vectors, model: String(body?.model || model), dimensions: dims };
+}
+
+export async function callSpeechAdapter({
+  baseURL, apiKey = '', model = 'tts-1', voice = 'alloy', input = '', format = 'mp3', timeoutMs = 45000, fetchImpl = globalThis.fetch,
+}) {
+  const url = joinEndpoint(baseURL, '/audio/speech', { ensureVersionPrefix: true });
+  const headers = { 'content-type': 'application/json' };
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  const res = await fetchImpl(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ model, input, voice, response_format: format }),
+    signal: AbortSignal.timeout(Math.max(2000, Number(timeoutMs) || 45000)),
+  });
+  if (!res.ok) {
+    const diag = extractErrorDiagnostics(res.status, res.headers, await res.text().catch(() => ''));
+    const err = new Error(`云端 TTS 请求失败 HTTP ${diag.httpStatus}：${diag.errorMessage}`);
+    err.diagnostics = diag;
+    throw err;
+  }
+  const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+  const buf = await readResponseBytesLimited(res, 16 * 1024 * 1024);
+  const ext = ct.includes('wav') || format === 'wav' ? '.wav' : '.mp3';
+  return { buf, ext, contentType: ext === '.wav' ? 'audio/wav' : 'audio/mpeg' };
 }

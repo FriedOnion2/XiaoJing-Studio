@@ -83,26 +83,48 @@ export function createCoreRoutes({
       },
       {
         key: 'bge',
-        title: bge.mode === 'external' ? '外部向量 Embedding API' : '本机 BGE-M3 语义召回 (127.0.0.1:8098)',
-        independent: bge.ok,
-        detail: bge.ok ? `在线 · ${bge.model}` : '未在线（自动降级为本地词项检索，不影响运行）',
+        optional: true,
+        title: bge.mode === 'external' ? '外部向量 Embedding API' : '语义向量检索 (可选扩展)',
+        independent: Boolean(bge.ok),
+        detail: bge.ok ? `在线 · ${bge.model}` : '关键词检索模式（已就绪 · 可选接云端 Embedding 开启语义召回）',
       },
       {
         key: 'tts',
-        title: '本机语音合成 voxd (127.0.0.1:8765)',
-        independent: tts.ok,
-        detail: tts.ok ? '在线 · 可播放语音回复' : '未在线（文字对话不受影响）',
+        optional: true,
+        title: tts.mode === 'browser' ? '语音朗读 (浏览器原生 speechSynthesis)' : tts.mode === 'openai-speech' ? '云端语音合成 (/v1/audio/speech)' : '本机语音合成 voxd (可选扩展)',
+        independent: Boolean(tts.ok),
+        detail: tts.mode === 'browser'
+          ? '已就绪 · 零本地算力门槛即可让立绘开口说话'
+          : tts.ok
+            ? `在线 · ${tts.model || '可播放语音回复'}`
+            : '未启用（可选切至浏览器原生朗读或云端 TTS）',
+      },
+      {
+        key: 'qq',
+        optional: true,
+        title: 'QQ OneBot 通道 (可选扩展)',
+        independent: Boolean(cfg.qq?.enabled),
+        detail: cfg.qq?.enabled ? '已配置并启用 OneBot 直连' : '未启用（可选接 NapCat / LLOneBot / Lagrange）',
+      },
+      {
+        key: 'ego',
+        optional: true,
+        title: 'Ego / 桌面无头浏览器深读 (可选扩展)',
+        independent: Boolean(webExplorer.hasEgoBrowser() || webExplorer.hasHeadlessBrowser()),
+        detail: webExplorer.hasEgoBrowser() ? 'Ego Lite 已就绪' : webExplorer.hasHeadlessBrowser() ? 'Chrome/Edge 无头渲染已就绪' : '未安装（普通联网搜索与权威源不受影响）',
       },
       {
         key: 'dsh_coexist',
+        optional: true,
         title: '当前本机旧 DSH / SurfCore 状态',
         independent: !dshPort43129 && !surfcorePort3100,
         detail: `DSH(43129): ${dshPort43129 ? '运行中' : '未运行'} · SurfCore(3100): ${surfcorePort3100 ? '运行中' : '未运行'}`,
       },
     ];
+    const coreItems = items.filter((i) => !i.optional && i.key !== 'dsh_coexist');
     return {
-      detachedScore: items.filter((i) => i.key !== 'dsh_coexist' && i.independent).length,
-      totalCore: items.length - 1,
+      detachedScore: coreItems.filter((i) => i.independent).length,
+      totalCore: coreItems.length,
       items,
       dshPort43129,
       surfcorePort3100,
@@ -146,6 +168,7 @@ export function createCoreRoutes({
     ['POST /api/config', async (req, res) => {
       const body = await readJsonBody(req);
       const updated = configStore.save(body);
+      probeCache = { at: 0, data: null, pending: null };
       if (body.autonomous && typeof body.autonomous === 'object') {
         if (updated.autonomous?.enabled) {
           autonomousLoop.stop();
@@ -160,6 +183,7 @@ export function createCoreRoutes({
     ['POST /api/secrets', async (req, res) => {
       const body = await readJsonBody(req);
       const result = configStore.setSecret(body.key, body.value);
+      probeCache = { at: 0, data: null, pending: null };
       traceHub.record({ channel: 'system', stage: 'info', summary: `凭据已更新：${result.key}（${result.configured ? result.masked : '已清除'}）` });
       sendJson(res, 200, { ok: true, result, secrets: configStore.getMaskedSecretsSummary() });
     }],

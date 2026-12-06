@@ -301,11 +301,21 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     }
   }
 
-  async function probeBge() {
+  let bgeNegCache = { key: '', at: 0, result: null };
+  const BGE_NEG_TTL_MS = 30_000;
+
+  async function probeBge({ force = false } = {}) {
     const emb = resolveRoleTarget(configStore, 'memory_embed');
     const base = String(emb.baseURL || 'http://127.0.0.1:8098').replace(/\/+$/, '');
-    if (!emb.enabled) return { ok: false, disabled: true, mode: emb.mode, baseUrl: base };
+    if (emb.mode === 'keyword') {
+      return { ok: false, keywordOnly: true, mode: 'keyword', model: '', baseUrl: '', message: '关键词检索模式（已就绪 · 可选接云端 Embedding 开启语义召回）' };
+    }
+    if (!emb.enabled) return { ok: false, disabled: true, mode: emb.mode, baseUrl: base, message: '关键词检索模式（已就绪 · 可选接云端 Embedding 开启语义召回）' };
     if (emb.mode === 'external' && !base) return { ok: false, mode: 'external', error: '未配置外部 Embedding Base URL', baseUrl: '' };
+    const cacheKey = `${emb.mode}|${base}|${emb.model || ''}`;
+    if (!force && emb.mode === 'bge-local' && fetchImpl === globalThis.fetch && bgeNegCache.key === cacheKey && (Date.now() - bgeNegCache.at) < BGE_NEG_TTL_MS) {
+      return bgeNegCache.result;
+    }
     const headers = {};
     if (emb.apiKey) headers.authorization = `Bearer ${emb.apiKey}`;
     try {
@@ -315,16 +325,23 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         if (emb.mode === 'external' && (res.status === 404 || res.status === 405) && emb.model) {
           return { ok: true, mode: 'external', model: emb.model, baseUrl: base, modelsEndpointSkipped: true };
         }
-        return { ok: false, mode: emb.mode, status: res.status, baseUrl: base };
+        const fail = { ok: false, mode: emb.mode, status: res.status, baseUrl: base };
+        if (emb.mode === 'bge-local' && fetchImpl === globalThis.fetch) bgeNegCache = { key: cacheKey, at: Date.now(), result: fail };
+        return fail;
       }
       const body = await res.json().catch(() => ({}));
       const models = Array.isArray(body?.data) ? body.data : [];
       const found = emb.model && models.some((m) => String(m?.id || '') === emb.model)
         ? emb.model
         : (models.find((m) => /bge-m3/i.test(String(m?.id || '')))?.id || models[0]?.id || emb.model || '');
-      return { ok: Boolean(found), mode: emb.mode, model: found, baseUrl: base };
+      const okRes = { ok: Boolean(found), mode: emb.mode, model: found, baseUrl: base };
+      if (!okRes.ok && emb.mode === 'bge-local' && fetchImpl === globalThis.fetch) bgeNegCache = { key: cacheKey, at: Date.now(), result: okRes };
+      else bgeNegCache = { key: '', at: 0, result: null };
+      return okRes;
     } catch (error) {
-      return { ok: false, mode: emb.mode, error: String(error?.message || error).slice(0, 120), baseUrl: base };
+      const fail = { ok: false, mode: emb.mode, error: String(error?.message || error).slice(0, 120), baseUrl: base };
+      if (emb.mode === 'bge-local' && fetchImpl === globalThis.fetch) bgeNegCache = { key: cacheKey, at: Date.now(), result: fail };
+      return fail;
     }
   }
 
@@ -608,24 +625,67 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     }
   }
 
-  async function backfillVectors(limit = 12, { forceRebuild = false } = {}) {
-    const info = await probeBge();
-    if (!info.ok || !info.model) return { ok: false, updated: 0, reason: 'embed_offline' };
+  function purgeMismatchedVectors({ targetModel = '', targetDimensions = 0 } = {}) {
+    const file = dbPath();
+    if (!fs.existsSync(file)) return { ok: true, deleted: 0 };
+    const m = String(targetModel || '').trim();
+    const d = Number(targetDimensions || 0);
+    return withDb((db) => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        let res;
+        if (m && d > 0) {
+          res = db.prepare('DELETE FROM continuity_vectors WHERE model != ? OR dimensions != ?').run(m, d);
+        } else if (m) {
+          res = db.prepare('DELETE FROM continuity_vectors WHERE model != ?').run(m);
+        } else if (d > 0) {
+          res = db.prepare('DELETE FROM continuity_vectors WHERE dimensions != ?').run(d);
+        } else {
+          res = db.prepare('DELETE FROM continuity_vectors').run();
+        }
+        db.exec('COMMIT');
+        return { ok: true, deleted: Number(res?.changes || 0) };
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw e;
+      }
+    });
+  }
+
+  async function backfillVectors(limit = 12, { forceRebuild = false, purgeMismatch = false } = {}) {
+    const info = await probeBge({ force: true });
+    if (!info.ok || !info.model) return { ok: false, updated: 0, deleted: 0, reason: info.mode === 'keyword' ? 'keyword_mode' : 'embed_offline' };
+    let targetModel = info.model;
+    let targetDims = 0;
+    let deleted = 0;
+    if (purgeMismatch) {
+      const probeVec = await embedText('维度探测');
+      if (probeVec?.model) targetModel = probeVec.model;
+      if (probeVec?.dimensions) targetDims = probeVec.dimensions;
+      deleted = purgeMismatchedVectors({ targetModel, targetDimensions: targetDims }).deleted || 0;
+    }
     const missing = withDb((db) => {
       const rows = db.prepare('SELECT * FROM events ORDER BY seq ASC').all().map(decodeEventRow);
       const active = projectMemoryEvents(rows).filter((it) => it.status === 'active');
-      const vecRows = db.prepare('SELECT aggregate_id, model FROM continuity_vectors').all();
-      const existing = new Map(vecRows.map((r) => [String(r.aggregate_id), String(r.model || '')]));
+      const vecRows = db.prepare('SELECT aggregate_id, model, dimensions FROM continuity_vectors').all();
+      const existing = new Map(vecRows.map((r) => [String(r.aggregate_id), { model: String(r.model || ''), dimensions: Number(r.dimensions || 0) }]));
+      const cap = Math.max(1, Math.min(forceRebuild || purgeMismatch ? 500 : 80, Number(limit) || 12));
       return active
-        .filter((it) => (forceRebuild ? existing.get(it.id) !== info.model : !existing.has(it.id)))
-        .slice(0, Math.max(1, Math.min(80, Number(limit) || 12)));
+        .filter((it) => {
+          const cur = existing.get(it.id);
+          if (!cur) return true;
+          if (!forceRebuild && !purgeMismatch) return false;
+          if (cur.model !== targetModel) return true;
+          return targetDims > 0 && cur.dimensions !== targetDims;
+        })
+        .slice(0, cap);
     }, { readonly: true }) || [];
     let updated = 0;
     for (const it of missing) {
       const r = await upsertVector(it.id, itemText(it));
       if (r.ok) updated += 1;
     }
-    return { ok: true, checked: missing.length, updated, model: info.model };
+    return { ok: true, checked: missing.length, updated, deleted, model: targetModel, dimensions: targetDims };
   }
 
   function addMemory({
@@ -829,6 +889,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     addMemory,
     updateMemoryAction,
     upsertVector,
+    purgeMismatchedVectors,
     backfillVectors,
     probeBge,
     embedText,

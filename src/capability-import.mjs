@@ -103,7 +103,16 @@ export function importCapabilityConfig(configStore, { role, rawText = '', payloa
   } else if (role === 'memory_llm') {
     patch = { memory: { llm: cleanNums({ mode: parsed.mode, protocol: parsed.protocol, baseURL: parsed.baseURL, model: parsed.model, temperature: parsed.temperature, maxTokens: parsed.maxTokens, timeoutMs: parsed.timeoutMs }) } };
   } else if (role === 'memory_embed') {
-    patch = { memory: { embedding: { enabled: true, ...cleanNums({ mode: parsed.mode, protocol: parsed.protocol, baseURL: parsed.baseURL, model: parsed.model || 'BAAI/bge-m3', dimensions: parsed.dimensions, timeoutMs: parsed.timeoutMs }) } } };
+    if (parsed.mode === 'keyword') {
+      patch = { memory: { bgeEnabled: false, embedding: { mode: 'keyword', enabled: false } } };
+    } else {
+      patch = {
+        memory: {
+          bgeEnabled: parsed.mode === 'bge-local' ? true : undefined,
+          embedding: { enabled: true, ...cleanNums({ mode: parsed.mode, protocol: parsed.protocol, baseURL: parsed.baseURL, model: parsed.model || 'BAAI/bge-m3', dimensions: parsed.dimensions, timeoutMs: parsed.timeoutMs }) },
+        },
+      };
+    }
   }
 
   const nextCfg = configStore.save(patch);
@@ -158,7 +167,21 @@ export async function testCapabilityConnection({
   if (!VALID_ROLES.has(role)) throw new Error(`不支持的能力槽位：${role}`);
 
   if (role === 'memory_embed') {
-    const info = await memoryEngine.probeBge();
+    const info = await memoryEngine.probeBge({ force: true });
+    if (info.mode === 'keyword') {
+      const st = memoryEngine.stats();
+      return {
+        ok: true,
+        role,
+        mode: 'keyword',
+        keywordOnly: true,
+        model: 'keyword-actr',
+        dimensions: 0,
+        dbVectors: st.vectors || 0,
+        message: info.message || '关键词检索模式（已就绪 · 可选接云端 Embedding 开启语义召回）',
+        errorMessage: '',
+      };
+    }
     if (!info.ok) return { ok: false, role, ...info };
     const vecRes = await memoryEngine.embedText('小鲸连通测试');
     const st = memoryEngine.stats();

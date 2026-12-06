@@ -61,7 +61,7 @@
             <label class="check-label"><input type="checkbox" id="chkChatRemember" checked /> 自动写入共享记忆</label>
             <label class="check-label"><input type="checkbox" id="chkChatDeepThink" /> 深度思考</label>
             <label class="check-label"><input type="checkbox" id="chkChatWebSearch" /> 本轮联网检索</label>
-            <label class="check-label"><input type="checkbox" id="chkChatVoice" /> 语音回复 (voxd)</label>
+            <label class="check-label"><input type="checkbox" id="chkChatVoice" /> 语音朗读</label>
           </div>
           <div class="row gap-8">
             <button class="btn btn-ghost btn-sm" id="btnToggleInspector">透视面板</button>
@@ -72,14 +72,28 @@
         <div class="card mb-8" id="onboardingBanner" style="display:none;border:1px solid var(--accent, #38bdf8);">
           <div class="row between wrap gap-8">
             <div>
-              <strong>🚀 首次开箱 3 分钟初始化</strong>
+              <strong>🚀 首次开箱 3 分钟极简启动</strong>
               <span class="muted" id="onboardingStatusHint" style="margin-left:8px;"></span>
             </div>
             <div class="row wrap gap-8">
-              <input id="obRoleName" type="text" value="小鲸" style="width:90px;" placeholder="角色名" />
-              <input id="obOwnerTitle" type="text" value="主人" style="width:90px;" placeholder="对你的称呼" />
-              <button class="btn btn-primary btn-sm" id="btnObBootstrap" type="button">✨ 生成初始人格</button>
-              <button class="btn btn-ghost btn-sm" id="btnObGoModels" type="button">⚡ 去导入模型 API</button>
+              <input id="obRoleName" type="text" value="小鲸" style="width:82px;" placeholder="角色名" />
+              <input id="obOwnerTitle" type="text" value="主人" style="width:82px;" placeholder="对你的称呼" />
+              <button class="btn btn-ghost btn-sm" id="btnObBootstrap" type="button">仅生成人格</button>
+              <button class="btn btn-ghost btn-sm" id="btnObGoModels" type="button">⚡ 高级模型设置</button>
+            </div>
+          </div>
+          <div id="obCloudBox" class="mt-8">
+            <div id="obPresetBar" class="row wrap gap-8"></div>
+            <div class="row wrap gap-8 mt-8">
+              <select id="obProtocol" style="width:145px;">
+                <option value="openai-chat">OpenAI 兼容</option>
+                <option value="gemini-native">Gemini 原生</option>
+                <option value="anthropic">Claude 原生</option>
+              </select>
+              <input id="obBaseUrl" type="text" class="flex-1" value="https://api.deepseek.com/v1" placeholder="Base URL" />
+              <input id="obModel" type="text" style="width:170px;" value="deepseek-chat" placeholder="模型名" />
+              <input id="obApiKey" type="password" style="width:210px;" placeholder="贴入 API Key（Ollama可留空）" />
+              <button class="btn btn-primary btn-sm" id="btnObQuickSetup" type="button">✨ 一键配置并开聊</button>
             </div>
           </div>
         </div>
@@ -106,6 +120,7 @@
           <aside class="chat-stage card" id="chatStage">
             <div class="stage-frame" id="stageFrame">
               <video id="stageVideo" class="stage-portrait" src="/character/idle-loop.mp4" autoplay loop muted playsinline></video>
+              <img id="stageSpeakingImg" class="stage-portrait hidden" src="/character/speaking.png" alt="小鲸说话中" />
             </div>
           </aside>
 
@@ -257,9 +272,10 @@
         <div class="card mt-12" id="memoryImportCard">
           <div class="row between wrap gap-8">
             <h3>分开增量导入记忆 & 向量重建（不覆盖现有库）</h3>
-            <div class="row gap-8">
+            <div class="row wrap gap-8">
               <span class="pill pill-muted" id="memVectorStatusPill">向量索引：检查中</span>
               <button class="btn btn-ghost btn-sm" id="btnMemRebuildVectors">⚡ 按当前配置补算/重建向量</button>
+              <button class="btn btn-ghost btn-sm" id="btnMemPurgeRebuildVectors">🧹 清理旧维度并重建</button>
             </div>
           </div>
           <p class="muted mt-4">支持导入 JSON 数组或 Markdown 笔记/知识卡片；自动按内容去重，默认仅导入主人私域 <code>private:pet</code>。</p>
@@ -331,6 +347,7 @@
             <button class="btn btn-primary mt-12" id="btnSaveLlmParams">保存推理参数</button>
             <div class="divider"></div>
             <h4>新增自定义外部模型通道</h4>
+            <div id="newProvPresetBar" class="row wrap gap-8 mt-8"></div>
             <div class="form-grid mt-8">
               <label>通道 ID（英文）<input id="newProvId" type="text" placeholder="如：my-relay" /></label>
               <label>显示名称<input id="newProvName" type="text" placeholder="如：我的中转站" /></label>
@@ -388,30 +405,32 @@
             </div>
 
             <div class="divider"></div>
-            <h4>QQ 通道配置（支持标准 OneBot v11：NapCat / LLOneBot / Lagrange / SnowLuma）</h4>
-            <div class="form-grid mt-8">
-              <label>OneBot WS 地址<input id="qqWsUrl" type="text" /></label>
-              <label>OneBot HTTP 地址<input id="qqHttpUrl" type="text" /></label>
-              <label>SnowLuma 目录（仅用 SnowLuma 时自动读 token）<input id="qqSnowlumaHome" type="text" placeholder="NapCat/LLOneBot 可留空，填下方手动 Token" /></label>
-              <label>主人 / 老爹 QQ 号<input id="qqOwner" type="text" /></label>
-              <label>允许群号（逗号分隔）<input id="qqAllowedGroups" type="text" /></label>
-              <label>允许私聊 QQ（逗号分隔）<input id="qqAllowedPrivates" type="text" /></label>
-              <label>出站敏感词/真名保护<input id="qqProtectedNames" type="text" placeholder="逗号分隔，群聊自动拦截" /></label>
-              <label>出站敏感号保护<input id="qqProtectedIds" type="text" placeholder="逗号分隔" /></label>
-            </div>
-            <div class="row wrap gap-12 mt-8">
-              <label class="check-label"><input type="checkbox" id="chkGroupMention" /> 群聊仅响应真实 @</label>
-              <label class="check-label"><input type="checkbox" id="chkSplitLong" /> 长消息按句分段发送</label>
-            </div>
-            <div class="form-grid mt-8">
-              <label>手动覆盖 WS Token <span class="muted" id="qqWsTokenMask"></span>
-                <input id="qqWsTokenInput" type="password" placeholder="留空不变" />
-              </label>
-              <label>手动覆盖 HTTP Token <span class="muted" id="qqHttpTokenMask"></span>
-                <input id="qqHttpTokenInput" type="password" placeholder="留空不变" />
-              </label>
-            </div>
-            <button class="btn btn-primary mt-12" id="btnSaveQqCfg">保存 QQ 配置</button>
+            <details id="qqExtDetails" open>
+              <summary class="muted" style="cursor:pointer;">可选扩展：QQ OneBot 接入配置（NapCat / LLOneBot / Lagrange / SnowLuma · 未启用可折叠）</summary>
+              <div class="form-grid mt-8">
+                <label>OneBot WS 地址<input id="qqWsUrl" type="text" /></label>
+                <label>OneBot HTTP 地址<input id="qqHttpUrl" type="text" /></label>
+                <label>SnowLuma 目录（仅用 SnowLuma 时自动读 token）<input id="qqSnowlumaHome" type="text" placeholder="NapCat/LLOneBot 可留空，填下方手动 Token" /></label>
+                <label>主人 / 老爹 QQ 号<input id="qqOwner" type="text" /></label>
+                <label>允许群号（逗号分隔）<input id="qqAllowedGroups" type="text" /></label>
+                <label>允许私聊 QQ（逗号分隔）<input id="qqAllowedPrivates" type="text" /></label>
+                <label>出站敏感词/真名保护<input id="qqProtectedNames" type="text" placeholder="逗号分隔，群聊自动拦截" /></label>
+                <label>出站敏感号保护<input id="qqProtectedIds" type="text" placeholder="逗号分隔" /></label>
+              </div>
+              <div class="row wrap gap-12 mt-8">
+                <label class="check-label"><input type="checkbox" id="chkGroupMention" /> 群聊仅响应真实 @</label>
+                <label class="check-label"><input type="checkbox" id="chkSplitLong" /> 长消息按句分段发送</label>
+              </div>
+              <div class="form-grid mt-8">
+                <label>手动覆盖 WS Token <span class="muted" id="qqWsTokenMask"></span>
+                  <input id="qqWsTokenInput" type="password" placeholder="留空不变" />
+                </label>
+                <label>手动覆盖 HTTP Token <span class="muted" id="qqHttpTokenMask"></span>
+                  <input id="qqHttpTokenInput" type="password" placeholder="留空不变" />
+                </label>
+              </div>
+              <button class="btn btn-primary mt-12" id="btnSaveQqCfg">保存 QQ 配置</button>
+            </details>
           </div>
 
           <div class="col gap-12">
@@ -439,12 +458,22 @@
             </div>
 
             <div class="card">
-              <h3>本机语音合成 (voxd)</h3>
+              <h3>语音朗读与合成（浏览器原生 / 云端 / voxd）</h3>
               <div class="form-grid mt-8">
-                <label>voxd 地址<input id="ttsBaseUrl" type="text" /></label>
-                <label>角色音色名<input id="ttsCharacter" type="text" placeholder="留空用默认音色" /></label>
+                <label>语音引擎模式
+                  <select id="ttsMode">
+                    <option value="browser">浏览器原生朗读 (speechSynthesis · 零配置)</option>
+                    <option value="openai-speech">云端 TTS (/v1/audio/speech)</option>
+                    <option value="voxd">本机 voxd (127.0.0.1:8765)</option>
+                  </select>
+                </label>
+                <label>服务地址 (云端或 voxd)<input id="ttsBaseUrl" type="text" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:8765" /></label>
+                <label>云端模型 / voxd 音色名<input id="ttsModel" type="text" placeholder="tts-1" /></label>
+                <label>云端 Voice / 角色名<input id="ttsVoice" type="text" placeholder="alloy" /></label>
+                <label>voxd 角色名（可选）<input id="ttsCharacter" type="text" placeholder="留空用默认音色" /></label>
                 <label>单次最大字数<input id="ttsMaxChars" type="number" min="20" max="500" /></label>
-                <label class="check-label align-end"><input type="checkbox" id="chkTtsEnabled" /> 启用语音合成</label>
+                <label class="span-2">云端 TTS API Key <span class="muted" id="ttsApiKeyMask"></span><input id="ttsApiKey" type="password" placeholder="仅云端模式需要，留空保持不变" /></label>
+                <label class="check-label align-end"><input type="checkbox" id="chkTtsEnabled" /> 启用后台语音合成</label>
               </div>
               <div class="row gap-8 mt-12">
                 <button class="btn btn-primary" id="btnSaveTtsCfg">保存语音配置</button>
@@ -681,6 +710,10 @@
             <span class="pill pill-ok" id="diagDetachScore">-- / --</span>
           </div>
           <div id="independenceList" class="check-list mt-8"></div>
+          <details class="mt-12" id="optionalExtensionsDetails">
+            <summary class="muted" style="cursor:pointer;">可选扩展状态（QQ / 语音 / 语义向量 / Ego · 未启用不影响核心使用）<span id="optionalExtSummary" style="margin-left:8px;"></span></summary>
+            <div id="optionalExtensionsList" class="check-list mt-8"></div>
+          </details>
         </div>
 
         <div class="card mt-12">

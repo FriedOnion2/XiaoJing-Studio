@@ -144,6 +144,37 @@
     };
   }
 
+  function setStageSpeaking(speaking) {
+    $('stageFrame')?.classList.toggle('is-speaking', Boolean(speaking));
+    const v = $('stageVideo');
+    const img = $('stageSpeakingImg');
+    if (v && img) {
+      img.classList.toggle('hidden', !speaking);
+      v.classList.toggle('hidden', Boolean(speaking));
+    }
+  }
+
+  function speakInBrowser(text) {
+    const clean = String(text || '').replace(/```[\s\S]*?```/g, '').trim();
+    if (!clean || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') return false;
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(clean.slice(0, 220));
+      const voices = window.speechSynthesis.getVoices?.() || [];
+      const zh = voices.find((x) => /zh[-_]CN/i.test(x.lang)) || voices.find((x) => /zh/i.test(x.lang));
+      if (zh) u.voice = zh;
+      u.lang = zh?.lang || 'zh-CN';
+      u.rate = 1.03;
+      u.onstart = () => setStageSpeaking(true);
+      u.onend = u.onerror = () => setStageSpeaking(false);
+      window.speechSynthesis.speak(u);
+      return true;
+    } catch {
+      setStageSpeaking(false);
+      return false;
+    }
+  }
+
   // ── Tab 1: 对话舱 ──
   function renderBubbleImages(container, images = []) {
     if (!Array.isArray(images) || !images.length) return;
@@ -328,6 +359,16 @@
               if (payload.audio?.audioUrl) {
                 const src = authUrl(payload.audio.audioUrl);
                 $('chatAudioBox').innerHTML = `<audio id="chatAudioPlayer" controls autoplay src="${esc(src)}" style="width:100%"></audio>`;
+                const ap = $('chatAudioPlayer');
+                if (ap) {
+                  ap.addEventListener('play', () => setStageSpeaking(true));
+                  ap.addEventListener('ended', () => setStageSpeaking(false));
+                  ap.addEventListener('pause', () => setStageSpeaking(false));
+                }
+              } else if (payload.audio?.clientSide || ($('chkChatVoice')?.checked && state.overview?.config?.tts?.mode === 'browser')) {
+                if (speakInBrowser(payload.audio?.text || payload.text || fullText)) {
+                  $('chatAudioBox').textContent = '浏览器原生朗读中 (speechSynthesis)';
+                }
               }
               void loadOverview({ applyForms: false });
             } else if (evName === 'error') {
@@ -620,10 +661,19 @@
 
     // TTS
     const ttsCfg = cfg.tts || {};
+    const secTts = ov.secrets?.tts || {};
+    setFieldValueSafe('ttsMode', ttsCfg.mode || 'browser');
     setFieldValueSafe('ttsBaseUrl', ttsCfg.baseUrl || 'http://127.0.0.1:8765');
+    setFieldValueSafe('ttsModel', ttsCfg.model || 'tts-1');
+    setFieldValueSafe('ttsVoice', ttsCfg.voice || 'alloy');
     setFieldValueSafe('ttsCharacter', ttsCfg.character || '');
     setFieldValueSafe('ttsMaxChars', ttsCfg.maxChars ?? 140);
     setFieldValueSafe('chkTtsEnabled', Boolean(ttsCfg.enabled));
+    if ($('ttsApiKeyMask')) $('ttsApiKeyMask').textContent = secTts.apiKey?.configured ? `(${secTts.apiKey.masked})` : '';
+    const qqDetails = $('qqExtDetails');
+    if (qqDetails && !qqDetails.dataset?.userToggled) {
+      qqDetails.open = Boolean(qq.running || qqCfg.enabled || qqCfg.ownerQQ);
+    }
   }
 
   // ── Tab 6: 链路诊断 & 去DSH ──
@@ -631,11 +681,20 @@
     const ind = ov.independence || { items: [] };
     $('diagDetachScore').textContent = `${ind.detachedScore ?? 0} / ${ind.totalCore ?? 0} 核心独立`;
     $('diagDetachScore').className = `pill ${(ind.detachedScore >= ind.totalCore && ind.totalCore > 0) ? 'pill-ok' : 'pill-warn'}`;
-    $('independenceList').innerHTML = (ind.items || []).map((it) => `
+    const coreItems = (ind.items || []).filter((it) => !it.optional);
+    const optItems = (ind.items || []).filter((it) => Boolean(it.optional));
+    const renderItem = (it) => `
       <div class="check-item row between wrap gap-8">
-        <div><strong>${it.independent ? '✅' : '⏳'} ${esc(it.title)}</strong></div>
+        <div><strong>${it.independent ? '✅' : (it.optional ? '⚪' : '⏳')} ${esc(it.title)}</strong></div>
         <span class="muted">${esc(it.detail)}</span>
-      </div>`).join('');
+      </div>`;
+    $('independenceList').innerHTML = coreItems.map(renderItem).join('');
+    if ($('optionalExtensionsList')) $('optionalExtensionsList').innerHTML = optItems.map(renderItem).join('');
+    if ($('optionalExtSummary')) {
+      const ready = optItems.filter((x) => x.key !== 'dsh_coexist' && x.independent).length;
+      const total = optItems.filter((x) => x.key !== 'dsh_coexist').length;
+      $('optionalExtSummary').textContent = `(${ready}/${total} 已启用)`;
+    }
   }
 
   function renderTraceList() {
@@ -670,7 +729,7 @@
         hb.textContent = 'Chrome/Edge 无头渲染：就绪';
         hb.className = 'pill pill-ok';
       } else {
-        hb.textContent = 'JS 渲染：未检测到浏览器';
+        hb.textContent = '轻量抓正文已就绪（Ego 为可选扩展）';
         hb.className = 'pill pill-muted';
       }
     }
@@ -804,8 +863,17 @@
       if (!ob.identityReady) {
         parts.push(ob.identityTooShort ? '检测到 IDENTITY.md 不足 30 字（需人工补全或确认）' : '缺少初始人格 IDENTITY.md');
       }
-      if (!ob.modelReady) parts.push('尚未导入可用模型 API');
+      if (!ob.modelReady) parts.push(ob.hasAgy ? '尚未配置可用模型' : '选一个云端模板并贴入 API Key 即可开聊');
       $('onboardingStatusHint').textContent = parts.join(' · ');
+      const presets = ob.cloudPresets || [];
+      const bar = $('obPresetBar');
+      if (bar && presets.length && !bar.childElementCount) {
+        bar.innerHTML = presets.map((p) => `<button type="button" class="btn btn-ghost btn-sm" data-ob-preset="${esc(p.id)}">${esc(p.name)}</button>`).join('');
+      }
+    }
+    const newBar = $('newProvPresetBar');
+    if (newBar && (ob.cloudPresets || []).length && !newBar.childElementCount) {
+      newBar.innerHTML = ob.cloudPresets.map((p) => `<button type="button" class="btn btn-ghost btn-sm" data-newprov-preset="${esc(p.id)}">${esc(p.name)}</button>`).join('');
     }
     const mcpBox = $('mcpServersList');
     if (mcpBox) {
@@ -1167,28 +1235,54 @@
     });
 
     on('btnSaveTtsCfg', 'click', async () => {
+      const mode = $('ttsMode')?.value || 'browser';
       await api('/api/config', {
         method: 'POST',
         body: {
           tts: {
-            baseUrl: $('ttsBaseUrl').value.trim() || 'http://127.0.0.1:8765',
+            mode,
+            baseUrl: $('ttsBaseUrl').value.trim() || (mode === 'openai-speech' ? 'https://api.openai.com/v1' : 'http://127.0.0.1:8765'),
+            model: $('ttsModel')?.value?.trim() || 'tts-1',
+            voice: $('ttsVoice')?.value?.trim() || 'alloy',
             character: $('ttsCharacter').value.trim(),
             maxChars: Number($('ttsMaxChars').value) || 140,
             enabled: $('chkTtsEnabled').checked,
           },
         },
       });
+      const ttsKey = $('ttsApiKey')?.value?.trim() || '';
+      if (ttsKey) {
+        await api('/api/secrets', { method: 'POST', body: { key: 'tts:apiKey', value: ttsKey } });
+        $('ttsApiKey').value = '';
+      }
       clearPanelDirty('tab-channels'); await loadOverview({ force: true });
       showToast('语音配置已保存');
     });
     on('btnTestTts', 'click', async () => {
-      showToast('正在请求本地 voxd 合成试听…');
-      const res = await api('/api/tts/speak', { method: 'POST', body: { text: '老爹，我是小鲸，独立舱的语音已经接通啦。' } });
+      const mode = $('ttsMode')?.value || state.overview?.config?.tts?.mode || 'browser';
+      const sample = '我是小鲸，独立舱的语音已经接通啦。';
+      if (mode === 'browser') {
+        const ok = speakInBrowser(sample);
+        $('ttsTestAudio').textContent = ok ? '正在用浏览器原生 speechSynthesis 试听…' : '当前浏览器不支持 speechSynthesis';
+        showToast(ok ? '浏览器原生朗读已启动' : '当前浏览器不支持原生朗读', !ok);
+        return;
+      }
+      showToast(`正在请求 ${mode === 'openai-speech' ? '云端 TTS' : '本地 voxd'} 合成试听…`);
+      const res = await api('/api/tts/speak', { method: 'POST', body: { text: sample } });
       if (res.audioUrl) {
-        $('ttsTestAudio').innerHTML = `<audio controls autoplay src="${esc(authUrl(res.audioUrl))}" style="width:100%"></audio>`;
+        $('ttsTestAudio').innerHTML = `<audio id="ttsTestPlayer" controls autoplay src="${esc(authUrl(res.audioUrl))}" style="width:100%"></audio>`;
+        const tp = $('ttsTestPlayer');
+        if (tp) {
+          tp.addEventListener('play', () => setStageSpeaking(true));
+          tp.addEventListener('ended', () => setStageSpeaking(false));
+          tp.addEventListener('pause', () => setStageSpeaking(false));
+        }
         showToast(res.cached ? '命中语音缓存' : '语音合成成功');
+      } else if (res.clientSide) {
+        speakInBrowser(res.text || sample);
       }
     });
+    $('qqExtDetails')?.addEventListener('toggle', () => { $('qqExtDetails').dataset.userToggled = '1'; });
 
 
   }
@@ -1412,6 +1506,50 @@
       const out = await api('/api/onboarding/bootstrap', { method: 'POST', body: { roleName, ownerTitle } });
       await loadOverview();
       showToast(`初始工作区已就绪（生成 ${out.createdFiles?.length || 0} 份文档）`);
+    });
+    $('obPresetBar')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-ob-preset]');
+      if (!btn) return;
+      const p = (state.overview?.onboarding?.cloudPresets || []).find((x) => x.id === btn.dataset.obPreset);
+      if (!p) return;
+      $('obPresetBar').dataset.selectedId = p.id;
+      $('obProtocol').value = p.protocol;
+      $('obBaseUrl').value = p.baseURL;
+      $('obModel').value = p.model;
+      $('obApiKey').focus();
+      showToast(`已选用 ${p.name} 模板，贴入 API Key 点一键配置即可`);
+    });
+    $('newProvPresetBar')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-newprov-preset]');
+      if (!btn) return;
+      const p = (state.overview?.onboarding?.cloudPresets || []).find((x) => x.id === btn.dataset.newprovPreset);
+      if (!p) return;
+      $('newProvId').value = p.id;
+      $('newProvName').value = p.name;
+      $('newProvProtocol').value = p.protocol;
+      $('newProvUrl').value = p.baseURL;
+      $('newProvModel').value = p.model;
+      if ($('newProvVision')) $('newProvVision').checked = Boolean(p.supportsVision);
+      $('newProvApiKey')?.focus();
+    });
+    on('btnObQuickSetup', 'click', async () => {
+      const roleName = $('obRoleName').value.trim() || '小鲸';
+      const ownerTitle = $('obOwnerTitle').value.trim() || '主人';
+      const protocol = $('obProtocol')?.value || 'openai-chat';
+      const baseURL = $('obBaseUrl')?.value?.trim() || '';
+      const model = $('obModel')?.value?.trim() || '';
+      const apiKey = $('obApiKey')?.value?.trim() || '';
+      const presetId = $('obPresetBar')?.dataset?.selectedId || '';
+      const isLocal = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(baseURL);
+      if (!baseURL || !model) return showToast('请填写 Base URL 和模型名', true);
+      if (!isLocal && !apiKey) return showToast('请先贴入云端 API Key（或改选本地 Ollama）', true);
+      await api('/api/onboarding/quick-setup', {
+        method: 'POST',
+        body: { roleName, ownerTitle, provider: { presetId, protocol, baseURL, model, apiKey } },
+      });
+      if ($('obApiKey')) $('obApiKey').value = '';
+      await loadOverview({ force: true });
+      showToast('✨ 开箱配置完成！现在可以直接开始聊天啦');
     });
     on('btnObGoModels', 'click', () => switchTab('models'));
     on('btnAddMcp', 'click', async () => {

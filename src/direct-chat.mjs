@@ -188,7 +188,7 @@ export function createDirectChatService({
       }
 
       let audio = null;
-      if (body.withVoice && cfg.tts?.enabled) {
+      if (body.withVoice && (cfg.tts?.mode === 'browser' || cfg.tts?.enabled)) {
         try { audio = await ttsClient.synthesize(cleanReply); } catch {}
       }
 

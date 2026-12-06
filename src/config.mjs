@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveAgyBinary } from './agy-cli.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, '..');
@@ -68,7 +69,7 @@ export function detectDefaultPaths() {
   };
 }
 
-export function createDefaultConfig(dataDir) {
+export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found } = {}) {
   const detected = detectDefaultPaths();
   const localDb = path.join(dataDir, 'continuity.sqlite');
   return {
@@ -160,7 +161,7 @@ export function createDefaultConfig(dataDir) {
       },
     },
     llm: {
-      activeProviderId: 'antigravity-hydrogen-low',
+      activeProviderId: hasAgy ? 'antigravity-hydrogen-low' : 'default-openai',
       temperature: 0.85,
       maxTokens: 1600,
       timeoutMs: 90000,
@@ -264,7 +265,7 @@ export function createDefaultConfig(dataDir) {
         },
         {
           id: 'default-openai',
-          name: 'OpenAI 兼容接口（方案1待定 · DeepSeek / 中转）',
+          name: '云端模型接口（DeepSeek / OpenAI 兼容 / 中转）',
           transport: 'openai',
           baseURL: 'https://api.deepseek.com/v1',
           model: 'deepseek-chat',
@@ -314,7 +315,11 @@ export function createDefaultConfig(dataDir) {
     },
     tts: {
       enabled: false,
+      mode: hasAgy ? 'voxd' : 'browser',
       baseUrl: 'http://127.0.0.1:8765',
+      apiKeyEnv: '',
+      model: 'tts-1',
+      voice: 'alloy',
       character: '',
       maxChars: 140,
       timeoutMs: 45000,
@@ -354,8 +359,8 @@ export function createDefaultConfig(dataDir) {
     },
     thinking: {
       enabled: true,
-      mode: 'provider',
-      providerId: 'antigravity-hydrogen-medium',
+      mode: hasAgy ? 'provider' : 'inherit',
+      providerId: hasAgy ? 'antigravity-hydrogen-medium' : '',
       protocol: 'openai-chat',
       baseURL: '',
       model: '',
@@ -373,27 +378,27 @@ export function createDefaultConfig(dataDir) {
     evolution: {
       enabled: true,
       autoEnableSafeSkills: true,
-      mode: 'provider',
-      providerId: 'antigravity-hydrogen-xhigh',
+      mode: hasAgy ? 'provider' : 'inherit',
+      providerId: hasAgy ? 'antigravity-hydrogen-xhigh' : '',
       protocol: 'openai-chat',
       baseURL: '',
-      model: 'gemini-4-hydrogen-xhigh',
+      model: hasAgy ? 'gemini-4-hydrogen-xhigh' : '',
       temperature: 0.25,
       maxTokens: 4096,
       timeoutMs: 120000,
     },
     vision: {
       enabled: true,
-      mode: 'agy-cli',
+      mode: hasAgy ? 'agy-cli' : 'inherit',
       providerId: '',
       protocol: 'openai-chat',
       baseURL: '',
-      model: 'gemini-4-hydrogen-low',
-      fallbackMode: 'agy-cli',
+      model: hasAgy ? 'gemini-4-hydrogen-low' : '',
+      fallbackMode: hasAgy ? 'agy-cli' : 'inherit',
       fallbackProviderId: '',
       fallbackProtocol: 'openai-chat',
       fallbackBaseURL: '',
-      fallbackModel: 'claude-sonnet-5-5-low',
+      fallbackModel: hasAgy ? 'claude-sonnet-5-5-low' : '',
       maxTokens: 600,
       timeoutMs: 45000,
       enableInQq: true,
@@ -446,6 +451,7 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
   const secretsFile = path.join(dataDir, 'secrets.local.json');
   const tokenFile = path.join(dataDir, 'console-token');
   const backupsDir = path.join(dataDir, '_backups');
+  let firstBootCreated = !fs.existsSync(configFile);
 
   function ensureConsoleToken() {
     try {
@@ -545,6 +551,7 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
     }
     const qqWs = all['qq:wsToken'] || '';
     const qqHttp = all['qq:httpToken'] || '';
+    const ttsKey = all['tts:apiKey'] || '';
     const roles = {};
     for (const r of ['vision', 'vision_fallback', 'thinking', 'evolution', 'memory_llm', 'memory_embed']) {
       const val = all[`role:${r}`] || '';
@@ -556,6 +563,9 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
       qq: {
         wsToken: { configured: Boolean(qqWs), masked: maskSecret(qqWs) },
         httpToken: { configured: Boolean(qqHttp), masked: maskSecret(qqHttp) },
+      },
+      tts: {
+        apiKey: { configured: Boolean(ttsKey), masked: maskSecret(ttsKey) },
       },
     };
   }
@@ -583,5 +593,7 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
     setSecret,
     getMaskedSecretsSummary,
     backupFile,
+    isFirstBootConfig: () => firstBootCreated,
+    clearFirstBootFlag: () => { firstBootCreated = false; },
   };
 }

@@ -34,6 +34,7 @@ import { parseBox2d } from "../../src/image-crop.mjs";
 import { detectKnowledgeGapFallback, parseProactiveDirective, runChatWithProactiveSearch, stripProactiveDirectives } from "../../src/proactive-search.mjs";
 import { createMcpClient } from "../../src/mcp-client.mjs";
 import { bootstrapWorkspace, getOnboardingStatus } from "../../src/onboarding.mjs";
+import { resolveAgyBinary } from "../../src/agy-cli.mjs";
 import { assertIsolated, createMockAgySpawn, makeTempDir, testConfig, testConfig as makeIsoStore } from "../helpers/isolated-env.mjs";
 
 export async function registerExploreBiliSearchTests(test) {
@@ -496,8 +497,9 @@ await test('proactive-search: 模型答不上来主动 [[SEARCH:]] 与盲区兜�
       assert.equal(defCfg.autonomous.intervalMinutes, 60);
       assert.equal(defCfg.autonomous.activeHoursStart, 0);
       assert.equal(defCfg.autonomous.activeHoursEnd, 0);
-      assert.equal(defCfg.thinking.mode, 'provider');
-      assert.equal(defCfg.thinking.providerId, 'antigravity-hydrogen-medium');
+      const hasAgy = resolveAgyBinary().found;
+      assert.equal(defCfg.thinking.mode, hasAgy ? 'provider' : 'inherit');
+      assert.equal(defCfg.thinking.providerId, hasAgy ? 'antigravity-hydrogen-medium' : '');
       assert.equal(isWithinActiveHours(3, 0, 0), true);
       assert.equal(isWithinActiveHours(23, 0, 0), true);
 

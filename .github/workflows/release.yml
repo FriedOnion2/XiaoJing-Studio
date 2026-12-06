@@ -1,0 +1,80 @@
+name: Build & Release XiaoJing Studio
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run offline test suite
+        run: npm test
+
+      - name: Download Microsoft.Web.WebView2 NuGet
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path _nuget, dist | Out-Null
+          if (Get-Command nuget -ErrorAction SilentlyContinue) {
+            nuget install Microsoft.Web.WebView2 -ExcludeVersion -OutputDirectory _nuget
+          } else {
+            Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2' -OutFile _wv2.zip
+            Expand-Archive -Path _wv2.zip -DestinationPath _nuget\Microsoft.Web.WebView2 -Force
+          }
+          $libDir = Get-ChildItem "_nuget\Microsoft.Web.WebView2\lib" -Directory | Where-Object { $_.Name -match '^net4' } | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          Copy-Item "$libDir\Microsoft.Web.WebView2.Core.dll" dist\ -Force
+          Copy-Item "$libDir\Microsoft.Web.WebView2.WinForms.dll" dist\ -Force
+          Copy-Item "_nuget\Microsoft.Web.WebView2\runtimes\win-x64\native\WebView2Loader.dll" dist\ -Force
+
+      - name: Compile XiaoJingStudio.cs (WinForms + WebView2)
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
+          & $csc /nologo /target:winexe /optimize+ /platform:x64 /utf8output `
+            /win32icon:ui\xiaojing.ico `
+            /out:dist\XiaoJingStudio.exe `
+            /reference:dist\Microsoft.Web.WebView2.Core.dll `
+            /reference:dist\Microsoft.Web.WebView2.WinForms.dll `
+            /reference:System.Windows.Forms.dll `
+            /reference:System.Drawing.dll `
+            /reference:System.dll `
+            /reference:System.Core.dll `
+            launcher\XiaoJingStudio.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package XiaoJingStudio-win-x64.zip
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse -Force src dist\src
+          Copy-Item -Recurse -Force ui dist\ui
+          if (Test-Path docs) { Copy-Item -Recurse -Force docs dist\docs }
+          Copy-Item -Force package.json, README.md dist\
+          Remove-Item -Recurse -Force dist\data -ErrorAction SilentlyContinue
+          Compress-Archive -Path dist\* -DestinationPath XiaoJingStudio-win-x64.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XiaoJingStudio-win-x64
+          path: XiaoJingStudio-win-x64.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: XiaoJingStudio-win-x64.zip
+          generate_release_notes: true

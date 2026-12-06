@@ -1,6 +1,7 @@
 import { readResponseBytesLimited } from './http-utils.mjs';
+import { callSpeechAdapter } from './api-adapters.mjs';
 /**
- * 直连本地 voxd TTS 客户端（127.0.0.1:8765，完全不依赖 DSH）。
+ * 多模式语音合成客户端：支持浏览器原生 speechSynthesis / 云端 OpenAI /v1/audio/speech / 本地 voxd。
  * 音频按内容哈希缓存在 data/voice-cache/ 中。
  */
 import crypto from 'node:crypto';
@@ -25,16 +26,26 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
 
   async function probe() {
     const cfg = configStore.load();
-    const base = String(cfg.tts?.baseUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+    const tts = cfg.tts || {};
+    const mode = String(tts.mode || 'voxd').trim();
+    if (mode === 'browser') {
+      return { ok: true, mode: 'browser', clientSide: true, detail: '浏览器原生 speechSynthesis（已就绪）' };
+    }
+    const base = String(tts.baseUrl || (mode === 'openai-speech' ? 'https://api.openai.com/v1' : 'http://127.0.0.1:8765')).replace(/\/+$/, '');
+    if (mode === 'openai-speech') {
+      const apiKey = configStore.getSecret?.('tts:apiKey', tts.apiKeyEnv || '') || '';
+      const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(base);
+      return { ok: Boolean(base && (apiKey || isLocal)), mode: 'openai-speech', baseUrl: base, model: tts.model || 'tts-1', voice: tts.voice || 'alloy', hasKey: Boolean(apiKey) };
+    }
     try {
       const res = await fetchImpl(`${base}/health`, { signal: AbortSignal.timeout(2000) });
-      return { ok: res.ok, status: res.status, baseUrl: base };
+      return { ok: res.ok, mode: 'voxd', status: res.status, baseUrl: base };
     } catch {
       try {
         const res2 = await fetchImpl(`${base}/v1/characters`, { signal: AbortSignal.timeout(2000) });
-        return { ok: res2.ok, status: res2.status, baseUrl: base };
+        return { ok: res2.ok, mode: 'voxd', status: res2.status, baseUrl: base };
       } catch (err) {
-        return { ok: false, baseUrl: base, error: String(err?.message || err).slice(0, 100) };
+        return { ok: false, mode: 'voxd', baseUrl: base, error: String(err?.message || err).slice(0, 100) };
       }
     }
   }
@@ -43,15 +54,51 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
   async function synthesize(text) {
     const cfg = configStore.load();
     const tts = cfg.tts || {};
+    const mode = String(tts.mode || 'voxd').trim();
     const spoken = cleanTextForSpeech(text, tts.maxChars || 140);
     if (!spoken) throw new Error('没有可合成语音的文字');
+    if (mode === 'browser') {
+      return { ok: true, mode: 'browser', clientSide: true, audioUrl: '', text: spoken };
+    }
     fs.mkdirSync(voiceDir, { recursive: true });
+
+    if (mode === 'openai-speech') {
+      const base = String(tts.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      const model = String(tts.model || 'tts-1').trim();
+      const voice = String(tts.voice || 'alloy').trim();
+      const apiKey = configStore.getSecret?.('tts:apiKey', tts.apiKeyEnv || '') || '';
+      const key = crypto.createHash('sha1').update(`openai-speech|${base}|${model}|${voice}|${spoken}`).digest('hex');
+      for (const ext of ['.mp3', '.wav']) {
+        const f = path.join(voiceDir, `${key}${ext}`);
+        if (fs.existsSync(f) && fs.statSync(f).size > 44) {
+          return { ok: true, mode, key, audioUrl: `/api/tts/audio/${key}`, cached: true, text: spoken, mimeType: ext === '.wav' ? 'audio/wav' : 'audio/mpeg' };
+        }
+      }
+      if (inFlight.has(key)) return inFlight.get(key);
+      const task = (async () => {
+        const out = await callSpeechAdapter({
+          baseURL: base,
+          apiKey,
+          model,
+          voice,
+          input: spoken,
+          format: 'mp3',
+          timeoutMs: Number(tts.timeoutMs) || 45000,
+          fetchImpl,
+        });
+        if (!out.buf?.length || out.buf.length <= 44) throw new Error('云端 TTS 返回了空音频');
+        fs.writeFileSync(path.join(voiceDir, `${key}${out.ext}`), out.buf);
+        return { ok: true, mode, key, audioUrl: `/api/tts/audio/${key}`, cached: false, text: spoken, mimeType: out.contentType };
+      })();
+      inFlight.set(key, task);
+      try { return await task; } finally { if (inFlight.get(key) === task) inFlight.delete(key); }
+    }
 
     const base = String(tts.baseUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
     const key = crypto.createHash('sha1').update(`${base}|${tts.character || ''}|${spoken}`).digest('hex');
     const wavFile = path.join(voiceDir, `${key}.wav`);
     if (fs.existsSync(wavFile) && fs.statSync(wavFile).size > 44) {
-      return { ok: true, key, audioUrl: `/api/tts/audio/${key}`, cached: true, text: spoken };
+      return { ok: true, mode: 'voxd', key, audioUrl: `/api/tts/audio/${key}`, cached: true, text: spoken };
     }
 
     if (inFlight.has(key)) return inFlight.get(key);
@@ -72,19 +119,25 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
     const buf = await readResponseBytesLimited(res, 16 * 1024 * 1024);
     if (buf.length <= 44) throw new Error('本地 TTS 返回了空音频');
     fs.writeFileSync(wavFile, buf);
-    return { ok: true, key, audioUrl: `/api/tts/audio/${key}`, cached: false, text: spoken };
+    return { ok: true, mode: 'voxd', key, audioUrl: `/api/tts/audio/${key}`, cached: false, text: spoken };
     })();
     inFlight.set(key, task);
     try { return await task; } finally { if (inFlight.get(key) === task) inFlight.delete(key); }
   }
 
-  function readAudio(key) {
+  function readAudioWithMime(key) {
     const safe = String(key ?? '').replace(/[^a-f0-9]/gi, '');
     if (!safe || safe !== String(key ?? '')) return null;
-    const file = path.join(voiceDir, `${safe}.wav`);
-    if (!fs.existsSync(file)) return null;
-    return fs.readFileSync(file);
+    for (const [ext, mimeType] of [['.mp3', 'audio/mpeg'], ['.wav', 'audio/wav']]) {
+      const file = path.join(voiceDir, `${safe}${ext}`);
+      if (fs.existsSync(file)) return { bytes: fs.readFileSync(file), mimeType };
+    }
+    return null;
   }
 
-  return { probe, synthesize, readAudio };
+  function readAudio(key) {
+    return readAudioWithMime(key)?.bytes || null;
+  }
+
+  return { probe, synthesize, readAudio, readAudioWithMime };
 }

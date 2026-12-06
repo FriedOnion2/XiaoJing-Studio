@@ -746,6 +746,7 @@ export async function registerAuditFixTests(test) {
       assert.equal(cancelled, true, '超限时应及时调用 reader.cancel()');
 
       // 3) OPT-13: TTS 同键并发仅发起 1 次上游合成，失败不落盘半成品
+      cfg.save({ tts: { mode: 'voxd' } });
       let ttsCalls = 0;
       let releaseTts;
       const wavMock = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(60, 1)]);

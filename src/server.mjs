@@ -35,6 +35,7 @@ import { createVisionEngine } from './vision.mjs';
 import { createImageSourceFinder } from './image-source.mjs';
 import { createMcpClient } from './mcp-client.mjs';
 import { createDirectChatService } from './direct-chat.mjs';
+import { probeLocalEmbeddingOnFirstBoot } from './onboarding.mjs';
 import { sendJson } from './routes/http.mjs';
 import { createCoreRoutes } from './routes/core-routes.mjs';
 import { createMemoryRoutes } from './routes/memory-routes.mjs';
@@ -62,6 +63,9 @@ const STATIC_UI_FILES = new Set([
   '/', '/index.html', '/styles.css', '/app.js', '/common.js', '/capabilities.js', '/evolution.js', '/verify.js',
   '/xiaojing.png', '/xiaojing.ico', '/favicon.ico',
   '/character/idle-loop.mp4',
+  '/character/speaking.png',
+  '/character/pushback.png',
+  '/character/sleepy.png',
 ]);
 
 function isLoopbackOrigin(origin) {
@@ -252,13 +256,13 @@ export function createXiaoJingApp({
     try {
       if (req.method === 'GET' && pathname.startsWith('/api/tts/audio/')) {
         const key = pathname.slice('/api/tts/audio/'.length);
-        const bytes = ttsClient.readAudio(key);
-        if (!bytes) {
+        const entry = ttsClient.readAudioWithMime?.(key);
+        if (!entry?.bytes) {
           sendJson(res, 404, { ok: false, error: '音频不存在' });
           return;
         }
-        res.writeHead(200, { 'content-type': 'audio/wav', 'cache-control': 'private, max-age=3600' });
-        res.end(bytes);
+        res.writeHead(200, { 'content-type': entry.mimeType || 'audio/wav', 'cache-control': 'private, max-age=3600' });
+        res.end(entry.bytes);
         return;
       }
       if (req.method === 'GET' && pathname === '/api/traces/stream') {
@@ -307,6 +311,9 @@ export function createXiaoJingApp({
           stage: 'info',
           summary: `小鲸独立客户端服务已启动：http://${host}:${addr.port}（无 DSH 依赖）`,
         });
+        if (configStore.isFirstBootConfig?.()) {
+          void probeLocalEmbeddingOnFirstBoot(configStore, { fetchImpl }).catch(() => {});
+        }
         if (configStore.load().qq?.enabled) {
           void (async () => {
             try {

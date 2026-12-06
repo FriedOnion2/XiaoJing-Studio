@@ -31,7 +31,9 @@ import { importMemoriesIncremental } from "../../src/memory-import.mjs";
 import { createImageSourceFinder, dataUrlToImageInput, hasImageSourceIntent } from "../../src/image-source.mjs";
 import { detectKnowledgeGapFallback, runChatWithProactiveSearch } from "../../src/proactive-search.mjs";
 import { createMcpClient } from "../../src/mcp-client.mjs";
-import { bootstrapWorkspace, getOnboardingStatus } from "../../src/onboarding.mjs";
+import { bootstrapWorkspace, getOnboardingStatus, probeLocalEmbeddingOnFirstBoot } from "../../src/onboarding.mjs";
+import { createConfigStore, createDefaultConfig } from "../../src/config.mjs";
+import { createTtsClient } from "../../src/tts.mjs";
 import { assertIsolated, createMockAgySpawn, makeTempDir, testConfig, testConfig as makeIsoStore } from "../helpers/isolated-env.mjs";
 
 export async function registerServerCapabilitiesMcpTests(test) {
@@ -51,7 +53,7 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
   };
 
   const { spawnImpl } = createMockAgySpawn();
-  testConfig(tmp);
+  testConfig(tmp, { llm: { activeProviderId: 'antigravity-hydrogen-low' } });
   const app = createXiaoJingApp({ dataDir: tmp, fetchImpl: mockFetch, spawnImpl });
   // 测试强制使用临时 SQLite，绝不触碰真实共享库
   assertIsolated(tmp, { ...app.configStore.load().paths, dataDir: app.configStore.dataDir });
@@ -353,7 +355,7 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
   await test('llm-429-fallback: 主通道触发429时自动跨模型家族切备选并在冷却期内零延迟直连', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-429fb-'));
     try {
-      const store = makeIsoStore(tmp);
+      const store = makeIsoStore(tmp, { llm: { activeProviderId: 'antigravity-hydrogen-low' } });
       const trace = createTraceHub({ dataDir: tmp });
       const ledger = createBudgetLedger(store);
       const calls = [];
@@ -576,6 +578,150 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
       assert.equal(sawMcpOutput, true);
       assert.ok(chatRes.result.text.includes('Rust 生命周期要点'));
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test('github-cloud-onboarding: 无agy/8098离线不报错 + 关键词模式就绪 + 云端开箱引导与核心独立评分', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-gh-ob-'));
+    let app;
+    try {
+      const wsDir = path.join(tmp, 'ws', 'core');
+      const db = path.join(tmp, 'continuity.sqlite');
+      const defNoAgy = createDefaultConfig(tmp, { hasAgy: false });
+      assert.equal(defNoAgy.llm.activeProviderId, 'default-openai');
+      assert.equal(defNoAgy.thinking.mode, 'inherit');
+      assert.equal(defNoAgy.evolution.mode, 'inherit');
+      assert.equal(defNoAgy.vision.mode, 'inherit');
+      assert.equal(defNoAgy.tts.mode, 'browser');
+
+      const store = createConfigStore({ dataDir: tmp });
+      store.save({
+        ...defNoAgy,
+        paths: {
+          homeDir: tmp, coreDir: wsDir, autonomousDir: path.join(tmp, 'ws', 'autonomous'),
+          continuityDb: db, localContinuityDb: db, vaultDb: '', dshSourceContinuityDb: '',
+          identityFile: path.join(wsDir, 'IDENTITY.md'), qunFile: path.join(wsDir, 'QUN.md'),
+          loopFile: path.join(wsDir, 'LOOP.md'), knowledgeFile: path.join(wsDir, 'KNOWLEDGE.md'),
+        },
+        qq: { enabled: false },
+        autonomous: { enabled: false },
+      });
+
+      const bootProbe = await probeLocalEmbeddingOnFirstBoot(store, { fetchImpl: async () => { throw new Error('ECONNREFUSED'); }, timeoutMs: 200 });
+      assert.equal(bootProbe.probed, true);
+      assert.equal(bootProbe.bgeOnline, false);
+      assert.equal(bootProbe.mode, 'keyword');
+      assert.equal(store.load().memory.embedding.mode, 'keyword');
+
+      const mem = createMemoryEngine(store, { fetchImpl: async () => { throw new Error('offline'); } });
+      const bgeInfo = await mem.probeBge();
+      assert.equal(bgeInfo.keywordOnly, true);
+      assert.equal(bgeInfo.mode, 'keyword');
+      const capTest = await testCapabilityConnection({ configStore: store, llmEngine: {}, memoryEngine: mem, role: 'memory_embed' });
+      assert.equal(capTest.ok, true);
+      assert.equal(capTest.keywordOnly, true);
+
+      app = createXiaoJingApp({ dataDir: tmp, fetchImpl: async () => { throw new Error('offline'); } });
+      const started = await app.listen(0, '127.0.0.1');
+      const headers = { 'content-type': 'application/json', 'x-xj-token': started.token };
+      const resOb = await fetch(`${started.url}/api/onboarding/quick-setup`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ roleName: '云端小鲸', ownerTitle: '朋友', provider: { presetId: 'deepseek', apiKey: 'sk-cloud-demo-123456' } }),
+      });
+      const jOb = await resOb.json();
+      assert.equal(jOb.ok, true);
+      assert.equal(jOb.onboarding.needsOnboarding, false);
+      assert.equal(jOb.onboarding.modelReady, true);
+
+      const ovBeforeMem = await (await fetch(`${started.url}/api/overview`, { headers })).json();
+      assert.equal(ovBeforeMem.independence.totalCore, 4);
+      assert.equal(ovBeforeMem.independence.detachedScore, 3);
+      app.memoryEngine.addMemory({ title: '初遇', text: '云端小鲸首条记忆', asyncEmbed: false });
+      const ov = await (await fetch(`${started.url}/api/overview`, { headers })).json();
+      assert.equal(ov.independence.totalCore, 4);
+      assert.equal(ov.independence.detachedScore, 4);
+      assert.equal(ov.independence.items.find((i) => i.key === 'bge')?.optional, true);
+      assert.equal(ov.independence.items.find((i) => i.key === 'tts')?.independent, true);
+    } finally {
+      if (app) await app.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test('memory-embed-rebuild-and-tts-modes: 换维度清理重建向量 + Gemini端点拼接 + 浏览器/云端TTS', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-emb-tts-'));
+    let app;
+    try {
+      const store = makeIsoStore(tmp);
+      let curDims = 2;
+      let curModel = 'old-emb-2d';
+      const seenUrls = [];
+      const mockFetch = async (url, init) => {
+        const u = String(url);
+        seenUrls.push({ url: u, auth: init?.headers?.authorization || '' });
+        if (u.includes('/models')) return Response.json({ data: [{ id: curModel }] });
+        if (u.includes('/embeddings')) {
+          const vec = curDims === 2 ? [1, 0] : [0, 1, 0, 0];
+          return Response.json({ model: curModel, data: [{ embedding: vec }] });
+        }
+        if (u.includes('/audio/speech')) {
+          const mp3Mock = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64, 7)]);
+          return new Response(mp3Mock, { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+        }
+        throw new Error(`unexpected: ${u}`);
+      };
+
+      store.save({ memory: { bgeEnabled: true, embedding: { mode: 'external', enabled: true, baseURL: 'https://old.example/v1', model: 'old-emb-2d' } } });
+      app = createXiaoJingApp({ dataDir: tmp, fetchImpl: mockFetch });
+      const started = await app.listen(0, '127.0.0.1');
+      const headers = { 'content-type': 'application/json', 'x-xj-token': started.token };
+
+      app.memoryEngine.addMemory({ title: '测试1', text: '旧维度记忆一条', asyncEmbed: false });
+      app.memoryEngine.addMemory({ title: '测试2', text: '旧维度记忆二条', asyncEmbed: false });
+      await app.memoryEngine.backfillVectors(10);
+      assert.equal(app.memoryEngine.stats().vectorModels[0].dimensions, 2);
+
+      // 切换为 Gemini OpenAI 兼容 /v1beta/openai (4维)，不应出现 /v1beta/openai/v1/embeddings
+      curDims = 4;
+      curModel = 'text-embedding-004';
+      importCapabilityConfig(app.configStore, {
+        role: 'memory_embed',
+        payload: { baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai', apiKey: 'AIza-emb-test', model: 'text-embedding-004', dimensions: 4 },
+      });
+      const rReb = await fetch(`${started.url}/api/memory/rebuild-vectors`, {
+        method: 'POST', headers, body: JSON.stringify({ forceRebuild: true, purgeMismatch: true, limit: 20 }),
+      });
+      const jReb = await rReb.json();
+      assert.equal(jReb.result.ok, true);
+      assert.equal(jReb.result.deleted, 2);
+      assert.equal(jReb.result.updated, 2);
+      assert.equal(jReb.stats.vectorModels.length, 1);
+      assert.equal(jReb.stats.vectorModels[0].dimensions, 4);
+      assert.ok(seenUrls.some((x) => x.url === 'https://generativelanguage.googleapis.com/v1beta/openai/embeddings'));
+
+      // 测试 TTS 浏览器模式 & 云端 /v1/audio/speech 模式
+      app.configStore.save({ tts: { enabled: true, mode: 'browser' } });
+      const ttsClient = createTtsClient(app.configStore, { fetchImpl: mockFetch });
+      const bRes = await ttsClient.synthesize('浏览器原生朗读测试。');
+      assert.equal(bRes.clientSide, true);
+      assert.equal(bRes.mode, 'browser');
+
+      app.configStore.save({ tts: { enabled: true, mode: 'openai-speech', baseUrl: 'https://tts.example/v1', model: 'tts-1', voice: 'alloy' } });
+      app.configStore.setSecret('tts:apiKey', 'sk-tts-cloud');
+      const spRes = await (await fetch(`${started.url}/api/tts/speak`, {
+        method: 'POST', headers, body: JSON.stringify({ text: '云端语音测试。' }),
+      })).json();
+      assert.equal(spRes.ok, true);
+      assert.equal(spRes.mode, 'openai-speech');
+      assert.ok(spRes.audioUrl.startsWith('/api/tts/audio/'));
+      const audioHttp = await fetch(`${started.url}${spRes.audioUrl}?token=${encodeURIComponent(started.token)}`);
+      assert.equal(audioHttp.status, 200);
+      assert.equal(audioHttp.headers.get('content-type'), 'audio/mpeg');
+      assert.ok(seenUrls.some((x) => x.url === 'https://tts.example/v1/audio/speech' && x.auth === 'Bearer sk-tts-cloud'));
+    } finally {
+      if (app) await app.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

@@ -189,7 +189,9 @@ await test('vision: 默认氢识图（失败自动降级备选）、QQ提图、B
     assert.deepEqual(htmlImgs, ['https://img.example.org/cover.jpg', 'https://example.org/photo.png']);
 
     // 2) Vision 引擎优先调用 gemini-4-hydrogen-low，失败自动降级 claude-sonnet-5-5-low
-    const cfg = testConfig(tmp);
+    const cfg = testConfig(tmp, {
+      vision: { mode: 'agy-cli', model: 'gemini-4-hydrogen-low', fallbackMode: 'agy-cli', fallbackModel: 'claude-sonnet-5-5-low' },
+    });
     const traceHub = createTraceHub({ dataDir: tmp });
     const triedModels = [];
     let failFirst = true;
@@ -359,7 +361,7 @@ await test('interest-verify-self-awareness: 同步真实兴趣权重、验证完
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-all7a-'));
     const origFetch = globalThis.fetch;
     try {
-      const store = makeIsoStore(tmp);
+      const store = makeIsoStore(tmp, { llm: { activeProviderId: 'antigravity-hydrogen-low' } });
       const trace = createTraceHub({ dataDir: tmp });
       const ledger = createBudgetLedger(store);
       const calls = [];
