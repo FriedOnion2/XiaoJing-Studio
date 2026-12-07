@@ -14,6 +14,10 @@ data/
 *.lnk
 启动小鲸独立舱.bat
 
+# 个人立绘媒体文件（仓库默认留空，用户在客户端内自由导入到 data/character/）
+ui/character/*
+!ui/character/.gitkeep
+
 # 系统与编辑器临时文件
 .DS_Store
 Thumbs.db

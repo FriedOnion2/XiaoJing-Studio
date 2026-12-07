@@ -64,6 +64,7 @@
             <label class="check-label"><input type="checkbox" id="chkChatVoice" /> 语音朗读</label>
           </div>
           <div class="row gap-8">
+            <button class="btn btn-ghost btn-sm" id="btnToggleStage">隐藏立绘</button>
             <button class="btn btn-ghost btn-sm" id="btnToggleInspector">透视面板</button>
             <button class="btn btn-danger-ghost btn-sm" id="btnClearChat">清空对话</button>
           </div>
@@ -119,8 +120,21 @@
 
           <aside class="chat-stage card" id="chatStage">
             <div class="stage-frame" id="stageFrame">
-              <video id="stageVideo" class="stage-portrait" src="/character/idle-loop.mp4" autoplay loop muted playsinline></video>
-              <img id="stageSpeakingImg" class="stage-portrait hidden" src="/character/speaking.png" alt="小鲸说话中" />
+              <video id="stageIdleVideo" class="stage-portrait hidden" autoplay loop muted playsinline></video>
+              <img id="stageIdleImg" class="stage-portrait hidden" alt="待机立绘" />
+              <video id="stageSpeakingVideo" class="stage-portrait hidden" autoplay loop muted playsinline></video>
+              <img id="stageSpeakingImg" class="stage-portrait hidden" alt="说话立绘" />
+              <div id="stageEmptyPlaceholder" class="stage-empty hidden">
+                <div class="stage-empty-orb">🐋</div>
+                <div class="stage-empty-title">可选立绘舞台</div>
+                <div class="muted stage-empty-sub">支持自由导入 PNG / JPG / WebP / GIF / MP4 / WebM</div>
+              </div>
+            </div>
+            <div class="stage-controls">
+              <input id="stageFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm" style="display:none;" />
+              <button class="btn btn-ghost btn-sm" id="btnImportIdleStage" type="button">导入待机</button>
+              <button class="btn btn-ghost btn-sm" id="btnImportSpeakStage" type="button">导入说话</button>
+              <button class="btn btn-danger-ghost btn-sm hidden" id="btnClearStage" type="button">清除</button>
             </div>
           </aside>
 

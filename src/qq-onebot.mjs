@@ -499,6 +499,8 @@ export function createQqOneBotService({
         maxDirectivesPerRound: cfg.explore?.maxDirectivesPerRound ?? 4,
         maxTotalLookups: cfg.explore?.maxTotalLookups ?? 24,
         correlationId: corrId,
+        fetchImpl,
+        lookupImpl,
       });
 
       const imgOut = await prepareOutboundImages(result.text, { dataDir: configStore.dataDir, fetchImpl, lookupImpl });
@@ -512,7 +514,12 @@ export function createQqOneBotService({
           meta: { convKey, errors: imgOut.errors },
         });
       }
-      const replyText = normalizeHumanReply(imgOut.cleanText);
+      const imgFailNote = (imgOut.targets.length > 0 && !imgOut.images.length && imgOut.errors.length)
+        ? `（图片发送失败：${imgOut.errors.map((e) => e.error).join('；').slice(0, 80)}）`
+        : '';
+      const replyText = normalizeHumanReply(
+        imgFailNote ? `${imgOut.cleanText ? `${imgOut.cleanText}\n` : ''}${imgFailNote}` : imgOut.cleanText,
+      );
       if (!replyText && !imgOut.images.length) {
         traceHub.record({
           correlationId: corrId,

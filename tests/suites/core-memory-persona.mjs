@@ -433,4 +433,44 @@ await test('vault: 临时 SQLite 只读画像、FTS/LIKE、逐字流式指令与
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
+await test('lifecycle-8097: 按需拉起与释放本机8097记忆整理模型及降级evidence标记', async () => {
+  const tmp = makeTempDir();
+  try {
+    const configStore = testConfig(tmp);
+    configStore.save({
+      memory: {
+        bgeEnabled: false,
+        llm: { mode: 'external', baseURL: 'http://127.0.0.1:8097/v1', model: 'qwen2.5-14b-instruct', autoConsolidateWithLlm: true },
+      },
+    });
+    const memoryEngine = createMemoryEngine(configStore);
+    const fakeScript = path.join(tmp, 'start-local-memory-model.ps1');
+    fs.writeFileSync(fakeScript, '# mock', 'utf8');
+    const spawnCalls = [];
+    const mockSpawn = (_cmd, args) => {
+      spawnCalls.push(args.join(' '));
+      const ee = new EventEmitter();
+      ee.kill = () => {};
+      queueMicrotask(() => ee.emit('close', 0));
+      return ee;
+    };
+    const life = createMemoryLifecycle({
+      configStore,
+      memoryEngine,
+      localModelScript: fakeScript,
+      fetchImpl: async () => { throw new Error('offline'); },
+      spawnImpl: mockSpawn,
+      llmEngine: { chat: async () => { throw new Error('model_err'); } },
+    });
+    life.ingestChatTurn({ userText: '周末陪我去看看海边的新咖啡店', replyText: '好呀老爹' });
+    const res = await life.consolidateStaging({ useLlm: true, forceAll: true });
+    assert.equal(res.promoted, 1);
+    assert.equal(spawnCalls.length, 2, '应在整理前拉起8097并在结束后释放显存');
+    assert.ok(spawnCalls[0].includes('start-local-memory-model.ps1'));
+    assert.ok(spawnCalls[1].includes('--port\\s+8097'));
+    const mems = memoryEngine.listItems({ limit: 5 });
+    assert.equal(mems[0].payload.evidence, '一手', 'LLM调用失败降级时不得误标为提炼');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
 }

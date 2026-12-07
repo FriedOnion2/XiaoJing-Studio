@@ -4,12 +4,13 @@ import { isAgyCliProvider } from '../llm.mjs';
 import { AGY_INSTALL_CMD, resolveAgyBinary } from '../agy-cli.mjs';
 import { probeTcpPort } from '../qq-onebot.mjs';
 import { getOnboardingStatus } from '../onboarding.mjs';
+import { clearStageAsset, importStageAsset, resolveStageState } from '../stage-assets.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCoreRoutes({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, memoryVault, memoryLifecycle,
   webExplorer, biliExplorer, ttsClient, exploreCache, interestLoop, mcpClient, qqService,
-  autonomousLoop,
+  autonomousLoop, dataDir, uiDir,
 }) {
   let probeCache = { at: 0, data: null, pending: null };
 
@@ -162,8 +163,25 @@ export function createCoreRoutes({
           cacheCount: exploreCache.listRecent(60).length,
           interestGraph: interestLoop.loadGraph(),
         },
+        stage: resolveStageState({ configStore, dataDir, uiDir }),
         traceStats: traceHub.stats(),
       });
+    }],
+    ['GET /api/stage', async (_req, res) => {
+      sendJson(res, 200, { ok: true, stage: resolveStageState({ configStore, dataDir, uiDir }) });
+    }],
+    ['POST /api/stage/import', async (req, res) => {
+      const body = await readJsonBody(req, 18 * 1024 * 1024);
+      const imported = importStageAsset(dataDir, { slot: body.slot, dataUrl: body.dataUrl });
+      configStore.save({ ui: { stageEnabled: true } });
+      traceHub.record({ channel: 'system', stage: 'info', summary: `已导入自定义${imported.slot === 'speaking' ? '说话' : '待机'}立绘（${imported.fileName}）` });
+      sendJson(res, 200, { ok: true, imported, stage: resolveStageState({ configStore, dataDir, uiDir }) });
+    }],
+    ['POST /api/stage/clear', async (req, res) => {
+      const body = await readJsonBody(req);
+      const cleared = clearStageAsset(dataDir, { slot: body.slot || 'all' });
+      traceHub.record({ channel: 'system', stage: 'info', summary: `已清除自定义立绘（${body.slot || 'all'}）` });
+      sendJson(res, 200, { ok: true, cleared, stage: resolveStageState({ configStore, dataDir, uiDir }) });
     }],
     ['POST /api/config', async (req, res) => {
       const body = await readJsonBody(req);

@@ -154,7 +154,7 @@ export async function runAgyChat({
   const rawPrompt = buildAgyPrompt({ system, messages });
   // Windows CreateProcessW 命令行上限 32,767 字符，安全截断避免超长报错
   const promptText = rawPrompt.length > 24000 ? `${rawPrompt.slice(0, 23980)}\n` : rawPrompt;
-  const effectiveTimeoutMs = Math.min(Math.max(15000, Number(timeoutMs) || 55000), 55000);
+  const effectiveTimeoutMs = Math.min(Math.max(15000, Number(timeoutMs) || 55000), 90000);
   const sec = Math.max(15, Math.round(effectiveTimeoutMs / 1000));
   const args = [
     '--model', model,
@@ -181,7 +181,8 @@ export async function runAgyChat({
       });
     } catch (err) {
       lastErr = err;
-      if (attempt >= retries || emittedAny) throw err;
+      const noRetryErr = /invalid model selection|not recognized as a known model|429|RESOURCE_EXHAUSTED|quota\s*reached|credits balance|响应超时|timeout/i.test(String(err?.message || ''));
+      if (attempt >= retries || emittedAny || noRetryErr) throw err;
       await new Promise((r) => setTimeout(r, 800));
     }
   }

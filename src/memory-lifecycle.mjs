@@ -5,10 +5,12 @@
  *   3. 写入重要性门控 + 48 小时暂存区（Staging），杜绝寒暄废话污染长期库；
  *   4. 睡眠期整合（Sleep-time Compute）：清理过期暂存、合并提炼、检测事实替代并补算向量。
  */
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
+import { resolveRoleTarget } from './capability-router.mjs';
 
 const LOW_SIGNAL_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|呵+|嗯+|哦+|好呀|好的|行|ok|收到|谢谢|拜拜|摸摸|抱抱|晚安呀|辛苦了|加油)[！!。.~～?？\s]*$/i;
 const HIGH_SIGNAL_RE = /记住|别忘|不要忘|记得|以后|约定|答应|答应你|答应我|提醒我|我喜欢|我讨厌|我不喜欢|我不吃|我爱吃|习惯|生日|目标|计划|决定|重要|一定|改成|换成|已经结束|不再/;
@@ -62,7 +64,15 @@ function compactToSummary(prevSummary, evictedMessages, maxChars = 520) {
   return `…${merged.slice(-(maxChars - 1))}`;
 }
 
-export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = null, traceHub = null }) {
+export function createMemoryLifecycle({
+  configStore,
+  memoryEngine,
+  llmEngine = null,
+  traceHub = null,
+  localModelScript = 'F:\\whale-embed\\start-local-memory-model.ps1',
+  fetchImpl = globalThis.fetch,
+  spawnImpl = spawn,
+}) {
   const dataDir = configStore.dataDir;
   const shortTermFile = path.join(dataDir, 'short-term-memory.json');
   const stagingFile = path.join(dataDir, 'memory-staging.json');
@@ -346,6 +356,46 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
         byScope.get(key).push(it);
       }
 
+      const runPowerShell = (args, timeoutMs = 65000) => new Promise((resolve) => {
+        let settled = false;
+        let child;
+        try {
+          child = spawnImpl('powershell.exe', args, { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+        } catch {
+          return resolve(false);
+        }
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { child.kill(); } catch {}
+          resolve(false);
+        }, timeoutMs);
+        child.on('error', () => { if (!settled) { settled = true; clearTimeout(timer); resolve(false); } });
+        child.on('close', (code) => { if (!settled) { settled = true; clearTimeout(timer); resolve(code === 0); } });
+      });
+
+      const ensureOnDemandLocal8097 = async () => {
+        if (!useLlm || !llmEngine || !byScope.size) return async () => {};
+        let target;
+        try { target = resolveRoleTarget(configStore, 'memory_llm'); } catch { return async () => {}; }
+        const baseURL = String(target?.provider?.baseURL || '').trim();
+        if (!/^https?:\/\/(?:127\.0\.0\.1|localhost):8097(?:\/|$)/i.test(baseURL)) return async () => {};
+        if (!localModelScript || !fs.existsSync(localModelScript)) return async () => {};
+        try {
+          const h = await fetchImpl('http://127.0.0.1:8097/health', { signal: AbortSignal.timeout(2000) });
+          if (h?.ok) return async () => {};
+        } catch {}
+        const startedOk = await runPowerShell(['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', localModelScript], 65000);
+        if (!startedOk) return async () => {};
+        traceHub?.record({ channel: 'system', stage: 'info', summary: '已按需拉起本机 8097 记忆整理模型' });
+        return async () => {
+          const stopCmd = "Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--port\\s+8097\\b' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+          await runPowerShell(['-NoProfile', '-Command', stopCmd], 10000);
+          traceHub?.record({ channel: 'system', stage: 'info', summary: '记忆整理完成，已关闭按需拉起的 8097 释放显存' });
+        };
+      };
+
+      const releaseLocal8097 = await ensureOnDemandLocal8097();
       try {
         for (const group of byScope.values()) {
           const sample = group[0];
@@ -353,6 +403,7 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
           let consolidatedQuote = group.find((g) => g.quote)?.quote || '';
           let maxScore = Math.max(...group.map((g) => Number(g.score || 45)));
           const anyEmotional = group.some((g) => g.emotional);
+          let usedLlmSuccess = false;
 
           if (useLlm && llmEngine && group.length >= 1) {
             try {
@@ -369,6 +420,7 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
               });
               if (res?.text && res.text.trim().length >= 8) {
                 consolidatedText = res.text.trim().slice(0, 800);
+                usedLlmSuccess = true;
               }
             } catch {}
           }
@@ -377,7 +429,7 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
             title: group.length > 1 ? `${sample.title}（整合${group.length}轮）` : sample.title,
             text: consolidatedText,
             quote: consolidatedQuote,
-            evidence: useLlm ? '提炼' : '一手',
+            evidence: usedLlmSuccess ? '提炼' : '一手',
             visibility: sample.visibility,
             platform: sample.platform,
             scopeKey: sample.scopeKey,
@@ -391,6 +443,7 @@ export function createMemoryLifecycle({ configStore, memoryEngine, llmEngine = n
           promoted += group.length;
         }
       } finally {
+        await releaseLocal8097();
         const latest = loadStaging();
         latest.items = consumedIds.size
           ? latest.items.filter((it) => !it.id || !consumedIds.has(it.id))

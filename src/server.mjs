@@ -44,6 +44,7 @@ import { createChatRoutes } from './routes/chat-routes.mjs';
 import { createChannelRoutes } from './routes/channel-routes.mjs';
 import { createExploreRoutes } from './routes/explore-routes.mjs';
 import { createEvolutionRoutes } from './routes/evolution-routes.mjs';
+import { resolveCharacterStaticFile } from './stage-assets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(APP_ROOT, 'ui');
@@ -55,17 +56,18 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
   '.ico': 'image/x-icon',
   '.wav': 'audio/wav',
   '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
 };
 const STATIC_UI_FILES = new Set([
   '/', '/index.html', '/styles.css', '/app.js', '/common.js', '/capabilities.js', '/evolution.js', '/verify.js',
   '/xiaojing.png', '/xiaojing.ico', '/favicon.ico',
-  '/character/idle-loop.mp4',
-  '/character/speaking.png',
-  '/character/pushback.png',
-  '/character/sleepy.png',
 ]);
 
 function isLoopbackOrigin(origin) {
@@ -176,7 +178,7 @@ export function createXiaoJingApp({
     ...createCoreRoutes({
       configStore, traceHub, personaEngine, memoryEngine, budgetLedger, memoryVault, memoryLifecycle,
       webExplorer, biliExplorer, ttsClient, exploreCache, interestLoop, mcpClient, qqService,
-      autonomousLoop,
+      autonomousLoop, dataDir, uiDir: UI_DIR,
     }),
     ...createMemoryRoutes({
       configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle,
@@ -216,6 +218,23 @@ export function createXiaoJingApp({
 
     if (req.method === 'GET' && pathname === '/api/health') {
       sendJson(res, 200, { ok: true, app: 'xiaojing-studio', port: Number(server.address()?.port || configStore.load().server?.port || 3210) });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname.startsWith('/character/')) {
+      const charAsset = resolveCharacterStaticFile(pathname, { dataDir, uiDir: UI_DIR });
+      if (!charAsset) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      const buf = fs.readFileSync(charAsset.filePath);
+      res.writeHead(200, {
+        'content-type': charAsset.mimeType,
+        'content-length': buf.length,
+        'cache-control': charAsset.isCustom ? 'no-store' : 'public, max-age=3600',
+      });
+      res.end(buf);
       return;
     }
 

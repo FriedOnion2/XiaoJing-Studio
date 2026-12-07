@@ -346,6 +346,9 @@ export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found
       morningBriefHour: 7,
       morningBriefMinute: 40,
     },
+    ui: {
+      stageEnabled: true,
+    },
     explore: {
       enabled: true,
       chatWebSearchDefault: false,

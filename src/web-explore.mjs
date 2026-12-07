@@ -118,6 +118,7 @@ function stripCrossOriginAuthHeaders(hdrs) {
 export async function safeFetchPublic(rawUrl, {
   fetchImpl = globalThis.fetch,
   lookupImpl = dns.lookup,
+  method = 'GET',
   headers = {},
   timeoutMs = 10000,
   maxRedirects = 4,
@@ -126,6 +127,7 @@ export async function safeFetchPublic(rawUrl, {
   let activeHeaders = { ...(headers || {}) };
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const res = await fetchImpl(currentUrl, {
+      method,
       headers: activeHeaders,
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),

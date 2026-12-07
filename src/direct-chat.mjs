@@ -161,7 +161,13 @@ export function createDirectChatService({
       });
       const result = chatOut.result;
       const imgOut = await prepareOutboundImages(result.text, { dataDir });
-      const cleanReply = normalizeHumanReply(imgOut.cleanText) || imgOut.cleanText || (imgOut.images.length ? `[发送了 ${imgOut.images.length} 张图片]` : '');
+      const imgFailNote = (imgOut.targets.length > 0 && !imgOut.images.length && imgOut.errors.length)
+        ? `（图片加载失败：${imgOut.errors.map((e) => e.error).join('；').slice(0, 80)}）`
+        : '';
+      const baseClean = normalizeHumanReply(imgOut.cleanText) || imgOut.cleanText;
+      const cleanReply = imgFailNote
+        ? `${baseClean ? `${baseClean}\n` : ''}${imgFailNote}`
+        : (baseClean || (imgOut.images.length ? `[发送了 ${imgOut.images.length} 张图片]` : ''));
       const outImages = imgOut.images.map((im) => ({ dataUrl: im.dataUrl, name: im.fileName, mime: im.mime }));
       const nowIso = new Date().toISOString();
       if (directHistoryEpoch === turnHistoryEpoch) {

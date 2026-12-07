@@ -44,7 +44,7 @@ npm start
 | :--- | :--- |
 | **多模型云端直连** | 原生支持 **OpenAI 兼容**（DeepSeek / Qwen / OpenRouter / 中转）、**Google Gemini 原生**、**Anthropic Claude 原生**；支持按识图 / 思考 / 迭代 / 记忆整理拆配不同模型与 429 自动兜底 |
 | **SQLite 连续记忆** | 基于 `node:sqlite` WAL 的四层记忆与 ACT-R 召回；默认 **关键词检索模式（已就绪）** 零报错运行；可选在控制台一键填入 **SiliconFlow / OpenAI / Gemini** 云端 Embedding 开启语义召回 |
-| **立绘与原生语音** | 右侧 Live 立绘舞台；勾选「语音朗读」即可直接用 **浏览器原生 `speechSynthesis`** 或云端 `/v1/audio/speech` 让立绘边动边说话 |
+| **可选立绘与原生语音** | 默认不内置个人立绘资源，右侧立绘舞台完全可选：支持一键隐藏，也支持自由导入任意 **PNG / JPG / WebP / GIF / MP4 / WebM** 作为待机/说话立绘；勾选「语音朗读」即可直接用 **浏览器原生 `speechSynthesis`** 或云端 `/v1/audio/speech` 开口说话 |
 | **先理解后联网** | 确定性 URL/BV 直取 + 模型自主多轮检索（Bing / DuckDuckGo / Wikipedia / arXiv / OpenAlex / GitHub / Bangumi）+ Spill 落盘省 ≥75% 上下文 |
 | **去 AI 味与三层自进化** | `IDENTITY.md` KV-Cache 稳定前缀 + 出站清洗 Markdown/客服腔；支持认知复盘（L1）、沙盒自建技能 `Self-Skills`（L2）与沙盒单测 Self-PR + 回滚（L3） |
 | **全链路可观测与安全** | 仅绑定 `127.0.0.1` + 随机令牌鉴权；`secrets.local.json` (`0600`) 密钥隔离；实时 SSE 追踪账本记录每步状态与完整上游诊断 |

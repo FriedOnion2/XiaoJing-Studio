@@ -131,7 +131,9 @@ export function createBudgetLedger(configStore) {
 
 export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl = globalThis.fetch, spawnImpl = null } = {}) {
   const cooldownUntil = new Map(); // id or familyKey -> expiry timestamp (ms)
+  const invalidModelUntil = new Map(); // id -> expiry timestamp (ms)
   const COOLDOWN_MS = 3 * 60 * 1000;
+  const INVALID_MODEL_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
   function resolveProvider(providerId = '', role = 'chat') {
     const cfg = configStore.load();
@@ -162,6 +164,10 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
 
   function markCooldown(provider, err) {
     const msg = String(err?.message || '');
+    if (/invalid model selection|is not recognized as a known model/i.test(msg)) {
+      if (provider?.id) invalidModelUntil.set(provider.id, Date.now() + INVALID_MODEL_COOLDOWN_MS);
+      return;
+    }
     const isQuota = err?.diagnostics?.httpStatus === 429 || /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests/i.test(msg);
     if (!isQuota) return; // 单次超时不拉黑整条通道或家族，仅本次请求切备选重试
     const until = Date.now() + COOLDOWN_MS;
@@ -175,7 +181,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     const wantDeep = role === 'thinking' || role === 'evolution';
     const primaryFamily = modelFamilyKey(primary);
     const all = (cfg.llm?.providers || [])
-      .filter((p) => p && p.id !== primary.id)
+      .filter((p) => p && p.id !== primary.id && now >= (invalidModelUntil.get(p.id) || 0))
       .map((p) => {
         const isAgy = isAgyCliProvider(p);
         const key = isAgy ? '' : configStore.getSecret(`provider:${p.id}`, p.apiKeyEnv || '');
@@ -302,7 +308,10 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         if (!canRetry) throw err;
         markCooldown(target.provider, err);
         const next = queue[idx + 1].provider;
-        const reasonTag = /超时|timeout|ETIMEDOUT|aborted/i.test(String(err?.message || '')) ? '超时' : '429/限额';
+        const errMsg = String(err?.message || '');
+        const reasonTag = /invalid model selection|is not recognized as a known model/i.test(errMsg)
+          ? '模型不可用'
+          : (/超时|timeout|ETIMEDOUT|aborted/i.test(errMsg) ? '超时' : '429/限额');
         traceHub.record({
           correlationId,
           channel,

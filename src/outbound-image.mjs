@@ -10,6 +10,7 @@ import { ensureDomesticNoProxy, safeFetchPublic } from './web-explore.mjs';
 const SEND_IMAGE_RE = /\[\[\s*SEND_IMAGE\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
 const MAX_OUTBOUND_IMAGE_BYTES = 6 * 1024 * 1024;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
+const WIKIMEDIA_UA = 'XiaoJingStudio/1.0 (https://github.com/FriedOnion2/XiaoJing-Studio)';
 
 export function sniffImageMagic(buf) {
   if (!buf || buf.length < 12) return null;
@@ -61,11 +62,39 @@ export function isAllowedOutboundLocalImage(rawPath, { dataDir = path.join(APP_R
 }
 
 function extraHeadersForImageUrl(url) {
-  const h = { 'user-agent': UA, accept: 'image/*,*/*;q=0.8' };
+  const isWikimedia = /(?:wikimedia|wikipedia)\.org/i.test(url);
+  const h = { 'user-agent': isWikimedia ? WIKIMEDIA_UA : UA, accept: 'image/*,*/*;q=0.8' };
   if (/yandex\.(?:ru|net)|mds\.yandex/i.test(url)) h.referer = 'https://yandex.ru/';
   else if (/pximg\.net/i.test(url)) h.referer = 'https://www.pixiv.net/';
   else if (/hdslb\.com|bilibili\.com/i.test(url)) h.referer = 'https://www.bilibili.com/';
+  else if (/zhimg\.com|zhihu\.com/i.test(url)) h.referer = 'https://www.zhihu.com/';
+  else if (/sinaimg\.cn|weibo\.com/i.test(url)) h.referer = 'https://weibo.com/';
   return h;
+}
+
+async function probeImageCandidate(url, { fetchImpl = globalThis.fetch, lookupImpl = undefined, maxBytes = MAX_OUTBOUND_IMAGE_BYTES } = {}) {
+  try {
+    ensureDomesticNoProxy();
+    const hdrs = extraHeadersForImageUrl(url);
+    let { res } = await safeFetchPublic(url, { fetchImpl, lookupImpl, method: 'HEAD', timeoutMs: 4500, headers: hdrs });
+    if (res.status === 405 || res.status === 501) {
+      try { await res.body?.cancel?.(); } catch {}
+      ({ res } = await safeFetchPublic(url, {
+        fetchImpl, lookupImpl, timeoutMs: 4500, headers: { ...hdrs, range: 'bytes=0-63' },
+      }));
+    }
+    const ok = res.ok || res.status === 206;
+    const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+    const len = Number(res.headers?.get?.('content-length') || 0);
+    try { await res.body?.cancel?.(); } catch {}
+    if (!ok) return false;
+    if (ct && !ct.startsWith('image/') && !ct.includes('octet-stream')) return false;
+    if (ct.includes('svg')) return false;
+    if (len > maxBytes) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function loadOutboundImage(target, {
@@ -137,16 +166,23 @@ export async function searchPublicImages(query, {
   };
 
   try {
+    const wikiCap = (webExplorer || biliExplorer) ? Math.min(2, limit) : limit;
     const api = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=6&gsrsearch=${encodeURIComponent(q)}&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1000&format=json`;
-    const { res } = await safeFetchPublic(api, { fetchImpl, lookupImpl, timeoutMs: 8000, headers: { 'user-agent': 'XiaoJingStudio/1.0' } });
+    const { res } = await safeFetchPublic(api, { fetchImpl, lookupImpl, timeoutMs: 8000, headers: { 'user-agent': WIKIMEDIA_UA } });
     if (res.ok) {
       const j = await res.json();
       for (const p of Object.values(j?.query?.pages || {})) {
         const info = p?.imageinfo?.[0];
         if (!info || !/^image\/(jpeg|png|webp|gif)$/i.test(info.mime || '')) continue;
         if ((info.width || 0) < 160 || (info.height || 0) < 160) continue;
-        pushImg(info.thumburl || info.url, String(p.title || '').replace(/^File:/, ''), 'Wikimedia');
-        if (images.length >= limit) break;
+        const candidates = [info.thumburl, (!info.size || info.size <= MAX_OUTBOUND_IMAGE_BYTES) ? info.url : ''].filter(Boolean);
+        for (const cand of candidates) {
+          if (await probeImageCandidate(cand, { fetchImpl, lookupImpl })) {
+            pushImg(cand, String(p.title || '').replace(/^File:/, ''), 'Wikimedia');
+            break;
+          }
+        }
+        if (images.length >= wikiCap) break;
       }
     }
   } catch {}
@@ -159,20 +195,26 @@ export async function searchPublicImages(query, {
         try {
           const page = await webExplorer.readPage({ url: hit.url, maxChars: 1200 });
           for (const imgUrl of (page?.images || []).slice(0, 3)) {
-            pushImg(imgUrl, page.title || hit.title, '网页配图');
-            if (images.length >= limit) break;
+            if (await probeImageCandidate(imgUrl, { fetchImpl, lookupImpl })) {
+              pushImg(imgUrl, page.title || hit.title, '网页配图');
+              if (images.length >= limit) break;
+            }
           }
         } catch {}
       }
     } catch {}
   }
 
-  if (images.length < 2 && biliExplorer?.searchVideos) {
+  if (images.length < limit && biliExplorer?.searchVideos) {
     try {
       const bv = await biliExplorer.searchVideos({ keyword: q, limit: 3 });
-      for (const v of bv?.videos || []) {
-        if (v.pic) pushImg(v.pic.startsWith('//') ? `https:${v.pic}` : v.pic, v.title, 'B站封面');
-        if (images.length >= limit) break;
+      for (const v of (bv?.items || bv?.videos || [])) {
+        if (!v?.pic) continue;
+        const picUrl = v.pic.startsWith('//') ? `https:${v.pic}` : v.pic;
+        if (await probeImageCandidate(picUrl, { fetchImpl, lookupImpl })) {
+          pushImg(picUrl, v.title, 'B站封面');
+          if (images.length >= limit) break;
+        }
       }
     } catch {}
   }

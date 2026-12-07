@@ -131,13 +131,15 @@ export async function executeProactiveLookup({
   allowBrowser = false,
   allowMcp = true,
   queryText = '',
+  fetchImpl = globalThis.fetch,
+  lookupImpl = undefined,
   traceHub = null,
   channel = 'qq',
   correlationId = '',
 }) {
   if (!directive) return { text: '', info: null };
   if (directive.kind === 'find_image') {
-    const res = await searchPublicImages(directive.query, { webExplorer, biliExplorer });
+    const res = await searchPublicImages(directive.query, { webExplorer, biliExplorer, fetchImpl, lookupImpl });
     traceHub?.record({
       correlationId,
       channel,
@@ -327,6 +329,8 @@ export async function runChatWithProactiveSearch({
   maxDirectivesPerRound = 4,
   maxTotalLookups = 24,
   correlationId = '',
+  fetchImpl = globalThis.fetch,
+  lookupImpl = undefined,
   onDelta = null,
   onProactiveSearch = null,
 }) {
@@ -441,6 +445,8 @@ export async function runChatWithProactiveSearch({
       imageSourceFinder,
       latestImages,
       mcpClient,
+      fetchImpl,
+      lookupImpl,
       traceHub,
       channel: isGroupCtx ? 'qq_group' : channel,
       correlationId,

@@ -369,6 +369,27 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); }
   border-color: var(--primary);
   box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
 }
+.stage-empty {
+  width: 100%;
+  height: 100%;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+}
+.stage-empty-orb { font-size: 38px; opacity: 0.85; }
+.stage-empty-title { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.stage-empty-sub { font-size: 11.5px; line-height: 1.5; }
+.stage-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+}
+.stage-controls .btn { padding: 4px 8px; font-size: 12px; }
 @media (max-width: 1240px) {
   .chat-stage { width: 210px; }
   .chat-inspector { width: 230px; }

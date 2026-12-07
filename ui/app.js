@@ -1,4 +1,4 @@
-(() => {
+﻿(() => {
   'use strict';
 
   const TOKEN = window.__XJ_TOKEN__ || '';
@@ -25,6 +25,9 @@
     traces: [],
     toastTimer: null,
     lastExplore: null,
+    stage: null,
+    stageSpeaking: false,
+    stageImportSlot: 'idle',
   };
 
   function esc(str) {
@@ -144,14 +147,46 @@
     };
   }
 
-  function setStageSpeaking(speaking) {
-    $('stageFrame')?.classList.toggle('is-speaking', Boolean(speaking));
-    const v = $('stageVideo');
-    const img = $('stageSpeakingImg');
-    if (v && img) {
-      img.classList.toggle('hidden', !speaking);
-      v.classList.toggle('hidden', Boolean(speaking));
+  function setMediaSrc(el, url) {
+    if (!el) return;
+    if (!el.dataset) el.dataset = {};
+    if (!url) {
+      if (el.dataset.src) { el.removeAttribute?.('src'); el.dataset.src = ''; }
+      return;
     }
+    if (el.dataset.src !== url) {
+      el.dataset.src = url;
+      el.src = url;
+      if (el.tagName === 'VIDEO') try { el.load?.(); el.play?.().catch(() => {}); } catch {}
+    }
+  }
+
+  function renderStage(stage) {
+    const s = stage || { enabled: state.overview?.config?.ui?.stageEnabled !== false, idle: { exists: false }, speaking: { exists: false }, hasAny: false, hasCustom: false };
+    state.stage = s;
+    const enabled = s.enabled !== false;
+    $('chatStage')?.classList.toggle('hidden', !enabled);
+    if ($('btnToggleStage')) $('btnToggleStage').textContent = enabled ? '隐藏立绘' : '显示立绘';
+    $('btnClearStage')?.classList.toggle('hidden', !s.hasCustom);
+
+    setMediaSrc($('stageIdleVideo'), s.idle?.kind === 'video' ? s.idle.url : '');
+    setMediaSrc($('stageIdleImg'), s.idle?.kind === 'image' ? s.idle.url : '');
+    setMediaSrc($('stageSpeakingVideo'), s.speaking?.kind === 'video' ? s.speaking.url : '');
+    setMediaSrc($('stageSpeakingImg'), s.speaking?.kind === 'image' ? s.speaking.url : '');
+    setStageSpeaking(state.stageSpeaking);
+  }
+
+  function setStageSpeaking(speaking) {
+    state.stageSpeaking = Boolean(speaking);
+    $('stageFrame')?.classList.toggle('is-speaking', state.stageSpeaking);
+    const s = state.stage || {};
+    const useSpeak = state.stageSpeaking && s.speaking?.exists;
+    const active = useSpeak ? s.speaking : (s.idle?.exists ? s.idle : null);
+    $('stageIdleVideo')?.classList.toggle('hidden', !(active && !useSpeak && active.kind === 'video'));
+    $('stageIdleImg')?.classList.toggle('hidden', !(active && !useSpeak && active.kind === 'image'));
+    $('stageSpeakingVideo')?.classList.toggle('hidden', !(active && useSpeak && active.kind === 'video'));
+    $('stageSpeakingImg')?.classList.toggle('hidden', !(active && useSpeak && active.kind === 'image'));
+    $('stageEmptyPlaceholder')?.classList.toggle('hidden', Boolean(active));
   }
 
   function speakInBrowser(text) {
@@ -846,6 +881,7 @@
     }
     state.overview = ov;
     renderSidebarAndTopbar(ov);
+    renderStage(ov.stage);
     if (applyForms) fillPersonaConfigForm(ov.config || {});
     renderMemoryStats(ov.memory, ov.config);
     if (applyForms) { renderModelsAndBudget(ov); renderChannels(ov); renderExploreMeta(ov); }
@@ -946,6 +982,42 @@
     });
     $('chatInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendChatMessage(); }
+    });
+    on('btnToggleStage', 'click', async () => {
+      const curEnabled = state.stage ? state.stage.enabled !== false : (state.overview?.config?.ui?.stageEnabled !== false);
+      const res = await api('/api/config', { method: 'POST', body: { ui: { stageEnabled: !curEnabled } } });
+      renderStage({ ...(state.stage || {}), enabled: res.config?.ui?.stageEnabled !== false });
+      await loadOverview({ applyForms: false, force: true });
+      showToast(!curEnabled ? '已显示立绘舞台' : '已隐藏立绘舞台');
+    });
+    const triggerStageImport = (slot) => {
+      state.stageImportSlot = slot === 'speaking' ? 'speaking' : 'idle';
+      $('stageFileInput')?.click();
+    };
+    on('btnImportIdleStage', 'click', () => triggerStageImport('idle'));
+    on('btnImportSpeakStage', 'click', () => triggerStageImport('speaking'));
+    on('stageFileInput', 'change', async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      if (file.size > 12 * 1024 * 1024) return showToast('立绘文件不能超过 12 MB', true);
+      const dataUrl = await new Promise((resolve, reject) => {
+        const rd = new FileReader();
+        rd.onload = () => resolve(String(rd.result || ''));
+        rd.onerror = () => reject(new Error('读取立绘文件失败'));
+        rd.readAsDataURL(file);
+      });
+      const res = await api('/api/stage/import', { method: 'POST', body: { slot: state.stageImportSlot, dataUrl, fileName: file.name } });
+      renderStage(res.stage);
+      await loadOverview({ applyForms: false, force: true });
+      showToast(`已导入自定义${state.stageImportSlot === 'speaking' ? '说话' : '待机'}立绘`);
+    });
+    on('btnClearStage', 'click', async () => {
+      if (!confirm('确认清除自定义导入的立绘文件？')) return;
+      const res = await api('/api/stage/clear', { method: 'POST', body: { slot: 'all' } });
+      renderStage(res.stage);
+      await loadOverview({ applyForms: false, force: true });
+      showToast('已清除自定义立绘');
     });
     on('btnToggleInspector', 'click', () => $('chatInspector').classList.toggle('hidden'));
     on('btnClearChat', 'click', async () => {

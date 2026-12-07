@@ -14,7 +14,7 @@ import { createTraceHub } from "../../src/trace.mjs";
 import { evaluateGroupReadPolicy, extractImageUrlsFromOneBotMessage, findOutboundLeaks, normalizeHumanReply, splitMessageBySentences } from "../../src/guards.mjs";
 import { createXiaoJingApp } from "../../src/server.mjs";
 import { assertSafePublicUrl, createWebExplorer, ensureDomesticNoProxy, findExistingDomainProfile } from "../../src/web-explore.mjs";
-import { isAllowedOutboundLocalImage, parseSendImageDirectives, stripSendImageDirectives } from "../../src/outbound-image.mjs";
+import { isAllowedOutboundLocalImage, loadOutboundImage, parseSendImageDirectives, searchPublicImages, stripSendImageDirectives } from "../../src/outbound-image.mjs";
 import { createBiliExplorer } from "../../src/bili-explore.mjs";
 import { createExploreCache } from "../../src/explore-cache.mjs";
 import { createAuthorityExplorer } from "../../src/authority-sources.mjs";
@@ -869,6 +869,66 @@ await test('proactive-search: 模型答不上来主动 [[SEARCH:]] 与盲区兜�
       assert.equal(sentPayloads[0].message, '找到啦，发给你看看');
       assert.equal(sentPayloads[1].message[0].type, 'image');
       assert.ok(String(sentPayloads[1].message[0].data.file).startsWith('base64://'));
+
+      // Wikimedia UA + B站 items + 群聊发图 + 失败显式提示
+      const wikiImg = await loadOutboundImage('https://thumb.wikimedia.org/wikipedia/commons/thumb/test.jpg', {
+        lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetchImpl: async (url, opts) => {
+          const ua = opts?.headers?.['user-agent'] || opts?.headers?.['User-Agent'] || '';
+          if (!String(ua).startsWith('XiaoJingStudio/')) return new Response('rate limit', { status: 429 });
+          return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+        },
+      });
+      assert.equal(wikiImg.mime, 'image/png');
+
+      const biliPub = await searchPublicImages('梅特隆', {
+        biliExplorer: { searchVideos: async () => ({ items: [{ title: 'B站封面', pic: '//i0.hdslb.com/bfs/test.png' }] }) },
+        lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetchImpl: async (u) => String(u).includes('hdslb.com')
+          ? new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+          : new Response('{}', { status: 404 }),
+      });
+      assert.equal(biliPub.images[0]?.url, 'https://i0.hdslb.com/bfs/test.png');
+
+      const groupPayloads = [];
+      let failImgMode = false;
+      const groupQq = createQqOneBotService({
+        configStore: store, personaEngine: persona, memoryEngine: mem,
+        llmEngine: {
+          chat: async () => ({
+            text: failImgMode ? '看看图[[SEND_IMAGE: https://img.example.com/fail.png]]' : '群友看图[[SEND_IMAGE: https://img.example.com/whale.png]]',
+            model: 'mock',
+          }),
+        },
+        traceHub: trace,
+        lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetchImpl: async (url, opts) => {
+          const u = String(url);
+          if (u === 'https://img.example.com/whale.png') return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+          if (u === 'https://img.example.com/fail.png') return new Response('err', { status: 429 });
+          if (u.includes('send_group_msg')) {
+            groupPayloads.push(JSON.parse(opts.body));
+            return Response.json({ status: 'ok', retcode: 0, data: { message_id: groupPayloads.length } });
+          }
+          return Response.json({ status: 'ok', retcode: 0, data: {} });
+        },
+      });
+      store.save({ qq: { enabled: true, ownerQQ: '2000', allowedPrivates: ['2000'], allowedGroups: ['856688211'], groupReplyMode: 'at_only' } });
+      await groupQq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999,
+        message: [{ type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: '发图' } }],
+      });
+      assert.equal(groupPayloads.length, 2);
+      assert.equal(groupPayloads[1].message[0].type, 'image');
+      assert.ok(String(groupPayloads[1].message[0].data.file).startsWith('base64://'));
+
+      failImgMode = true;
+      await groupQq.handleOneBotEvent({
+        post_type: 'message', message_type: 'group', group_id: 856688211, user_id: 3001, self_id: 9999,
+        message: [{ type: 'at', data: { qq: '9999' } }, { type: 'text', data: { text: '再发' } }],
+      });
+      assert.equal(groupPayloads.length, 3);
+      assert.ok(String(groupPayloads[2].message).includes('图片发送失败'));
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 

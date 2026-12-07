@@ -389,6 +389,40 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
       const r2 = await llm.chat({ channel: 'qq', role: 'chat', system: 'sys', messages: [{ role: 'user', content: 'hi2' }] });
       assert.equal(r2.model, 'claude-sonnet-5-5-low');
       assert.deepEqual(calls, ['claude-sonnet-5-5-low'], '冷却期内应直接跳过429家族');
+
+      // 不可用模型（invalid model selection）拉黑后后续备选不再重复试探
+      const badCalls = [];
+      const mockInvalidSpawn = (_bin, args) => {
+        const mIdx = args.indexOf('--model');
+        const model = mIdx >= 0 ? args[mIdx + 1] : '';
+        badCalls.push(model);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.stdin = { write: () => {}, end: () => {} };
+        child.kill = () => {};
+        setImmediate(() => {
+          if (/xhigh|claude-sonnet/i.test(model)) {
+            const msg = /claude-sonnet/i.test(model)
+              ? `error: invalid model selection (--model "${model}" --effort ""): model ${model} is not recognized as a known model or custom model in settings`
+              : 'Antigravity CLI 响应超时';
+            child.stderr.emit('data', Buffer.from(msg));
+            child.emit('close', 1);
+          } else {
+            child.stdout.emit('data', Buffer.from('可用档位回复'));
+            child.emit('close', 0);
+          }
+        });
+        return child;
+      };
+      const store2 = makeIsoStore(tmp, { llm: { activeProviderId: 'antigravity-hydrogen-xhigh' } });
+      const llm2 = createLlmEngine(store2, trace, ledger, { spawnImpl: mockInvalidSpawn });
+      const b1 = await llm2.chat({ channel: 'autonomous', role: 'evolution', system: 'sys', messages: [{ role: 'user', content: 'evo1' }] });
+      assert.equal(b1.text, '可用档位回复');
+      assert.ok(badCalls.some((m) => /claude-sonnet/i.test(m)));
+      badCalls.length = 0;
+      await llm2.chat({ channel: 'autonomous', role: 'evolution', system: 'sys', messages: [{ role: 'user', content: 'evo2' }] });
+      assert.ok(!badCalls.some((m) => /claude-sonnet/i.test(m)), '不可用模型应在拉黑期内从备选队列排除');
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 
@@ -407,15 +441,43 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
       const htmlRes = await fetch(`${info.url}/`);
       assert.equal(htmlRes.status, 200);
       const htmlText = await htmlRes.text();
-      assert.ok(htmlText.includes('/character/idle-loop.mp4'));
-      assert.ok(!htmlText.includes('btnToggleStage') && !htmlText.includes('stagePoses'));
-      const mp4Res = await fetch(`${info.url}/character/idle-loop.mp4`);
-      assert.equal(mp4Res.status, 200);
-      assert.equal(mp4Res.headers.get('content-type'), 'video/mp4');
-      const oldPngRes = await fetch(`${info.url}/character/idle.png`, {
-        headers: { 'x-xj-token': app.configStore.consoleToken },
+      assert.ok(htmlText.includes('btnToggleStage') && htmlText.includes('btnImportIdleStage'));
+      assert.ok(htmlText.includes('stageEmptyPlaceholder'));
+
+      const token = app.configStore.consoleToken;
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82]);
+      const impRes = await fetch(`${info.url}/api/stage/import`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-xj-token': token },
+        body: JSON.stringify({ slot: 'idle', dataUrl: `data:image/png;base64,${pngBytes.toString('base64')}` }),
       });
-      assert.equal(oldPngRes.status, 404);
+      assert.equal(impRes.status, 200);
+      const impData = await impRes.json();
+      assert.equal(impData.stage?.idle?.source, 'custom');
+      assert.equal(impData.stage?.idle?.kind, 'image');
+
+      const customRes = await fetch(`${info.url}/character/idle.png`);
+      assert.equal(customRes.status, 200);
+      assert.equal(customRes.headers.get('content-type'), 'image/png');
+
+      const clrRes = await fetch(`${info.url}/api/stage/clear`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-xj-token': token },
+        body: JSON.stringify({ slot: 'all' }),
+      });
+      assert.equal(clrRes.status, 200);
+
+      const cfgOffRes = await fetch(`${info.url}/api/config`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-xj-token': token },
+        body: JSON.stringify({ ui: { stageEnabled: false } }),
+      });
+      assert.equal(cfgOffRes.status, 200);
+      const stRes = await fetch(`${info.url}/api/stage`, { headers: { 'x-xj-token': token } });
+      assert.equal((await stRes.json()).stage?.enabled, false);
+
+      const travRes = await fetch(`${info.url}/character/..%2fpackage.json`, { headers: { 'x-xj-token': token } });
+      assert.equal(travRes.status, 404);
     } finally {
       await app.close();
       fs.rmSync(tmp, { recursive: true, force: true });
