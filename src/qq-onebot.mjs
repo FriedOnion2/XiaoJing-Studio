@@ -599,7 +599,8 @@ export function createQqOneBotService({
           title: isGroup ? `群聊(${groupId})` : 'QQ私聊',
           userText: plainText, replyText: recordedReply, speakerLabel: isOwnerPrivate ? '老爹' : '对方',
           visibility: isGroup ? 'group' : 'private', platform: 'qq', scopeKey: isGroup ? groupId : convKey,
-          sourceKind: 'qq_direct_bridge', importanceBoost: isOwnerPrivate ? 10 : 0,
+          sourceKind: isGroup ? 'qq_group' : (isOwnerPrivate ? 'qq_owner_private' : 'qq_private_guest'),
+          importanceBoost: isOwnerPrivate ? 10 : 0,
         });
       } else {
         pushHistory(convKey, 'user', userLine);

@@ -517,9 +517,12 @@ export function createAutonomousLoop({
             try {
               memoryEngine.addMemory({
                 title: '逛 B 站并在 B 站私信分享给老爹',
-                content: replyText.slice(0, 420),
+                text: replyText.slice(0, 420),
+                visibility: 'private',
+                platform: 'bili',
                 scopeKey: 'pet',
-                importance: 0.65,
+                importance: 65,
+                sourceKind: 'autonomous_owner_push',
                 tags: ['autonomous', 'bilibili', 'bili_dm'],
               });
             } catch {}
@@ -543,9 +546,12 @@ export function createAutonomousLoop({
             try {
               memoryEngine.addMemory({
                 title: '自主唤醒私信老爹',
-                content: replyText.slice(0, 420),
+                text: replyText.slice(0, 420),
+                visibility: 'private',
+                platform: 'qq',
                 scopeKey: 'pet',
-                importance: 0.65,
+                importance: 65,
+                sourceKind: 'autonomous_owner_push',
                 tags: ['autonomous'],
               });
             } catch {}

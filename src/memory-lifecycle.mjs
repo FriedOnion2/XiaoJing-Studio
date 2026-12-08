@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
+import { resolveMemoryTrust } from './memory.mjs';
 
 const LOW_SIGNAL_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|呵+|嗯+|哦+|好呀|好的|行|ok|收到|谢谢|拜拜|摸摸|抱抱|晚安呀|辛苦了|加油)[！!。.~～?？\s]*$/i;
 const HIGH_SIGNAL_RE = /记住|别忘|不要忘|记得|以后|约定|答应|答应你|答应我|提醒我|我喜欢|我讨厌|我不喜欢|我不吃|我爱吃|习惯|生日|目标|计划|决定|重要|一定|改成|换成|已经结束|不再/;
@@ -285,21 +286,23 @@ export function createMemoryLifecycle({
       return { action: 'dropped', score: finalScore, reason: evalRes.reason };
     }
 
+    const trust = resolveMemoryTrust({ sourceKind, visibility, scopeKey });
     const summaryText = `${speakerLabel}说：${String(userText).slice(0, 220)} | 我回：${String(replyText).slice(0, 260)}`;
     if (!useGate || forceImmediate || finalScore >= 65) {
       const saved = memoryEngine.addMemory({
         title,
         text: summaryText,
         quote: evalRes.quote,
-        evidence: 'firsthand',
+        evidence: trust.trustLevel === 'high' ? '一手' : '外源',
         visibility,
         platform,
         scopeKey,
         emotional: evalRes.emotional,
         importance: finalScore,
         sourceKind,
+        sourceChannel: trust.sourceChannel,
       });
-      return { action: 'immediate', score: finalScore, reason: evalRes.reason, memory: saved };
+      return { action: 'immediate', score: finalScore, trustLevel: trust.trustLevel, reason: evalRes.reason, memory: saved };
     }
 
     // 中等信号：进入 48 小时暂存区（Staging），等待空闲/睡眠期批量去重提炼
@@ -314,6 +317,8 @@ export function createMemoryLifecycle({
       platform,
       scopeKey,
       sourceKind,
+      sourceChannel: trust.sourceChannel,
+      trustLevel: trust.trustLevel,
       emotional: evalRes.emotional,
       score: finalScore,
       reason: evalRes.reason,
@@ -348,12 +353,15 @@ export function createMemoryLifecycle({
         }
       }
 
-      // 按 scope 分组去重合并（严守群聊与私域隔离，绝不跨 scope 合并！）
+      // 按 scope 与信任等级分组去重合并（严守群聊与私域、高/低信任隔离，绝不跨级提升！）
       const byScope = new Map();
       for (const it of ready) {
-        const key = `${it.visibility}|${it.platform}|${it.scopeKey}`;
+        const itemTrust = it.trustLevel === 'high' || it.trustLevel === 'low'
+          ? it.trustLevel
+          : resolveMemoryTrust({ sourceKind: it.sourceKind, visibility: it.visibility, scopeKey: it.scopeKey, sourceChannel: it.sourceChannel }).trustLevel;
+        const key = `${it.visibility}|${it.platform}|${it.scopeKey}|${itemTrust}`;
         if (!byScope.has(key)) byScope.set(key, []);
-        byScope.get(key).push(it);
+        byScope.get(key).push({ ...it, trustLevel: itemTrust });
       }
 
       const runPowerShell = (args, timeoutMs = 65000) => new Promise((resolve) => {
@@ -425,17 +433,19 @@ export function createMemoryLifecycle({
             } catch {}
           }
 
+          const groupTrust = sample.trustLevel === 'high' && sample.visibility !== 'group' ? 'high' : 'low';
           memoryEngine.addMemory({
             title: group.length > 1 ? `${sample.title}（整合${group.length}轮）` : sample.title,
             text: consolidatedText,
             quote: consolidatedQuote,
-            evidence: usedLlmSuccess ? '提炼' : '一手',
+            evidence: groupTrust === 'high' ? (usedLlmSuccess ? '提炼' : '一手') : '外源',
             visibility: sample.visibility,
             platform: sample.platform,
             scopeKey: sample.scopeKey,
             emotional: anyEmotional,
             importance: Math.min(85, maxScore + (group.length > 1 ? 8 : 0)),
-            sourceKind: 'consolidation',
+            sourceKind: groupTrust === 'high' ? 'consolidation_trusted' : 'consolidation_untrusted',
+            sourceChannel: sample.sourceChannel || sample.sourceKind || 'consolidation',
           });
           for (const g of group) {
             if (g.id) consumedIds.add(g.id);
