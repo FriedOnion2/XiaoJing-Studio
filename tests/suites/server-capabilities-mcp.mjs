@@ -423,6 +423,33 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
       badCalls.length = 0;
       await llm2.chat({ channel: 'autonomous', role: 'evolution', system: 'sys', messages: [{ role: 'user', content: 'evo2' }] });
       assert.ok(!badCalls.some((m) => /claude-sonnet/i.test(m)), '不可用模型应在拉黑期内从备选队列排除');
+
+      // OAuth 登录过期：立刻 kill 并共享熔断，绝不跨同家族重试弹窗
+      let authSpawns = 0;
+      let killed = false;
+      const sharedAgyAuthState = { blockedUntil: 0 };
+      const mockAuthSpawn = () => {
+        authSpawns += 1;
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.stdin = { write: () => {}, end: () => {} };
+        child.kill = () => { killed = true; };
+        setImmediate(() => {
+          child.stderr.emit('data', Buffer.from('https://accounts.google.com/o/oauth2/v2/auth?state=abc\nWaiting for authentication (timeout 60s).'));
+        });
+        return child;
+      };
+      const llmAuth = createLlmEngine(store, trace, ledger, { spawnImpl: mockAuthSpawn, sharedAgyAuthState });
+      await assert.rejects(() => llmAuth.chat({ channel: 'qq', role: 'chat', system: 'sys', messages: [{ role: 'user', content: 'hi' }] }), /重新登录/);
+      assert.equal(killed, true);
+      assert.equal(authSpawns, 1, 'OAuth失效不得轮询其他 agy 模型');
+      assert.ok(sharedAgyAuthState.blockedUntil > Date.now());
+      const visAuth = createVisionEngine({ configStore: store, traceHub: trace, spawnImpl: mockAuthSpawn, sharedAgyAuthState });
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 73, 72, 68, 82]);
+      const visOut = await visAuth.describeImages({ dataUrls: [`data:image/png;base64,${pngBytes.toString('base64')}`] });
+      assert.equal(visOut.ok, false);
+      assert.equal(authSpawns, 1, '冷却期内识图也不应再启动 agy 弹窗');
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 

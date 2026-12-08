@@ -13,7 +13,7 @@ import { createBudgetLedger, createLlmEngine } from "../../src/llm.mjs";
 import { createTraceHub } from "../../src/trace.mjs";
 import { evaluateGroupReadPolicy, extractImageUrlsFromOneBotMessage, findOutboundLeaks, normalizeHumanReply, splitMessageBySentences } from "../../src/guards.mjs";
 import { createXiaoJingApp } from "../../src/server.mjs";
-import { assertSafePublicUrl, createWebExplorer, ensureDomesticNoProxy, findExistingDomainProfile } from "../../src/web-explore.mjs";
+import { assertSafePublicUrl, createWebExplorer, ensureDomesticNoProxy, findExistingDomainProfile, isSearchBatchRelevant, parseSo360Html } from "../../src/web-explore.mjs";
 import { isAllowedOutboundLocalImage, loadOutboundImage, parseSendImageDirectives, searchPublicImages, stripSendImageDirectives } from "../../src/outbound-image.mjs";
 import { createBiliExplorer } from "../../src/bili-explore.mjs";
 import { createExploreCache } from "../../src/explore-cache.mjs";
@@ -66,6 +66,31 @@ await test('explore & bili: SSRF 防护、免费搜索、网页正文/RSS 解析
   const sr = await web.search({ query: '人工智能探索' });
   assert.equal(sr.ok, true);
   assert.equal(sr.results[0].title, 'AI 探索测试');
+
+  // Bing 串台垃圾结果必须被相关性检验拦截，自动切至 360/Wikipedia
+  assert.equal(isSearchBatchRelevant('克苏鲁的呼唤 第七版 规则', [{ title: '傲梅分区助手官网', url: 'https://diisktool.com', snippet: 'C盘扩容' }]), false);
+  const parsedSo = parseSo360Html(`<li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=1" data-mdurl="https://dice.example.com/coc7">CoC7 规则指南</a></h3><p class="res-desc">克苏鲁的呼唤七版车卡与检定</p></li>`, 4);
+  assert.equal(parsedSo.length, 1);
+  assert.equal(parsedSo[0].url, 'https://dice.example.com/coc7');
+  const hijackWeb = createWebExplorer(null, null, {
+    lookupImpl: mockLookup,
+    fetchImpl: async (u, opts) => {
+      const s = String(u);
+      if (s.includes('www.so.com/s?')) return new Response('<li class="res-list"><h3 class="res-title"><a data-mdurl="https://dice.example.com/coc7">CoC7 跑团规则指南</a></h3><p class="res-desc">克苏鲁的呼唤第七版</p></li>', { status: 200 });
+      if (s.includes('bing.com/search')) return new Response('<rss><channel><item><title>傲梅分区助手</title><link>https://diisktool.com</link><description>无损分区</description></item></channel></rss>', { status: 200 });
+      if (s.includes('wikipedia.org')) {
+        const ua = opts?.headers?.['user-agent'] || '';
+        assert.ok(ua.startsWith('XiaoJingStudio/'), 'Wikipedia 检索应携带规范 UA');
+        return new Response(JSON.stringify({ query: { search: [{ title: 'Call of Cthulhu', snippet: 'TRPG rule' }] } }), { status: 200 });
+      }
+      throw new Error(`unexpected: ${s}`);
+    },
+  });
+  const zhClean = await hijackWeb.search({ query: 'CoC7 跑团规则' });
+  assert.equal(zhClean.engine, 'so360');
+  assert.equal(zhClean.results[0].url, 'https://dice.example.com/coc7');
+  const bingHijackedFallback = await hijackWeb.search({ query: 'Call of Cthulhu rule', preferred: 'bing' });
+  assert.equal(bingHijackedFallback.engine, 'wikipedia');
 
   const page = await web.readPage({ url: 'https://example.com/article' });
   assert.equal(page.title, '测试文章');

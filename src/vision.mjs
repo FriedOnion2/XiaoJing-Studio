@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveAgyBinary } from './agy-cli.mjs';
+import { AGY_AUTH_RE, resolveAgyBinary } from './agy-cli.mjs';
 import { callHttpAdapter, normalizeProtocol, stripReasoningTags } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
 import { assertSafePublicUrl, ensureDomesticNoProxy, safeFetchPublic } from './web-explore.mjs';
@@ -55,7 +55,9 @@ function sniffImageMagic(buf) {
 }
 
 
-export function createVisionEngine({ configStore, traceHub = null, budgetLedger = null, fetchImpl = globalThis.fetch, spawnImpl = spawn, lookupImpl = undefined }) {
+export function createVisionEngine({ configStore, traceHub = null, budgetLedger = null, fetchImpl = globalThis.fetch, spawnImpl = spawn, lookupImpl = undefined, sharedAgyAuthState = null }) {
+  const agyAuthState = sharedAgyAuthState || { blockedUntil: 0 };
+  const AGY_AUTH_COOLDOWN_MS = 30 * 60 * 1000;
   async function downloadImageToDir(rawUrl, destDir, idx, headers = {}) {
     const cleanUrl = normalizeMediaUrl(rawUrl);
     if (!cleanUrl) return null;
@@ -125,8 +127,28 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
         try { child.kill(); } catch {}
         reject(new Error(`视觉模型超时 (>${sec}s)`));
       }, timeoutMs);
-      child.stdout?.on('data', (c) => { out += c.toString('utf8'); });
-      child.stderr?.on('data', (c) => { errOut += c.toString('utf8'); });
+      const makeAuthErr = () => {
+        agyAuthState.blockedUntil = Date.now() + AGY_AUTH_COOLDOWN_MS;
+        const err = new Error('agy CLI 登录凭据已过期（已中止识图防弹窗）');
+        err.code = 'AGY_AUTH_REQUIRED';
+        return err;
+      };
+      child.stdout?.on('data', (c) => {
+        out += c.toString('utf8');
+        if (!done && AGY_AUTH_RE.test(`${out}\n${errOut}`)) {
+          done = true; clearTimeout(timer);
+          try { child.kill(); } catch {}
+          reject(makeAuthErr());
+        }
+      });
+      child.stderr?.on('data', (c) => {
+        errOut += c.toString('utf8');
+        if (!done && AGY_AUTH_RE.test(`${out}\n${errOut}`)) {
+          done = true; clearTimeout(timer);
+          try { child.kill(); } catch {}
+          reject(makeAuthErr());
+        }
+      });
       child.on('error', (err) => { if (!done) { done = true; clearTimeout(timer); reject(err); } });
       child.on('close', (code) => {
         if (done) return;
@@ -134,6 +156,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
         clearTimeout(timer);
         const text = out.trim();
         if (code !== 0 && !text) {
+          if (AGY_AUTH_RE.test(errOut)) return reject(makeAuthErr());
           return reject(new Error(redactSensitiveText(errOut.trim().slice(-300) || `exit ${code}`)));
         }
         resolve(text);
@@ -151,6 +174,11 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     }
     const { provider, apiKey, mode } = target;
     if (mode === 'agy-cli' || provider?.transport === 'agy-cli') {
+      if (Date.now() < (agyAuthState.blockedUntil || 0)) {
+        const err = new Error('agy CLI 登录凭据已过期（识图冷却熔断中，防连续弹窗）');
+        err.code = 'AGY_AUTH_REQUIRED';
+        throw err;
+      }
       const resolved = resolveAgyBinary(provider?.cliPath || '');
       if (!resolved.found && spawnImpl === spawn) throw new Error('agy_not_found');
       const fullPrompt = `请调用文件读取工具查看当前目录下的图片文件：${staged.map((s) => s.name).join('、')}。\n${prompt}\n要求：只输出你实际看到的客观描述，不要输出文件路径或链接，不要编造看不清的细节。`;

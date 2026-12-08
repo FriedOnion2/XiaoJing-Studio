@@ -2,7 +2,7 @@
  * 小鲸独立客户端 · 自由联网探索模块（零第三方依赖，内置 SSRF 护栏）。
  *
  * 能力：
- *   1. 多引擎免费搜索：DuckDuckGo Lite / Wikipedia API / Bing RSS / 360（自动中英文路由 + 5分钟缓存）；
+ *   1. 多引擎免费搜索：360搜索 / DuckDuckGo Lite / Wikipedia API / Bing（自动中英文路由 + 相关性校验 + 5分钟缓存）；
  *   2. 网页正文阅读器：轻量 HTML 正文提取 + 可选本机 Chrome/Edge `--headless=new --dump-dom` 动态渲染（临时干净 profile，不带日常 Cookie）；
  *   3. RSS / Atom 订阅巡航：零反爬、高信噪比，支持一键拉取最新高质量文章；
  *   4. 严格 SSRF 护栏：拦截非 http/https、内网/回环/链路本地 IP，限制响应体积与输出字数防 token 膨胀。
@@ -17,11 +17,13 @@ import { extractHtmlImageUrls, readResponseBytesLimited, readResponseTextLimited
 export { extractHtmlImageUrls, readResponseBytesLimited } from './http-utils.mjs';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const WIKIMEDIA_UA = 'XiaoJingStudio/1.0 (https://github.com/FriedOnion2/XiaoJing-Studio)';
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const DOMESTIC_NO_PROXY_HOSTS = [
   'localhost', '127.0.0.1', '::1',
   'multimedia.nt.qq.com.cn', '.qq.com', '.qpic.cn', '.gtimg.cn',
   '.bilibili.com', '.hdslb.com', '.bilivideo.com',
+  '.so.com', '.sogou.com', '.baidu.com', '.bing.com',
 ];
 
 export function ensureDomesticNoProxy() {
@@ -171,6 +173,59 @@ export function parseDdgHtml(html, limit = 8) {
     if (rows.length >= limit) break;
   }
   return rows;
+}
+
+export function parseSo360Html(html, limit = 8) {
+  const rows = [];
+  const seen = new Set();
+  for (const m of String(html ?? '').matchAll(/<li\b[^>]*class=["'][^"']*\bres-list\b[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi)) {
+    const block = m[1];
+    const a = /<h3[^>]*class=["'][^"']*res-title[^"']*["'][^>]*>[\s\S]*?<a\b([^>]*)>([\s\S]*?)<\/a>/i.exec(block);
+    if (!a) continue;
+    const rawUrl = /data-mdurl=["']([^"']+)["']/i.exec(a[1])?.[1]
+      || /data-url=["']([^"']+)["']/i.exec(block)?.[1]
+      || /href=["']([^"']+)["']/i.exec(a[1])?.[1]
+      || '';
+    let url = '';
+    try {
+      const u = new URL(decodeHtmlText(rawUrl));
+      if (['http:', 'https:'].includes(u.protocol) && !/(?:^|\.)so\.com$|e\.so\.com|mediav\.com/i.test(u.hostname)) {
+        url = u.href;
+      }
+    } catch {}
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const title = decodeHtmlText(a[2]).slice(0, 180);
+    const snip = /class=["'][^"']*\b(?:res-desc|res-comm-con|res-rich)\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:p|div)>/i.exec(block)?.[1] || '';
+    if (title) rows.push({ title, url, snippet: decodeHtmlText(snip).slice(0, 420) });
+    if (rows.length >= limit) break;
+  }
+  return rows;
+}
+
+export function extractSearchQueryTerms(query) {
+  const q = String(query ?? '').toLowerCase();
+  const terms = [];
+  for (const m of q.matchAll(/[a-z0-9]{2,}/g)) {
+    if (!['the', 'and', 'for', 'with', 'how', 'what', 'rule', 'edition'].includes(m[0])) terms.push(m[0]);
+  }
+  if (!terms.length) {
+    for (const m of q.matchAll(/[a-z0-9]{2,}/g)) terms.push(m[0]);
+  }
+  for (const m of q.matchAll(/[\u3400-\u9fff]{2,}/g)) {
+    const s = m[0];
+    if (s.length <= 3) terms.push(s);
+    for (let i = 0; i < s.length - 1; i += 1) terms.push(s.slice(i, i + 2));
+  }
+  return [...new Set(terms)];
+}
+
+export function isSearchBatchRelevant(query, results) {
+  if (!Array.isArray(results) || !results.length) return false;
+  const terms = extractSearchQueryTerms(query);
+  if (!terms.length) return true;
+  const haystack = results.map((r) => `${r.title || ''} ${r.snippet || ''} ${r.url || ''}`).join(' ').toLowerCase();
+  return terms.some((t) => haystack.includes(t));
 }
 
 export function parseRssOrAtom(xml, limit = 12) {
@@ -399,6 +454,7 @@ export function createWebExplorer(configStore, traceHub, {
   const cache = new Map();
 
   async function search({ query, maxResults = 6, preferred = 'auto' } = {}) {
+    ensureDomesticNoProxy();
     const q = String(query ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 220);
     if (!q) throw new Error('搜索关键词不能为空');
     const cap = Math.max(1, Math.min(15, Number(maxResults) || 6));
@@ -407,16 +463,22 @@ export function createWebExplorer(configStore, traceHub, {
     if (hit && Date.now() - hit.at < CACHE_TTL_MS) return structuredClone(hit.data);
 
     const hasHan = /[\u3400-\u9fff]/.test(q);
-    const backends = preferred !== 'auto'
-      ? [preferred, 'bing', 'ddg', 'wikipedia']
-      : hasHan ? ['bing', 'ddg', 'wikipedia'] : ['ddg', 'bing', 'wikipedia'];
+    const defaultOrder = hasHan ? ['so360', 'ddg', 'wikipedia', 'bing'] : ['ddg', 'so360', 'wikipedia', 'bing'];
+    const backends = preferred !== 'auto' ? [preferred, ...defaultOrder] : defaultOrder;
     const uniqueOrder = [...new Set(backends)];
     const errors = [];
 
     for (const engine of uniqueOrder) {
       try {
         let results = [];
-        if (engine === 'bing') {
+        if (engine === 'so360') {
+          const res = await fetchImpl(`https://www.so.com/s?q=${encodeURIComponent(q)}`, {
+            headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          results = parseSo360Html(await res.text(), cap);
+        } else if (engine === 'bing') {
           const host = hasHan ? 'cn.bing.com' : 'www.bing.com';
           const res = await fetchImpl(`https://${host}/search?format=rss&q=${encodeURIComponent(q)}`, {
             headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' },
@@ -425,18 +487,26 @@ export function createWebExplorer(configStore, traceHub, {
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           results = parseRssOrAtom(await res.text(), cap);
         } else if (engine === 'ddg') {
-          const res = await fetchImpl(`https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}`, {
-            headers: { 'user-agent': UA },
-            signal: AbortSignal.timeout(8000),
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const html = await res.text();
-          if (/anomaly-modal|challenge-form|unusual traffic/i.test(html)) throw new Error('触发反爬验证');
-          results = parseDdgHtml(html, cap);
+          const tryDdg = async (u) => {
+            const res = await fetchImpl(u, {
+              headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' },
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!res.ok && res.status !== 202) throw new Error(`HTTP ${res.status}`);
+            const html = await res.text();
+            if (res.status === 202 || /anomaly-modal|challenge-form|unusual traffic/i.test(html)) throw new Error('触发反爬验证');
+            return parseDdgHtml(html, cap);
+          };
+          try {
+            results = await tryDdg(`https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}`);
+          } catch (liteErr) {
+            if (!/反爬|202/.test(String(liteErr?.message || ''))) throw liteErr;
+            results = await tryDdg(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`);
+          }
         } else if (engine === 'wikipedia') {
           const lang = hasHan ? 'zh' : 'en';
           const res = await fetchImpl(`https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=${cap}&format=json&utf8=1`, {
-            headers: { 'user-agent': UA },
+            headers: { 'user-agent': WIKIMEDIA_UA },
             signal: AbortSignal.timeout(8000),
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -448,6 +518,9 @@ export function createWebExplorer(configStore, traceHub, {
           }));
         }
         if (!results.length) throw new Error('无解析结果');
+        if (engine !== 'wikipedia' && !isSearchBatchRelevant(q, results)) {
+          throw new Error('结果与关键词不相关（疑为串台/广告页）');
+        }
         const data = { ok: true, query: q, engine, results, fallbackErrors: errors };
         cache.set(cacheKey, { at: Date.now(), data });
         if (cache.size > 48) cache.delete(cache.keys().next().value);
@@ -461,6 +534,7 @@ export function createWebExplorer(configStore, traceHub, {
   }
 
   async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 3500, autoEgoFallback = true, allowAuthenticated = true } = {}) {
+    ensureDomesticNoProxy();
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
     const xStatusMatch = /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(safeUrl.hostname)
       ? /^\/([A-Za-z0-9_]{1,30})\/status\/(\d+)/.exec(safeUrl.pathname)

@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { redactSensitiveText } from './trace.mjs';
-import { probeAgyModels, runAgyChat } from './agy-cli.mjs';
+import { AGY_AUTH_RE, probeAgyModels, runAgyChat } from './agy-cli.mjs';
 import { callHttpAdapter, extractErrorDiagnostics, normalizeProtocol, probeHttpProviderModels, stripReasoningTags } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
 
@@ -129,11 +129,17 @@ export function createBudgetLedger(configStore) {
   return { readUsage, checkGate, record };
 }
 
-export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl = globalThis.fetch, spawnImpl = null } = {}) {
+export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl = globalThis.fetch, spawnImpl = null, sharedAgyAuthState = null } = {}) {
   const cooldownUntil = new Map(); // id or familyKey -> expiry timestamp (ms)
   const invalidModelUntil = new Map(); // id -> expiry timestamp (ms)
+  const agyAuthState = sharedAgyAuthState || { blockedUntil: 0 };
   const COOLDOWN_MS = 3 * 60 * 1000;
   const INVALID_MODEL_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+  const AGY_AUTH_COOLDOWN_MS = 30 * 60 * 1000;
+
+  function isAgyAuthError(err) {
+    return Boolean(err && (err.code === 'AGY_AUTH_REQUIRED' || AGY_AUTH_RE.test(String(err.message || err))));
+  }
 
   function resolveProvider(providerId = '', role = 'chat') {
     const cfg = configStore.load();
@@ -151,12 +157,14 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
 
   function isRetryableFallbackError(err) {
     if (!err || err.code === 'BUDGET_BLOCKED') return false;
+    if (isAgyAuthError(err)) return true;
     if (err.diagnostics?.httpStatus === 429) return true;
     const msg = String(err.message || err);
     return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection|响应超时|timeout|ETIMEDOUT|aborted/i.test(msg);
   }
 
   function isInCooldown(provider, now = Date.now()) {
+    if (isAgyCliProvider(provider) && now < (agyAuthState.blockedUntil || 0)) return true;
     const pExp = cooldownUntil.get(provider?.id) || 0;
     const fExp = cooldownUntil.get(modelFamilyKey(provider)) || 0;
     return now < pExp || now < fExp;
@@ -164,6 +172,10 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
 
   function markCooldown(provider, err) {
     const msg = String(err?.message || '');
+    if (isAgyAuthError(err)) {
+      agyAuthState.blockedUntil = Date.now() + AGY_AUTH_COOLDOWN_MS;
+      return;
+    }
     if (/invalid model selection|is not recognized as a known model/i.test(msg)) {
       if (provider?.id) invalidModelUntil.set(provider.id, Date.now() + INVALID_MODEL_COOLDOWN_MS);
       return;
@@ -180,8 +192,9 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
   function buildFallbackCandidates(cfg, primary, role, now = Date.now()) {
     const wantDeep = role === 'thinking' || role === 'evolution';
     const primaryFamily = modelFamilyKey(primary);
+    const agyAuthBlocked = now < (agyAuthState.blockedUntil || 0);
     const all = (cfg.llm?.providers || [])
-      .filter((p) => p && p.id !== primary.id && now >= (invalidModelUntil.get(p.id) || 0))
+      .filter((p) => p && p.id !== primary.id && now >= (invalidModelUntil.get(p.id) || 0) && !(agyAuthBlocked && isAgyCliProvider(p)))
       .map((p) => {
         const isAgy = isAgyCliProvider(p);
         const key = isAgy ? '' : configStore.getSecret(`provider:${p.id}`, p.apiKeyEnv || '');
@@ -286,6 +299,12 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     let lastErr = null;
     for (let idx = 0; idx < queue.length; idx += 1) {
       const target = queue[idx];
+      if (isAgyCliProvider(target.provider) && Date.now() < (agyAuthState.blockedUntil || 0)) {
+        const authErr = new Error('agy CLI 登录凭据已过期（冷却熔断中，已跳过启动防连续弹窗），请手动在终端执行一次 agy 登录后恢复');
+        authErr.code = 'AGY_AUTH_REQUIRED';
+        lastErr = authErr;
+        continue;
+      }
       try {
         return await executeSingleProvider({
           provider: target.provider,
@@ -304,14 +323,19 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         });
       } catch (err) {
         lastErr = err;
-        const canRetry = !emitted && idx < queue.length - 1 && isRetryableFallbackError(err);
-        if (!canRetry) throw err;
         markCooldown(target.provider, err);
-        const next = queue[idx + 1].provider;
+        const authErr = isAgyAuthError(err);
+        const hasMore = queue.slice(idx + 1).some((q) => !(authErr && isAgyCliProvider(q.provider)));
+        const canRetry = !emitted && hasMore && isRetryableFallbackError(err);
+        if (!canRetry) throw err;
+        const nextIdx = queue.findIndex((q, j) => j > idx && !(authErr && isAgyCliProvider(q.provider)));
+        const next = queue[nextIdx].provider;
         const errMsg = String(err?.message || '');
-        const reasonTag = /invalid model selection|is not recognized as a known model/i.test(errMsg)
-          ? '模型不可用'
-          : (/超时|timeout|ETIMEDOUT|aborted/i.test(errMsg) ? '超时' : '429/限额');
+        const reasonTag = authErr
+          ? '需重新登录'
+          : (/invalid model selection|is not recognized as a known model/i.test(errMsg)
+            ? '模型不可用'
+            : (/超时|timeout|ETIMEDOUT|aborted/i.test(errMsg) ? '超时' : '429/限额'));
         traceHub.record({
           correlationId,
           channel,
@@ -320,6 +344,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
           summary: `通道 ${target.provider.model} 触发 ${reasonTag}，自动切换备选：${next.model}`,
           meta: { failedId: target.provider.id, nextId: next.id, reason: reasonTag },
         });
+        idx = nextIdx - 1;
       }
     }
     throw lastErr;

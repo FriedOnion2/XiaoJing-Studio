@@ -13,6 +13,7 @@ import path from 'node:path';
 import { redactSensitiveText } from './trace.mjs';
 
 export const AGY_INSTALL_CMD = 'irm https://antigravity.google/cli/install.ps1 | iex';
+export const AGY_AUTH_RE = /accounts\.google\.com\/o\/oauth2|Waiting for authentication|please log ?in|not authenticated|auth login/i;
 
 export function resolveAgyBinary(explicitPath = '') {
   const manual = String(explicitPath || process.env.AGY_BIN || '').trim();
@@ -64,6 +65,9 @@ export function buildAgyPrompt({ system = '', messages = [] } = {}) {
 }
 
 function extractUsefulAgyError(stderrText, code) {
+  if (AGY_AUTH_RE.test(String(stderrText || ''))) {
+    return 'agy CLI 登录凭据已过期，需要在终端执行 agy 完成一次登录认证';
+  }
   const lines = String(stderrText || '')
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -101,13 +105,33 @@ function runAgyChatOnce({
       reject(new Error(`agy CLI 响应超时（>${sec}s）`));
     }, Math.max(15000, Number(timeoutMs) || 60000));
 
+    const makeAuthErr = () => {
+      const err = new Error('agy CLI 需要重新登录认证（检测到 OAuth 登录等待，已中止以防连续弹窗）');
+      err.code = 'AGY_AUTH_REQUIRED';
+      err.diagnostics = { httpStatus: 401, errorType: 'agy_auth_required', errorCode: '401', errorMessage: 'agy CLI 登录已过期，需重新登录' };
+      return err;
+    };
+
     child.stdout?.on('data', (chunk) => {
       const text = chunk.toString('utf8');
       stdout += text;
+      if (!settled && AGY_AUTH_RE.test(`${stdout}\n${stderr}`)) {
+        settled = true;
+        clearTimeout(timer);
+        try { child.kill(); } catch {}
+        reject(makeAuthErr());
+        return;
+      }
       if (typeof onDelta === 'function' && text) onDelta(text);
     });
     child.stderr?.on('data', (chunk) => {
       stderr += chunk.toString('utf8');
+      if (!settled && AGY_AUTH_RE.test(`${stdout}\n${stderr}`)) {
+        settled = true;
+        clearTimeout(timer);
+        try { child.kill(); } catch {}
+        reject(makeAuthErr());
+      }
     });
     child.on('error', (err) => {
       if (settled) return;
@@ -121,6 +145,7 @@ function runAgyChatOnce({
       clearTimeout(timer);
       const reply = stdout.trim();
       if (code !== 0 && !reply) {
+        if (AGY_AUTH_RE.test(stderr)) return reject(makeAuthErr());
         const detail = extractUsefulAgyError(stderr, code);
         const err = new Error(`agy CLI 返回错误（exit ${code}）：${detail}`);
         err.diagnostics = { httpStatus: 0, errorType: 'agy_cli_error', errorCode: String(code), errorMessage: detail };
@@ -181,7 +206,8 @@ export async function runAgyChat({
       });
     } catch (err) {
       lastErr = err;
-      const noRetryErr = /invalid model selection|not recognized as a known model|429|RESOURCE_EXHAUSTED|quota\s*reached|credits balance|响应超时|timeout/i.test(String(err?.message || ''));
+      const noRetryErr = err?.code === 'AGY_AUTH_REQUIRED' || AGY_AUTH_RE.test(String(err?.message || ''))
+        || /invalid model selection|not recognized as a known model|429|RESOURCE_EXHAUSTED|quota\s*reached|credits balance|响应超时|timeout/i.test(String(err?.message || ''));
       if (attempt >= retries || emittedAny || noRetryErr) throw err;
       await new Promise((r) => setTimeout(r, 800));
     }

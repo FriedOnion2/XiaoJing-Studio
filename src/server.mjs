@@ -95,7 +95,8 @@ export function createXiaoJingApp({
   const personaEngine = createPersonaEngine(configStore);
   const memoryEngine = createMemoryEngine(configStore, { fetchImpl });
   const budgetLedger = createBudgetLedger(configStore);
-  const llmEngine = createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl, spawnImpl });
+  const sharedAgyAuthState = { blockedUntil: 0 };
+  const llmEngine = createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl, spawnImpl, sharedAgyAuthState });
   const memoryVault = createMemoryVaultBridge(configStore);
   const memoryLifecycle = createMemoryLifecycle({ configStore, memoryEngine, llmEngine, traceHub });
   const webExplorer = createWebExplorer(configStore, traceHub, {
@@ -109,6 +110,7 @@ export function createXiaoJingApp({
     traceHub,
     budgetLedger,
     fetchImpl,
+    sharedAgyAuthState,
     ...(spawnImpl ? { spawnImpl } : {}),
     ...(lookupImpl ? { lookupImpl } : {}),
   });
