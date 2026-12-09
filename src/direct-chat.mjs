@@ -6,11 +6,12 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
+import { extractStickerDirectives } from './sticker-store.mjs';
 
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
   memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-  egoExplorer, interestLoop, imageSourceFinder, mcpClient, dataDir,
+  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, dataDir,
 }) {
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
   let directHistoryEpoch = 0;
@@ -87,8 +88,21 @@ export function createDirectChatService({
         correlationId: corrId,
       })
       : { text: '', info: null };
+    let screenContext = '';
+    if (body.includeScreen === true && cfg.vision?.enabled !== false && screenWatcher?.describeCurrentScreen) {
+      try {
+        const scr = await screenWatcher.describeCurrentScreen({ correlationId: corrId });
+        if (scr?.ok && scr.description) {
+          screenContext = `【老爹刚主动让你看了一眼当前电脑屏幕（视觉模型 ${scr.model || 'vision'} 识别）】\n${scr.description}`;
+        }
+      } catch {}
+    }
+    const createdReminder = reminderService?.tryCreateFromText?.(userText, { trusted: true, sourceChannel: 'direct' }) || null;
+    const reminderContext = createdReminder
+      ? `【系统已为你设定精准定时提醒：${createdReminder.text}（触发时间 ${createdReminder.dueAt}），请在回复里自然确认一句】`
+      : '';
     const mergedOnline = {
-      text: [directImageContext, directSourceContext, online.text].filter(Boolean).join('\n\n'),
+      text: [screenContext, reminderContext, directImageContext, directSourceContext, online.text].filter(Boolean).join('\n\n'),
       info: online.info,
     };
     const webContext = mergedOnline.text;
@@ -99,7 +113,8 @@ export function createDirectChatService({
     const interestSelf = interestLoop.getInterestSummaryText();
     const browseDigest = humanVerify.buildBrowseAndVerifyDigest();
     const openLoopsBlock = memoryLifecycle.buildOpenLoopsBlock();
-    const combinedMemory = [semanticObs.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
+    const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
+    const combinedMemory = [semanticObs.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'direct',
       memoryBlock: combinedMemory,
@@ -160,7 +175,20 @@ export function createDirectChatService({
         }),
       });
       const result = chatOut.result;
-      const imgOut = await prepareOutboundImages(result.text, { dataDir });
+      const stkOut = extractStickerDirectives(result.text);
+      const imgOut = await prepareOutboundImages(stkOut.cleanText, { dataDir });
+      if (stickerStore && stkOut.tags.length) {
+        for (const tag of stkOut.tags.slice(0, 1)) {
+          const hit = stickerStore.matchSticker(tag);
+          if (hit?.buffer) {
+            imgOut.images.push({
+              dataUrl: `data:${hit.mime};base64,${hit.buffer.toString('base64')}`,
+              fileName: hit.name || hit.file,
+              mime: hit.mime,
+            });
+          }
+        }
+      }
       const imgFailNote = (imgOut.targets.length > 0 && !imgOut.images.length && imgOut.errors.length)
         ? `（图片加载失败：${imgOut.errors.map((e) => e.error).join('；').slice(0, 80)}）`
         : '';

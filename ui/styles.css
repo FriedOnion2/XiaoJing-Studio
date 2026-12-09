@@ -473,3 +473,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); }
   .grid-2, .form-grid-4 { grid-template-columns: 1fr; }
   .chat-inspector { display: none; }
 }
+
+body.mini-mode .sidebar,
+body.mini-mode .topbar,
+body.mini-mode .chat-inspector,
+body.mini-mode .chat-toolbar .check-label { display: none !important; }
+body.mini-mode .main { padding: 8px !important; }
+body.mini-mode .chat-body { grid-template-columns: 1fr 220px !important; }
+#stageMoodBadge { font-size: 11px; }

@@ -10,7 +10,8 @@
     { role: 'vision', title: '👁️ 识图专用 (主)', desc: '覆盖 QQ 收图、对话舱贴图、B 站多帧雪碧图、网页与 Ego 截图', modes: ['inherit', 'external', 'provider', 'agy-cli'] },
     { role: 'vision_fallback', title: '👁️ 识图备用降级', desc: '主识图接口失败或超时时自动无缝切换', modes: ['inherit', 'external', 'provider', 'agy-cli'] },
     { role: 'thinking', title: '🧠 思考专用', desc: '自主唤醒、兴趣闭环精炼、对话舱「深度思考」与可选联网规划', modes: ['inherit', 'external', 'provider'] },
-    { role: 'evolution', title: '🧬 自我迭代专用', desc: 'L1 认知复盘、L2 技能设计、L3 Self-PR 代码补丁生成', modes: ['inherit', 'provider', 'external'] },
+    { role: 'evolution', title: '🧬 自我迭代专用', desc: 'L1 认知复盘与 L3 Self-PR 代码补丁生成', modes: ['inherit', 'provider', 'external'] },
+    { role: 'evolution_skill', title: '🧩 写技能专用', desc: 'L2 沙盒自建技能设计专用模型（独立于常规迭代）', modes: ['provider', 'inherit', 'external'] },
     { role: 'memory_llm', title: '🗂️ 记忆整理 LLM', desc: '48h 暂存区睡眠期去重、提炼与事实摘要压缩', modes: ['inherit', 'external', 'provider'] },
     { role: 'memory_embed', title: '🧭 记忆向量 Embedding（可选扩展）', desc: '默认关键词检索已就绪；可一键选硅基流动 / OpenAI / Gemini 云端 Embedding 开启语义召回', modes: ['keyword', 'external', 'bge-local'], embedOnly: true },
   ];
@@ -57,14 +58,16 @@
   function renderCard(spec, slot, providers, cfg) {
     const mode = slot?.mode || spec.modes[0];
     const modeOpts = spec.modes.map((m) => `<option value="${m}" ${m === mode ? 'selected' : ''}>${MODE_LABELS[m] || m}</option>`).join('');
-    const provOpts = providers.map((p) => {
-      const sel = (spec.role === 'evolution' && cfg.evolution?.providerId === p.id)
-        || (spec.role === 'thinking' && cfg.thinking?.providerId === p.id)
-        || (spec.role === 'vision' && cfg.vision?.providerId === p.id)
-        || (spec.role === 'vision_fallback' && cfg.vision?.fallbackProviderId === p.id)
-        || (spec.role === 'memory_llm' && cfg.memory?.llm?.providerId === p.id);
-      return `<option value="${esc(p.id)}" ${sel ? 'selected' : ''}>${esc(p.name)} (${esc(p.model)})</option>`;
-    }).join('');
+    const selectedProvId = (spec.role === 'evolution' && cfg.evolution?.providerId)
+      || (spec.role === 'evolution_skill' && (cfg.evolution?.skillProviderId || cfg.evolution?.providerId))
+      || (spec.role === 'thinking' && cfg.thinking?.providerId)
+      || (spec.role === 'vision' && cfg.vision?.providerId)
+      || (spec.role === 'vision_fallback' && cfg.vision?.fallbackProviderId)
+      || (spec.role === 'memory_llm' && cfg.memory?.llm?.providerId)
+      || '';
+    const provOpts = window.XJCommon?.buildProviderOptionsHtml
+      ? window.XJCommon.buildProviderOptionsHtml(providers, selectedProvId)
+      : providers.map((p) => `<option value="${esc(p.id)}" ${selectedProvId === p.id ? 'selected' : ''}>${esc(p.name)} (${esc(p.model)})</option>`).join('');
     const proto = slot?.protocol || (spec.embedOnly ? 'openai-embed' : 'openai-chat');
     const protoOpts = spec.embedOnly
       ? '<option value="openai-embed" selected>OpenAI /v1/embeddings</option>'
@@ -108,7 +111,7 @@
           ? `<label>绑定通道<select data-cap-field="providerId">${provOpts}</select></label>`
           : `<label>接口协议<select data-cap-field="protocol">${protoOpts}</select></label>`}
         <label>Base URL<input type="text" data-cap-field="baseURL" value="${esc(slot?.baseURL || '')}" placeholder="${spec.embedOnly ? 'https://api.siliconflow.cn/v1' : 'https://api.example.com/v1'}" /></label>
-        <label>模型名<input type="text" data-cap-field="model" value="${esc(slot?.model || '')}" placeholder="${spec.embedOnly ? 'BAAI/bge-m3' : '模型 ID'}" /></label>
+        <label>模型名<input type="text" data-cap-field="model" ${spec.embedOnly ? '' : 'list="xjLiveModelsDatalist"'} value="${esc(slot?.model || '')}" placeholder="${spec.embedOnly ? 'BAAI/bge-m3' : '选择或输入实时可用模型 ID'}" /></label>
         ${mode === 'external' || spec.embedOnly
           ? `<label class="${spec.embedOnly ? '' : 'span-2'}">独立 API Key（留空保持不变）<input type="password" data-cap-field="apiKey" placeholder="仅写入本模块 role:${spec.role} 密钥槽位" /></label>`
           : ''}
@@ -158,8 +161,16 @@
       pill.className = 'pill pill-muted';
       return;
     }
+    const normEmbModel = (m) => String(m || '').trim().toLowerCase().replace(/^.*[/\\]/, '').replace(/(?:-f16|-q8_0|-q4_k_m)?\.gguf$/i, '');
+    const sameEmbModel = (dbModel, cfgModel) => {
+      const a = String(dbModel || '').trim();
+      const b = String(cfgModel || '').trim();
+      if (!b || a === b) return true;
+      if (emb.mode === 'bge-local' && /bge[-_]?m3/i.test(normEmbModel(a)) && /bge[-_]?m3/i.test(normEmbModel(b))) return true;
+      return normEmbModel(a) === normEmbModel(b);
+    };
     const dimCfg = Number(emb.dimensions || 0);
-    const mismatch = vms.length > 1 || (emb.model && vms.some((v) => v.model !== emb.model)) || (dimCfg > 0 && vms.some((v) => v.dimensions !== dimCfg));
+    const mismatch = vms.length > 1 || vms.some((v) => !sameEmbModel(v.model, emb.model)) || (dimCfg > 0 && vms.some((v) => v.dimensions !== dimCfg));
     pill.textContent = mismatch ? `⚠️ 向量维度/模型差异：${desc} ≠ ${emb.model || '--'}（建议清理重建）` : `向量索引：${desc}`;
     pill.className = `pill ${mismatch ? 'pill-warn' : 'pill-ok'}`;
   }
@@ -208,6 +219,7 @@
         applyToQq: opt('applyToQq'),
       };
     } else if (role === 'evolution') cfgPatch.evolution = { mode, providerId, protocol, baseURL, model };
+    else if (role === 'evolution_skill') cfgPatch.evolution = { skillProviderId: providerId, skillModel: model };
     else if (role === 'memory_llm') {
       cfgPatch.memory = { llm: { mode, providerId, protocol, baseURL, model, autoConsolidateWithLlm: opt('autoConsolidateWithLlm') } };
     } else if (role === 'memory_embed') {
@@ -248,6 +260,20 @@
     if (!(t instanceof HTMLElement)) return;
     if (t.closest('[data-tab="models"]') || t.closest('[data-tab="memory"]') || t.id === 'btnRefreshOverview') {
       setTimeout(() => { void refreshCapabilities(); }, 100);
+    }
+    if (t.id === 'btnRefreshLiveModels') {
+      t.setAttribute('disabled', 'true');
+      try {
+        const live = await window.XJCommon.fetchLiveModels({ force: true });
+        renderAllCards();
+        if (live?.agyOk === false && live?.agyError) {
+          toast(`实时拉取异常（${live.agyError}），当前展示缓存/本地 ${live.models?.length || 0} 个模型`, true);
+        } else {
+          toast(`已拉取 ${live.models?.length || 0} 个可用模型并同步到全部选择框`);
+        }
+      } catch (err) { toast(`拉取模型失败：${err.message}`, true); }
+      finally { t.removeAttribute('disabled'); }
+      return;
     }
 
     const embedPresetBtn = t.closest('[data-embed-preset]');
@@ -356,6 +382,14 @@
       } catch (err) { toast(err.message, true); }
     }
   });
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('xj:live-models', () => {
+      const grid = $('capabilitiesGrid');
+      if (!grid || (document.activeElement && grid.contains(document.activeElement))) return;
+      if (capState.providers?.length) renderAllCards();
+    });
+  }
 
   setTimeout(() => { void refreshCapabilities(); }, 300);
 })();

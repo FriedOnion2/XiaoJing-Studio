@@ -143,6 +143,9 @@
         state.traces.unshift(entry);
         if (state.traces.length > 200) state.traces.length = 200;
         if (state.activeTab === 'diagnostics') renderTraceList();
+        if (entry?.stage === 'reminder_due' && entry?.summary) {
+          showToast(entry.summary);
+        }
       } catch {}
     };
   }
@@ -328,6 +331,8 @@
     const assistantBubble = appendChatBubble('assistant', '…', '');
     let fullText = '';
 
+    const includeScreen = Boolean($('chkChatScreen')?.checked);
+    if ($('chkChatScreen')) $('chkChatScreen').checked = false;
     try {
       const res = await fetch('/api/chat/send', {
         method: 'POST',
@@ -340,6 +345,7 @@
           remember: $('chkChatRemember').checked,
           withWebSearch: Boolean($('chkChatWebSearch')?.checked),
           withVoice: $('chkChatVoice').checked,
+          includeScreen,
         }),
       });
       if (!res.ok || !res.body) {
@@ -380,7 +386,11 @@
               $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
             } else if (evName === 'done') {
               gotTerminalEvent = true;
-              assistantBubble.bodyEl.textContent = payload.text || fullText || '(空回复)';
+              const finalText = payload.text != null ? payload.text : fullText;
+              assistantBubble.bodyEl.textContent = finalText || '(空回复)';
+              if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                window.dispatchEvent(new CustomEvent('xj:assistant-reply', { detail: { text: finalText || '' } }));
+              }
               if (Array.isArray(payload.images) && payload.images.length) {
                 renderBubbleImages(assistantBubble.div, payload.images);
                 $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
@@ -595,11 +605,18 @@
     const providers = llm.providers || [];
     const secrets = ov.secrets?.providers || {};
 
-    // 更新对话舱下拉框
+    // 更新对话舱下拉框（合并实时探测到的可用模型）
     const sel = $('chatProviderSelect');
     const prevSel = sel.value;
-    sel.innerHTML = providers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.model)})</option>`).join('');
-    sel.value = prevSel && providers.some((p) => p.id === prevSel) ? prevSel : (llm.activeProviderId || providers[0]?.id || '');
+    const liveData = window.XJCommon?.getLiveModels?.() || null;
+    const liveExtraIds = new Set((liveData?.extraProviders || []).map((p) => p.id));
+    const chosenId = prevSel && (providers.some((p) => p.id === prevSel) || liveExtraIds.has(prevSel))
+      ? prevSel
+      : (llm.activeProviderId || providers[0]?.id || '');
+    sel.innerHTML = window.XJCommon?.buildProviderOptionsHtml
+      ? window.XJCommon.buildProviderOptionsHtml(providers, chosenId, liveData)
+      : providers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.model)})</option>`).join('');
+    sel.value = chosenId;
 
     $('providersList').innerHTML = providers.map((p) => {
       const sec = secrets[p.id] || { configured: false, masked: '', source: 'none' };
@@ -1675,6 +1692,11 @@
     bindPersonaAndMemoryEvents();
     bindModelsAndChannelsEvents();
     bindExploreAndMcpEvents();
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('xj:live-models', () => {
+        if (state.overview) renderModelsAndBudget(state.overview);
+      });
+    }
   }
   async function boot() {
     bindEvents();

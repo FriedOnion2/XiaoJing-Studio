@@ -249,32 +249,43 @@ export function createAutonomousLoop({
     let verifyRetryResult = null;
     if (!quietNow && humanVerify?.retryPendingReads) {
       try {
-        verifyRetryResult = await humanVerify.retryPendingReads({ limit: 3 });
+        verifyRetryResult = await humanVerify.retryPendingReads({ limit: 6 });
       } catch {}
     }
 
     let browseResult = null;
+    const extraBrowseResults = [];
     if (shouldBrowse && interestLoop?.runCuriosityCycle) {
-      try {
-        const useBrowseLlm = Boolean(useLlm && !quietNow && !skipOutboundBecauseThrottle);
-        browseResult = await interestLoop.runCuriosityCycle({ useLlm: useBrowseLlm, saveToMemory: true });
-        if (browseResult?.ok) {
-          traceHub.record({
-            correlationId: corrId,
-            channel: 'autonomous',
-            stage: 'info',
-            summary: `自主上网探索完成：主题「${browseResult.topic}」·《${String(browseResult.picked?.title || '').slice(0, 36)}》已记入知识卡片与共享记忆`,
-            meta: { topic: browseResult.topic, url: browseResult.picked?.url || '' },
-          });
+      const useBrowseLlm = Boolean(useLlm && !quietNow);
+      const topicsBudget = (fromTimer && !quietNow) ? Math.max(1, Math.min(4, Number(cfg.explore?.autoBrowseTopicsPerWake) || 2)) : 1;
+      for (let bi = 0; bi < topicsBudget; bi += 1) {
+        try {
+          const cycleRes = await interestLoop.runCuriosityCycle({ useLlm: useBrowseLlm, saveToMemory: true });
+          if (cycleRes?.ok) {
+            if (!browseResult) browseResult = cycleRes;
+            else extraBrowseResults.push(cycleRes);
+            traceHub.record({
+              correlationId: corrId,
+              channel: 'autonomous',
+              stage: 'info',
+              summary: `自主上网探索完成：主题「${cycleRes.topic}」·《${String(cycleRes.picked?.title || '').slice(0, 36)}》已记入知识卡片与共享记忆`,
+              meta: { topic: cycleRes.topic, url: cycleRes.picked?.url || '', round: bi + 1 },
+            });
+          } else {
+            break;
+          }
+        } catch (err) {
+          if (bi === 0) {
+            traceHub.record({
+              correlationId: corrId,
+              channel: 'autonomous',
+              stage: 'info',
+              level: 'warn',
+              summary: `自主上网探索跳过：${String(err?.message || err).slice(0, 120)}`,
+            });
+          }
+          break;
         }
-      } catch (err) {
-        traceHub.record({
-          correlationId: corrId,
-          channel: 'autonomous',
-          stage: 'info',
-          level: 'warn',
-          summary: `自主上网探索跳过：${String(err?.message || err).slice(0, 120)}`,
-        });
       }
     }
 
@@ -430,6 +441,7 @@ export function createAutonomousLoop({
         local.wakeCard ? `【交接卡 WAKE-CARD】\n${local.wakeCard.slice(0, 1400)}` : '',
         local.dailyBrowse ? `【今日上网日报】\n${local.dailyBrowse.slice(0, 800)}` : '',
         browseResult?.ok ? `【刚才自主上网刚看到的新内容】\n主题：${browseResult.topic}\n标题：${browseResult.picked?.title || ''}\n摘录：${String(browseResult.cardText || '').slice(0, 700)}` : '',
+        ...extraBrowseResults.map((eb) => `【顺手又多逛的一篇】\n主题：${eb.topic}\n标题：${eb.picked?.title || ''}\n摘录：${String(eb.cardText || '').slice(0, 450)}`),
       ].filter(Boolean).join('\n\n'),
     });
 

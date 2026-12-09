@@ -17,13 +17,14 @@ import { runAgyChat } from './agy-cli.mjs';
 
 const MARKER = '__XJ_EGO_INTERACTIVE__';
 
-export function buildEgoInteractiveScript({ url, scrollSteps = 2, followOneLink = false, screenshotPath = '', waitMs = 2500 }) {
-  const steps = Math.max(0, Math.min(5, Number(scrollSteps) || 0));
+export function buildEgoInteractiveScript({ url, scrollSteps = 3, followOneLink = false, followLinks = 0, screenshotPath = '', waitMs = 2500 }) {
+  const steps = Math.max(0, Math.min(12, Number(scrollSteps) || 0));
+  const followBudget = Math.max(0, Math.min(3, Number(followLinks) || (followOneLink ? 1 : 0)));
   const pause = Math.max(600, Math.min(6000, Number(waitMs) || 2500));
   return [
     `const fs = await import("node:fs");`,
     `const task = await taskSpace("xj-explore-" + Date.now());`,
-    `const out = { ok: false, url: ${JSON.stringify(url)}, needsHuman: false, reason: "", title: "", text: "", snapshot: "", links: [], followed: null, screenshotSaved: false };`,
+    `const out = { ok: false, url: ${JSON.stringify(url)}, needsHuman: false, reason: "", title: "", text: "", snapshot: "", links: [], followed: null, followedList: [], screenshotSaved: false };`,
     `try {`,
     `  const page = task.page("p1");`,
     `  await page.goto(${JSON.stringify(url)});`,
@@ -60,20 +61,20 @@ export function buildEgoInteractiveScript({ url, scrollSteps = 2, followOneLink 
     `        const href = a.href || "";`,
     `        if (text.length < 6 || !/^https?:\\/\\//i.test(href) || seen.has(href)) continue;`,
     `        seen.add(href); links.push({ text, url: href });`,
-    `        if (links.length >= 12) break;`,
+    `        if (links.length >= 24) break;`,
     `      }`,
-    `      return { title: document.title || "", text: (document.body?.innerText || "").slice(0, 14000), links };`,
+    `      return { title: document.title || "", text: (document.body?.innerText || "").slice(0, 28000), links };`,
     `    });`,
     `    out.title = extracted.title; out.text = extracted.text; out.links = extracted.links;`,
-    `    try { const snap = await page.snapshot(); out.snapshot = String(typeof snap === "string" ? snap : JSON.stringify(snap)).slice(0, 5000); } catch {}`,
+    `    try { const snap = await page.snapshot(); out.snapshot = String(typeof snap === "string" ? snap : JSON.stringify(snap)).slice(0, 8000); } catch {}`,
     screenshotPath ? [
       `    try {`,
       `      const shot = await page.cdp("Page.captureScreenshot", { format: "png" });`,
       `      if (shot?.data) { fs.writeFileSync(${JSON.stringify(screenshotPath)}, Buffer.from(shot.data, "base64")); out.screenshotSaved = true; }`,
       `    } catch {}`,
     ].join('\n') : '',
-    followOneLink ? [
-      `    const nextLink = extracted.links.find((l) => {`,
+    followBudget > 0 ? [
+      `    const nextLinks = extracted.links.filter((l) => {`,
       `      try {`,
       `        const u = new URL(l.url);`,
       `        const h = u.hostname.toLowerCase();`,
@@ -81,13 +82,15 @@ export function buildEgoInteractiveScript({ url, scrollSteps = 2, followOneLink 
       `        if (h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || /^(?:127\\.|10\\.|192\\.168\\.|169\\.254\\.|0\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.)/.test(h) || h.includes(":")) return false;`,
       `        return l.url !== ${JSON.stringify(url)} && !/login|signin|passport|logout/i.test(l.url);`,
       `      } catch { return false; }`,
-      `    });`,
-      `    if (nextLink) {`,
+      `    }).slice(0, ${followBudget});`,
+      `    for (const nextLink of nextLinks) {`,
       `      try {`,
       `        await page.goto(nextLink.url);`,
       `        await new Promise((r) => setTimeout(r, 2000));`,
-      `        const sub = await page.evaluate(() => ({ title: document.title || "", text: (document.body?.innerText || "").slice(0, 5000) }));`,
-      `        out.followed = { url: nextLink.url, title: sub.title, text: sub.text };`,
+      `        const sub = await page.evaluate(() => ({ title: document.title || "", text: (document.body?.innerText || "").slice(0, 9000) }));`,
+      `        const fItem = { url: nextLink.url, title: sub.title, text: sub.text };`,
+      `        out.followedList.push(fItem);`,
+      `        if (!out.followed) out.followed = fItem;`,
       `      } catch {}`,
       `    }`,
     ].join('\n') : '',
@@ -113,11 +116,12 @@ export function createEgoExplorer({
 }) {
   async function exploreInteractive({
     url,
-    scrollSteps = 2,
+    scrollSteps = 3,
     followOneLink = false,
+    followLinks = 0,
     captureScreenshot = true,
     waitMs = 2500,
-    timeoutMs = 55000,
+    timeoutMs = 90000,
   } = {}) {
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
     const egoBin = findEgoBrowser();
@@ -130,6 +134,7 @@ export function createEgoExplorer({
       url: safeUrl.href,
       scrollSteps,
       followOneLink,
+      followLinks,
       screenshotPath: shotMeta?.fullPath || '',
       waitMs,
     });
@@ -144,7 +149,7 @@ export function createEgoExplorer({
         settled = true;
         try { child.kill(); } catch {}
         reject(new Error('Ego Lite 多步探索超时'));
-      }, Math.max(12000, Number(timeoutMs) || 55000));
+      }, Math.max(12000, Number(timeoutMs) || 90000));
 
       child.stdout?.on('data', (c) => { stdout += c.toString('utf8'); });
       child.stderr?.on('data', (c) => { stderr += c.toString('utf8'); });
@@ -175,9 +180,12 @@ export function createEgoExplorer({
       return { ok: false, needsHuman: true, reason: rawResult.reason, url: safeUrl.href };
     }
 
+    const followedItems = Array.isArray(rawResult.followedList) && rawResult.followedList.length
+      ? rawResult.followedList
+      : (rawResult.followed ? [rawResult.followed] : []);
     const combinedText = [
       rawResult.text || '',
-      rawResult.followed ? `\n\n--- 顺链延伸阅读：${rawResult.followed.title} (${rawResult.followed.url}) ---\n${rawResult.followed.text}` : '',
+      ...followedItems.map((f) => `\n\n--- 顺链延伸阅读：${f.title} (${f.url}) ---\n${f.text}`),
     ].join('');
 
     const digest = exploreCache.spillAndSummarize({

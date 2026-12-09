@@ -20,12 +20,14 @@ import {
   extractPlainTextFromOneBotMessage,
   findOutboundLeaks,
   normalizeHumanReply,
+  sanitizeGroupHumanReply,
   splitMessageBySentences,
 } from './guards.mjs';
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
+import { extractStickerDirectives } from './sticker-store.mjs';
 
 function readOneBotAccountFiles(homeDir) {
   const candidates = [];
@@ -85,6 +87,9 @@ export function createQqOneBotService({
   selfSkills = null,
   interestLoop = null,
   humanVerify = null,
+  groupAmbient = null,
+  stickerStore = null,
+  getReminderService = null,
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
   WebSocketImpl = globalThis.WebSocket,
@@ -161,7 +166,11 @@ export function createQqOneBotService({
       const resolved = fs.realpathSync(raw);
       if (!fs.statSync(resolved).isFile()) return '';
       const low = resolved.toLowerCase();
-      if (low.includes(`${path.sep}.ssh${path.sep}`) || low.includes(`${path.sep}.gemini${path.sep}`)) return '';
+      if (
+        low.includes(`${path.sep}.ssh${path.sep}`)
+        || low.includes(`${path.sep}.gemini${path.sep}`)
+        || low.includes(`${path.sep}_private-screen${path.sep}`)
+      ) return '';
       const cfg = configStore.load();
       const allowedRoots = [
         cfg.qq?.snowlumaHomeDir,
@@ -260,8 +269,10 @@ export function createQqOneBotService({
         return;
       }
       if (hasAnyImage) recentImages.set(convKey, { urls: imageRefs.urls, files: imageRefs.files, at: Date.now() });
+      const senderNick = event.sender?.card || event.sender?.nickname || senderId;
       const policy = evaluateGroupReadPolicy(event, { requireMention: qq.groupRequireMention !== false });
       if (!policy.allow) {
+        if (plainText) groupAmbient?.recordAmbientMessage({ groupId, userId: senderId, nickname: senderNick, text: plainText });
         stats.filtered += 1;
         if (policy.reason !== 'group_missing_real_at_mention') {
           traceHub.record({
@@ -448,15 +459,32 @@ export function createQqOneBotService({
           correlationId: corrId,
         })
         : { text: '', info: null };
+      const ambientCtx = isGroup ? (groupAmbient?.buildAmbientContext(groupId, { excludeText: plainText }) || '') : '';
+      const memberCtx = isGroup ? (groupAmbient?.getMemberContext(groupId, senderId) || '') : '';
+      if (isGroup) {
+        groupAmbient?.touchMemberProfile({ groupId, userId: senderId, nickname: event.sender?.card || event.sender?.nickname || senderId, sampleText: plainText });
+      }
+      const createdReminder = isOwnerPrivate
+        ? getReminderService?.()?.tryCreateFromText(plainText, { trusted: true, sourceChannel: 'qq_owner_private' })
+        : null;
+      const reminderCtx = createdReminder
+        ? `【系统已为你设定精准定时提醒：${createdReminder.text}（触发时间 ${createdReminder.dueAt}），请在回复里自然确认一句】`
+        : '';
       const initialOnlineMerged = {
-        text: [replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
+        text: [ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
         info: online.info,
       };
 
       // 3. 组装系统提示词并直连 LLM（支持模型自主 [[SEARCH:...]] 与知识盲区兜底联网，最多 1 轮）
       const historyKey = 'qq:' + convKey;
-      const history = memoryLifecycle?.getConversationContext(historyKey, { keepRecent: 12 }).messages
+      const rawHistory = memoryLifecycle?.getConversationContext(historyKey, { keepRecent: 12 }).messages
         ?? (recentHistory.get(convKey) || []).slice(-12);
+      const ownerTitle = cfg.persona?.ownerTitle || '老爹';
+      const history = isGroup
+        ? rawHistory.map((m) => (m?.role === 'assistant'
+          ? { ...m, content: sanitizeGroupHumanReply(m.content, { ownerTitle, forceStripOwnerLead: true }) }
+          : m))
+        : rawHistory;
       const userLine = isGroup
         ? `[群友 ${event.sender?.card || event.sender?.nickname || senderId}] ${plainText}`
         : plainText;
@@ -467,7 +495,8 @@ export function createQqOneBotService({
       const interestSelf = isOwnerPrivate ? (interestLoop?.getInterestSummaryText?.() || '') : '';
       const browseDigest = isOwnerPrivate ? (humanVerify?.buildBrowseAndVerifyDigest?.() || '') : '';
       const openLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
-      const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text].filter(Boolean).join('\n\n');
+      const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
+      const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
 
       const allowGroupMcp = Boolean(isGroup && mcpClient?.getServers?.().some((s) => s.allowInGroup));
       const allowThisMcp = isOwnerPrivate || allowGroupMcp;
@@ -503,7 +532,14 @@ export function createQqOneBotService({
         lookupImpl,
       });
 
-      const imgOut = await prepareOutboundImages(result.text, { dataDir: configStore.dataDir, fetchImpl, lookupImpl });
+      const stkOut = extractStickerDirectives(result.text);
+      const imgOut = await prepareOutboundImages(stkOut.cleanText, { dataDir: configStore.dataDir, fetchImpl, lookupImpl });
+      if (stickerStore && stkOut.tags.length) {
+        for (const tag of stkOut.tags.slice(0, 1)) {
+          const hit = stickerStore.matchSticker(tag);
+          if (hit?.buffer) imgOut.images.push({ buffer: hit.buffer, mime: hit.mime, fileName: hit.file });
+        }
+      }
       if (imgOut.errors.length) {
         traceHub.record({
           correlationId: corrId,
@@ -517,9 +553,16 @@ export function createQqOneBotService({
       const imgFailNote = (imgOut.targets.length > 0 && !imgOut.images.length && imgOut.errors.length)
         ? `（图片发送失败：${imgOut.errors.map((e) => e.error).join('；').slice(0, 80)}）`
         : '';
-      const replyText = normalizeHumanReply(
+      const cleanedReply = normalizeHumanReply(
         imgFailNote ? `${imgOut.cleanText ? `${imgOut.cleanText}\n` : ''}${imgFailNote}` : imgOut.cleanText,
       );
+      const replyText = isGroup
+        ? sanitizeGroupHumanReply(cleanedReply, {
+          ownerTitle,
+          userText: plainText,
+          recentAssistantReplies: rawHistory.filter((m) => m?.role === 'assistant').map((m) => m.content),
+        })
+        : cleanedReply;
       if (!replyText && !imgOut.images.length) {
         traceHub.record({
           correlationId: corrId,

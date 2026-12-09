@@ -107,38 +107,61 @@
 
   let evoProvidersCache = [];
 
+  function syncEvoProviderDropdowns(ec = {}, rt = {}, srt = {}) {
+    const liveData = window.XJCommon?.getLiveModels?.() || null;
+    if ($('evoProviderSelect')) {
+      const psel = $('evoProviderSelect');
+      const curId = ec.providerId || '';
+      psel.innerHTML = window.XJCommon?.buildProviderOptionsHtml
+        ? window.XJCommon.buildProviderOptionsHtml(evoProvidersCache, curId, liveData)
+        : evoProvidersCache.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+      if (curId) psel.value = curId;
+    }
+    if ($('evoSkillProviderSelect')) {
+      const ssel = $('evoSkillProviderSelect');
+      const curSkillId = ec.skillProviderId || ec.providerId || '';
+      ssel.innerHTML = window.XJCommon?.buildProviderOptionsHtml
+        ? window.XJCommon.buildProviderOptionsHtml(evoProvidersCache, curSkillId, liveData)
+        : evoProvidersCache.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+      if (curSkillId) ssel.value = curSkillId;
+    }
+    const mergedModels = [
+      ...(liveData?.models || []),
+      ...evoProvidersCache.map((p) => p.model),
+      rt.model,
+      srt.model,
+    ];
+    fillEvoDatalist(mergedModels);
+    if (window.XJCommon?.syncLiveModelsDatalist) window.XJCommon.syncLiveModelsDatalist(mergedModels);
+  }
+
+  let evoLastOverview = null;
+
   async function refreshEvolution() {
     try {
       const data = await api('/api/evolution/overview');
+      evoLastOverview = data;
       const rt = data.resolvedTarget || {};
+      const srt = data.skillResolvedTarget || rt;
       const ec = data.evolutionConfig || {};
       const mode = rt.mode || ec.mode || 'provider';
       const activeModel = rt.model || ec.model || '--';
+      const skillModel = srt.model || ec.skillModel || activeModel;
       evoProvidersCache = Array.isArray(data.providers) ? data.providers : [];
 
       if ($('evoModelPill')) {
         const prefix = mode === 'external' ? '外部API' : mode === 'inherit' ? '跟随对话' : '指定模型';
         $('evoModelPill').textContent = `${prefix}：${activeModel}`;
       }
-      if ($('evoModeSelect')) $('evoModeSelect').value = mode;
-      if ($('evoProviderSelect')) {
-        const psel = $('evoProviderSelect');
-        psel.innerHTML = evoProvidersCache.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
-        if (ec.providerId && evoProvidersCache.some((p) => p.id === ec.providerId)) psel.value = ec.providerId;
+      if ($('evoSkillModelPill')) {
+        $('evoSkillModelPill').textContent = `写技能：${skillModel}`;
       }
+      if ($('evoModeSelect')) $('evoModeSelect').value = mode;
       if ($('evoProtocolSelect') && ec.protocol) $('evoProtocolSelect').value = ec.protocol;
       if ($('evoModelInput')) $('evoModelInput').value = mode === 'inherit' ? activeModel : (ec.model || rt.model || '');
+      if ($('evoSkillModelInput')) $('evoSkillModelInput').value = ec.skillModel || srt.model || '';
       if ($('evoBaseUrlInput')) $('evoBaseUrlInput').value = ec.baseURL || (mode === 'external' ? (rt.baseURL || '') : '');
-      fillEvoDatalist([
-        ...evoProvidersCache.map((p) => p.model),
-        'gemini-4-neon-high',
-        'gemini-4-neon-xhigh',
-        'gemini-4-neon-medium',
-        'gemini-4-neon-low',
-        'gemini-4-hydrogen-xhigh',
-        'gemini-4-hydrogen-high',
-        'gemini-4-hydrogen-low',
-      ]);
+      syncEvoProviderDropdowns(ec, rt, srt);
       syncEvoModeVisibility(mode);
       if ($('evoLearningsBox')) {
         $('evoLearningsBox').textContent = data.recentLearnings || '暂无复盘笔记，点击「一键深度复盘」开始第一次自我总结。';
@@ -160,13 +183,35 @@
   // 启动后自动拉一次待审批角标，方便老爹在任何页面都能第一时间看到待批准提案
   setTimeout(() => { void refreshEvolution(); }, 600);
 
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('xj:live-models', () => {
+      if (!evoLastOverview) return;
+      const draftEvoPid = $('evoProviderSelect')?.value;
+      const draftEvoModel = $('evoModelInput')?.value;
+      const draftSkillPid = $('evoSkillProviderSelect')?.value;
+      const draftSkillModel = $('evoSkillModelInput')?.value;
+      syncEvoProviderDropdowns(evoLastOverview.evolutionConfig || {}, evoLastOverview.resolvedTarget || {}, evoLastOverview.skillResolvedTarget || {});
+      if (draftEvoPid && $('evoProviderSelect')) $('evoProviderSelect').value = draftEvoPid;
+      if (draftEvoModel && $('evoModelInput')) $('evoModelInput').value = draftEvoModel;
+      if (draftSkillPid && $('evoSkillProviderSelect')) $('evoSkillProviderSelect').value = draftSkillPid;
+      if (draftSkillModel && $('evoSkillModelInput')) $('evoSkillModelInput').value = draftSkillModel;
+    });
+  }
+
   document.addEventListener('change', (e) => {
     const t = e.target;
     if (t instanceof HTMLSelectElement && t.id === 'evoModeSelect') {
       syncEvoModeVisibility(t.value);
     } else if (t instanceof HTMLSelectElement && t.id === 'evoProviderSelect') {
       const hit = evoProvidersCache.find((p) => p.id === t.value);
-      if (hit?.model && $('evoModelInput')) $('evoModelInput').value = hit.model;
+      const liveHit = (window.XJCommon?.getLiveModels?.()?.extraProviders || []).find((p) => p.id === t.value);
+      const model = hit?.model || liveHit?.model || (t.value.startsWith('agy:') ? t.value.slice(4) : '');
+      if (model && $('evoModelInput')) $('evoModelInput').value = model;
+    } else if (t instanceof HTMLSelectElement && t.id === 'evoSkillProviderSelect') {
+      const hit = evoProvidersCache.find((p) => p.id === t.value);
+      const liveHit = (window.XJCommon?.getLiveModels?.()?.extraProviders || []).find((p) => p.id === t.value);
+      const model = hit?.model || liveHit?.model || (t.value.startsWith('agy:') ? t.value.slice(4) : '');
+      if (model && $('evoSkillModelInput')) $('evoSkillModelInput').value = model;
     }
   });
 
@@ -179,20 +224,54 @@
       void refreshEvolution();
       return;
     }
-    if (t.id === 'btnEvoRefresh') { void refreshEvolution(); return; }
-    if (t.id === 'btnEvoProbeModels') {
+    if (t.id === 'btnEvoRefresh') {
+      void refreshEvolution();
+      return;
+    }
+    if (t.id === 'btnEvoProbeModels' || t.id === 'btnEvoSkillProbeModels') {
       t.setAttribute('disabled', 'true');
       try {
-        const mode = $('evoModeSelect')?.value || 'provider';
-        const providerId = $('evoProviderSelect')?.value || '';
-        const res = mode === 'provider' && providerId
-          ? await api('/api/llm/test', { method: 'POST', body: JSON.stringify({ providerId }) })
-          : await api('/api/capabilities/test', { method: 'POST', body: JSON.stringify({ role: 'evolution' }) });
-        const list = res.probe?.sampleModels || [];
-        if (list.length) fillEvoDatalist([...evoProvidersCache.map((p) => p.model), ...list]);
-        showMsg(res.probe?.ok ? `已拉取 ${list.length} 个可用模型，可在输入框下拉点选` : `拉取失败：${res.probe?.errorMessage || '未知'}`, !res.probe?.ok);
+        const isSkillBtn = t.id === 'btnEvoSkillProbeModels';
+        const mode = isSkillBtn ? 'provider' : ($('evoModeSelect')?.value || 'provider');
+        const providerId = isSkillBtn ? ($('evoSkillProviderSelect')?.value || '') : ($('evoProviderSelect')?.value || '');
+        const live = window.XJCommon?.fetchLiveModels ? await window.XJCommon.fetchLiveModels({ force: true }) : null;
+        if (mode === 'external') {
+          const res = await api('/api/capabilities/test', { method: 'POST', body: JSON.stringify({ role: 'evolution' }) });
+          const list = [...new Set([...(live?.models || []), ...(res.probe?.sampleModels || [])])];
+          if (list.length) {
+            fillEvoDatalist(list);
+            window.XJCommon?.syncLiveModelsDatalist?.(list);
+          }
+          showMsg(res.probe?.ok ? `已实时拉取 ${list.length} 个可用模型` : `拉取失败：${res.probe?.errorMessage || '未知'}`, !res.probe?.ok);
+        } else {
+          const list = live?.models || [];
+          if (!list.length && providerId) {
+            const res = await api('/api/llm/test', { method: 'POST', body: JSON.stringify({ providerId }) });
+            const probed = res.probe?.sampleModels || [];
+            if (probed.length) { fillEvoDatalist(probed); window.XJCommon?.syncLiveModelsDatalist?.(probed); }
+            showMsg(res.probe?.ok ? `已拉取 ${probed.length} 个可用模型` : `拉取失败：${res.probe?.errorMessage || '未知'}`, !res.probe?.ok);
+          } else if (live?.agyOk === false && live?.agyError) {
+            showMsg(`拉取异常（${live.agyError}），已保留 ${list.length} 个本地模型`, true);
+          } else {
+            showMsg(`已实时同步 ${list.length} 个可用模型，可在下拉框或输入框点选`);
+          }
+        }
       } catch (err) { showMsg(`拉取失败：${err.message}`, true); }
       finally { t.removeAttribute('disabled'); }
+      return;
+    }
+    if (t.id === 'btnEvoSkillSaveModel') {
+      const skillProviderId = $('evoSkillProviderSelect')?.value || '';
+      const skillModel = $('evoSkillModelInput')?.value?.trim() || '';
+      if (!skillModel) { showMsg('请选择或输入写技能模型名', true); return; }
+      try {
+        await api('/api/config', {
+          method: 'POST',
+          body: JSON.stringify({ evolution: { skillProviderId, skillModel } }),
+        });
+        showMsg(`写技能模型已切换为 ${skillModel}`);
+        await refreshEvolution();
+      } catch (err) { showMsg(`应用失败：${err.message}`, true); }
       return;
     }
     if (t.id === 'btnEvoSaveModel') {

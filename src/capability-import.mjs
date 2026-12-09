@@ -100,6 +100,8 @@ export function importCapabilityConfig(configStore, { role, rawText = '', payloa
     patch = { thinking: { enabled: true, ...cleanNums({ mode: parsed.mode, protocol: parsed.protocol, baseURL: parsed.baseURL, model: parsed.model, reasoningEffort: parsed.reasoningEffort, thinkingBudget: parsed.thinkingBudget, temperature: parsed.temperature, maxTokens: parsed.maxTokens, timeoutMs: parsed.timeoutMs }) } };
   } else if (role === 'evolution') {
     patch = { evolution: { enabled: true, ...cleanNums({ mode: parsed.mode, protocol: parsed.protocol, baseURL: parsed.baseURL, model: parsed.model, temperature: parsed.temperature, maxTokens: parsed.maxTokens, timeoutMs: parsed.timeoutMs }) } };
+  } else if (role === 'evolution_skill') {
+    patch = { evolution: { enabled: true, ...cleanNums({ skillMode: parsed.mode, skillProtocol: parsed.protocol, skillBaseURL: parsed.baseURL, skillModel: parsed.model }) } };
   } else if (role === 'memory_llm') {
     patch = { memory: { llm: cleanNums({ mode: parsed.mode, protocol: parsed.protocol, baseURL: parsed.baseURL, model: parsed.model, temperature: parsed.temperature, maxTokens: parsed.maxTokens, timeoutMs: parsed.timeoutMs }) } };
   } else if (role === 'memory_embed') {
@@ -129,7 +131,8 @@ export function resetCapabilityConfig(configStore, role) {
     vision: { vision: { mode: 'agy-cli', baseURL: '', model: 'gemini-4-hydrogen-low' } },
     vision_fallback: { vision: { fallbackMode: 'agy-cli', fallbackBaseURL: '', fallbackModel: 'claude-sonnet-5-5-low' } },
     thinking: { thinking: { mode: 'inherit', baseURL: '', model: '', reasoningEffort: '', thinkingBudget: 0 } },
-    evolution: { evolution: { mode: 'provider', providerId: 'antigravity-hydrogen-xhigh', model: 'gemini-4-hydrogen-xhigh', baseURL: '' } },
+    evolution: { evolution: { mode: 'provider', providerId: 'antigravity-neon-high', model: 'gemini-4-neon-high', baseURL: '' } },
+    evolution_skill: { evolution: { skillMode: 'provider', skillProviderId: 'antigravity-neon-medium', skillModel: 'gemini-4-neon-medium', skillBaseURL: '' } },
     memory_llm: { memory: { llm: { mode: 'inherit', baseURL: '', model: '' } } },
     memory_embed: { memory: { embedding: { mode: 'bge-local', baseURL: '', model: 'BAAI/bge-m3', dimensions: 0 } } },
   };

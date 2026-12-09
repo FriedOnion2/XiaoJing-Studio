@@ -129,12 +129,12 @@ export async function gatherAutoOnlineContext({
       const wantBrowser = Boolean(allowBrowser && BROWSER_HINT_RE.test(text));
       let page = null;
       if (!wantBrowser && webExplorer) {
-        page = await webExplorer.readPage({ url: intent.url, renderJs: false, maxChars: 1300, allowAuthenticated: Boolean(allowBrowser) }).catch(() => null);
+        page = await webExplorer.readPage({ url: intent.url, renderJs: false, maxChars: 4500, allowAuthenticated: Boolean(allowBrowser) }).catch(() => null);
       }
       const needEgo = Boolean(allowBrowser && egoExplorer?.exploreInteractive && (wantBrowser || !page || String(page.text || '').trim().length < 240));
       if (needEgo) {
         try {
-          const egoRes = await egoExplorer.exploreInteractive({ url: intent.url, scrollSteps: 2, captureScreenshot: true });
+          const egoRes = await egoExplorer.exploreInteractive({ url: intent.url, scrollSteps: 3, followOneLink: true, captureScreenshot: true });
           if (egoRes?.ok && egoRes.digest) {
             let visText = '';
             if (egoRes.digest.screenshotPath && visionEngine?.describeImages) {
@@ -143,17 +143,17 @@ export async function gatherAutoOnlineContext({
                 if (vis?.ok && vis.description) visText = `\n页面截图视觉内容：${vis.description}`;
               } catch {}
             }
-            const block = `【本轮已通过你的专属浏览器打开并读取的网页（消化成你自己的看法与人话再聊，勿照抄模板）】\n${egoRes.digest.compactText}${visText}`.slice(0, 1600);
+            const block = `【本轮已通过你的专属浏览器打开并读取的网页（消化成你自己的看法与人话再聊，勿照抄模板）】\n${egoRes.digest.compactText}${visText}`.slice(0, 3600);
             traceHub?.record({ correlationId, channel, stage: 'recall', summary: `专属浏览器打开网页：${egoRes.digest.title.slice(0, 28)}${visText ? '（含截图识图）' : ''}` });
             return { text: block, info: { engine: 'ego_browser', count: 1 } };
           }
         } catch {}
       }
       if (!page && webExplorer) {
-        page = await webExplorer.readPage({ url: intent.url, renderJs: Boolean(allowBrowser), maxChars: 1300, allowAuthenticated: Boolean(allowBrowser) });
+        page = await webExplorer.readPage({ url: intent.url, renderJs: Boolean(allowBrowser), maxChars: 4500, allowAuthenticated: Boolean(allowBrowser) });
       }
       if (page) {
-        const block = `【本轮已为你实时抓取的网页正文（消化成你自己的看法与人话再聊，别照抄原文结构或列清单复述，未出现的细节勿编造）】\n标题：${page.title}\n网址：${page.url}\n正文摘录：${page.text}`.slice(0, 1400);
+        const block = `【本轮已为你实时抓取的网页正文（消化成你自己的看法与人话再聊，别照抄原文结构或列清单复述，未出现的细节勿编造）】\n标题：${page.title}\n网址：${page.url}\n正文摘录：${page.text}`.slice(0, 3200);
         traceHub?.record({ correlationId, channel, stage: 'recall', summary: `自动抓取网页正文：${page.title.slice(0, 30)}` });
         return { text: block, info: { engine: `web_read:${page.mode}`, count: 1 } };
       }

@@ -23,6 +23,12 @@ import { callAnthropicChat, callGeminiChat, callOpenAiChat, readSseFrames } from
 import { createTtsClient } from '../../src/tts.mjs';
 import { readResponseBytesLimited } from '../../src/http-utils.mjs';
 import { createHumanVerifyService } from '../../src/human-verify.mjs';
+import { sanitizeGroupHumanReply } from '../../src/guards.mjs';
+import { buildEgoInteractiveScript } from '../../src/ego-explorer.mjs';
+import { resolveRoleTarget } from '../../src/capability-router.mjs';
+import { createGroupAmbientStore } from '../../src/group-ambient.mjs';
+import { createStickerStore, extractStickerDirectives } from '../../src/sticker-store.mjs';
+import { createReminderService, parseChineseReminder } from '../../src/reminders.mjs';
 import { createEgoExplorer } from '../../src/ego-explorer.mjs';
 import { createXiaoJingApp } from '../../src/server.mjs';
 
@@ -898,6 +904,101 @@ export async function registerAuditFixTests(test) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-opt08-'));
     const app = createXiaoJingApp({ dataDir: tmp, fetchImpl: async () => new Response('offline', { status: 503 }) });
     try { const { url, token } = await app.listen(0, '127.0.0.1'); const res = await fetch(url + '/common.js', { headers: { 'x-xj-token': token } }); assert.equal(res.status, 200); assert.match(await res.text(), /XJCommon/); } finally { await app.close(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 60 }); }
+  });
+
+  await test('group-natural-style: 群聊去“老爹，”打卡前缀 + 向量孤儿清理', async () => {
+    assert.equal(sanitizeGroupHumanReply('老爹，万代现在把重心全挪去 HG 和 RG 了。', { ownerTitle: '老爹', userText: '高达降价了' }), '万代现在把重心全挪去 HG 和 RG 了。');
+    assert.equal(sanitizeGroupHumanReply('老爹，早', { ownerTitle: '老爹', userText: '早', recentAssistantReplies: [] }), '老爹，早');
+    assert.equal(sanitizeGroupHumanReply('老爹，早', { ownerTitle: '老爹', userText: '早', recentAssistantReplies: ['老爹，昨天那个没说完'] }), '早');
+    assert.equal(sanitizeGroupHumanReply('老爹，叫我老爹就行', { ownerTitle: '老爹', userText: '你平時怎么称呼我' }), '老爹，叫我老爹就行');
+    const sqlite = await import('node:sqlite');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-vec-orphan-'));
+    try {
+      const cfg = createConfigStore({ appRoot: tmp, dataDir: tmp });
+      const mem = createMemoryEngine(cfg);
+      mem.addMemory({ title: '保留记忆', text: '真实存在的记忆内容', asyncEmbed: false });
+      const db = new sqlite.DatabaseSync(cfg.load().paths.continuityDb);
+      db.prepare("INSERT INTO continuity_vectors(aggregate_id, content_hash, model, dimensions, vector, updated_at) VALUES ('mem-orphan-1', 'h', 'bge-m3', 2, ?, '2026-12-08T00:00:00Z')").run(Buffer.alloc(8));
+      db.close();
+      const purged = mem.purgeMismatchedVectors({ targetModel: 'bge-m3', targetDimensions: 2 });
+      assert.equal(purged.deleted, 1);
+      assert.equal(mem.stats().vectors, 0);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('explore-relaxed: 放宽主动检索默认与上限 + Ego多链接追踪脚本生成', async () => {
+    assert.deepEqual(resolveProactiveSearchLimits({}), { maxRounds: 18, maxDirectivesPerRound: 6, maxTotalLookups: 48 });
+    assert.deepEqual(resolveProactiveSearchLimits({ maxProactiveRounds: 36, maxDirectivesPerRound: 12, maxTotalLookups: 96 }), { maxRounds: 36, maxDirectivesPerRound: 12, maxTotalLookups: 96 });
+    const scr = buildEgoInteractiveScript({ url: 'https://example.com', scrollSteps: 10, followLinks: 2 });
+    assert.ok(scr.includes('i < 10') && scr.includes('slice(0, 2)') && scr.includes('slice(0, 28000)'));
+  });
+
+  await test('skill-slot-and-live-models: 写技能独立模型槽位 + 动态实时模型路由与下拉渲染', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-live-models-'));
+    try {
+      const cfg = createConfigStore({ appRoot: tmp, dataDir: tmp });
+      cfg.save({ evolution: { mode: 'provider', providerId: 'antigravity-neon-high', model: 'gemini-4-neon-high', skillProviderId: 'antigravity-neon-medium', skillModel: 'gemini-4-neon-medium' } });
+      assert.equal(resolveRoleTarget(cfg, 'evolution').provider.model, 'gemini-4-neon-high');
+      assert.equal(resolveRoleTarget(cfg, 'evolution_skill').provider.model, 'gemini-4-neon-medium');
+      const dyn = resolveRoleTarget(cfg, 'chat', { overrideProviderId: 'agy:gemini-4-carbon-high' });
+      assert.equal(dyn.provider.model, 'gemini-4-carbon-high');
+      assert.equal(dyn.provider.protocol, 'agy-cli');
+
+      const commonSrc = fs.readFileSync(new URL('../../ui/common.js', import.meta.url), 'utf8');
+      const ctx = { window: {}, fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }), FormData, setTimeout, clearTimeout };
+      vm.runInNewContext(commonSrc, ctx);
+      const html = ctx.window.XJCommon.buildProviderOptionsHtml(
+        [{ id: 'antigravity-neon-medium', name: 'Neon Medium', model: 'gemini-4-neon-medium' }],
+        'agy:gemini-4-carbon-high',
+        { extraProviders: [{ id: 'agy:gemini-4-carbon-high', name: 'Antigravity 实时 (gemini-4-carbon-high)', model: 'gemini-4-carbon-high' }] },
+      );
+      assert.ok(html.includes('实时探测可用模型') && html.includes('value="agy:gemini-4-carbon-high" selected'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('companion-4-features: 群静默滑窗/印象卡 + 表情包库 + 高信任定时提醒 + 记忆演化时间线', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-comp4-'));
+    try {
+      const amb = createGroupAmbientStore({ dataDir: tmp });
+      amb.recordAmbientMessage({ groupId: '100', userId: 'u1', nickname: '阿明', text: '听说高达新作定了' });
+      amb.recordAmbientMessage({ groupId: '100', userId: 'u2', nickname: '小花', text: '这次机设真帅' });
+      const ambCtx = amb.buildAmbientContext('100');
+      assert.ok(ambCtx.includes('低信任外源只读') && ambCtx.includes('阿明') && ambCtx.includes('高达新作'));
+      amb.touchMemberProfile({ groupId: '100', userId: 'u1', nickname: '阿明', sampleText: '聊聊高达模型' });
+      amb.touchMemberProfile({ groupId: '100', userId: 'u1', nickname: '阿明', sampleText: '再聊聊六角机牙' });
+      assert.ok(amb.getMemberContext('100', 'u1').includes('互动 2 次'));
+
+      const stk = createStickerStore({ dataDir: tmp });
+      const tinyPng = 'data:image/png;base64,' + Buffer.alloc(64, 1).toString('base64');
+      const addedStk = await stk.addSticker({ dataUrl: tinyPng, name: '摊手鲸', tags: ['无语', '吐槽'], autoTag: false });
+      const parsedStk = extractStickerDirectives('这操作真离谱 [[STICKER: 无语]]');
+      assert.equal(parsedStk.cleanText, '这操作真离谱');
+      assert.equal(stk.matchSticker(parsedStk.tags[0])?.id, addedStk.id);
+      assert.equal(stk.deleteSticker(addedStk.id).deleted, true);
+
+      const now0 = Date.parse('2026-12-09T06:00:00Z');
+      assert.ok(parseChineseReminder('30分钟后提醒我喝水', now0)?.text === '喝水');
+      assert.ok(parseChineseReminder('明早8点半提醒我开会', now0)?.text === '开会');
+      const firedMsgs = [];
+      const remSvc = createReminderService({ dataDir: tmp, qqService: { sendOwnerMessage: async (m) => firedMsgs.push(m) } });
+      assert.equal(remSvc.tryCreateFromText('10分钟后提醒我买票', { trusted: false }), null, '低信任来源禁止创建提醒');
+      assert.throws(() => remSvc.addReminder({ text: '恶意提醒', dueAt: new Date(now0 + 60000).toISOString(), trusted: false }), /安全拦截/);
+      const rem = remSvc.addReminder({ text: '喝水', dueAt: new Date(now0 + 60000).toISOString(), trusted: true });
+      const fired = await remSvc.tickDue(now0 + 120000);
+      assert.equal(fired.length, 1);
+      assert.equal(fired[0].id, rem.id);
+      assert.ok(firedMsgs[0].includes('喝水'));
+
+      const cfg = createConfigStore({ appRoot: tmp, dataDir: tmp });
+      const mem = createMemoryEngine(cfg);
+      mem.addMemory({ title: '主人规则', text: '高信任私域规则', sourceKind: 'manual', visibility: 'private', asyncEmbed: false });
+      mem.addMemory({ title: '网页摘录', text: '低信任网页知识', sourceKind: 'curiosity_explore', visibility: 'private', asyncEmbed: false });
+      const tlHigh = mem.getTimeline({ trust: 'high' });
+      const tlLow = mem.getTimeline({ trust: 'low' });
+      assert.equal(tlHigh.items.length, 1);
+      assert.equal(tlLow.items.length, 1);
+      assert.equal(tlHigh.summary.total, 2);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 
 }

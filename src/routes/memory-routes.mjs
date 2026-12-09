@@ -17,6 +17,13 @@ export function createMemoryRoutes({
       const items = memoryEngine.listItems({ viewer, status, limit });
       sendJson(res, 200, { ok: true, stats: memoryEngine.stats(), items });
     }],
+    ['GET /api/memory/timeline', async (_req, res, urlObj) => {
+      const trust = urlObj.searchParams.get('trust') || 'all';
+      const status = urlObj.searchParams.get('status') || 'all';
+      const limit = Number(urlObj.searchParams.get('limit') || 80);
+      const timeline = memoryEngine.getTimeline({ trust, status, limit });
+      sendJson(res, 200, { ok: true, ...timeline });
+    }],
     ['GET /api/memory/lifecycle', async (_req, res) => {
       sendJson(res, 200, { ok: true, lifecycle: memoryLifecycle.status(), vault: memoryVault.stats(), memory: memoryEngine.stats() });
     }],

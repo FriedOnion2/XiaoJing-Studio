@@ -453,11 +453,11 @@ export function createWebExplorer(configStore, traceHub, {
 } = {}) {
   const cache = new Map();
 
-  async function search({ query, maxResults = 6, preferred = 'auto' } = {}) {
+  async function search({ query, maxResults = 8, preferred = 'auto' } = {}) {
     ensureDomesticNoProxy();
     const q = String(query ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 220);
     if (!q) throw new Error('搜索关键词不能为空');
-    const cap = Math.max(1, Math.min(15, Number(maxResults) || 6));
+    const cap = Math.max(1, Math.min(25, Number(maxResults) || 8));
     const cacheKey = `${preferred}|${cap}|${q}`;
     const hit = cache.get(cacheKey);
     if (hit && Date.now() - hit.at < CACHE_TTL_MS) return structuredClone(hit.data);
@@ -533,7 +533,7 @@ export function createWebExplorer(configStore, traceHub, {
     throw new Error(`联网搜索暂不可用（${errors.join('；')}）`);
   }
 
-  async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 3500, autoEgoFallback = true, allowAuthenticated = true } = {}) {
+  async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 8000, autoEgoFallback = true, allowAuthenticated = true } = {}) {
     ensureDomesticNoProxy();
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
     const xStatusMatch = /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(safeUrl.hostname)
@@ -610,7 +610,7 @@ export function createWebExplorer(configStore, traceHub, {
       let httpErr = null;
       let resolvedHref = safeUrl.href;
       try {
-        const fetched = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers, timeoutMs: 10000 });
+        const fetched = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers, timeoutMs: 15000 });
         resolvedHref = fetched.finalUrl || safeUrl.href;
         const res = fetched.res;
         if (!res.ok) {
@@ -660,17 +660,17 @@ export function createWebExplorer(configStore, traceHub, {
       }
     }
     const page = extractReadablePage(html, safeUrl.href, maxChars);
-    const images = extractHtmlImageUrls(html, safeUrl.href, 2);
+    const images = extractHtmlImageUrls(html, safeUrl.href, 4);
     traceHub?.record({ channel: 'system', stage: 'info', summary: `网页阅读 (${mode})：${page.title.slice(0, 40)}（${page.text.length}字${images.length ? ` · ${images.length}图` : ''}）` });
     return { ok: true, url: safeUrl.href, mode, images, usedProfile: Boolean(mode === 'headless_profile'), usedEgo: mode.startsWith('ego_browser'), ...page };
   }
 
-  async function readRss({ url, limit = 10 } = {}) {
+  async function readRss({ url, limit = 15 } = {}) {
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
-    const { res, finalUrl } = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers: { 'user-agent': UA }, timeoutMs: 9000 });
+    const { res, finalUrl } = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers: { 'user-agent': UA }, timeoutMs: 12000 });
     if (!res.ok) throw new Error(`RSS 拉取失败 HTTP ${res.status}`);
     const xml = (await readResponseBytesLimited(res, 1_500_000)).toString('utf8');
-    const items = parseRssOrAtom(xml, Math.max(1, Math.min(25, Number(limit) || 10)));
+    const items = parseRssOrAtom(xml, Math.max(1, Math.min(40, Number(limit) || 15)));
     return { ok: true, url: finalUrl || safeUrl.href, count: items.length, items };
   }
 

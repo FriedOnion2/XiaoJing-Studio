@@ -333,7 +333,7 @@ export function createSelfEvolutionEngine({
     if (cleanGoal.length < 4) throw new Error('请先输入想让小鲸学会的技能目标');
     const res = await llmEngine.chat({
       channel: 'autonomous',
-      role: 'evolution',
+      role: 'evolution_skill',
       system: '你是小鲸的技能设计师，只能设计纯提示词与只读检索策略技能，绝不包含系统命令或删文件操作。只输出 JSON。',
       messages: [{
         role: 'user',
@@ -406,13 +406,20 @@ export function createSelfEvolutionEngine({
   function overview() {
     const cfg = configStore.load();
     const resolved = resolveRoleTarget(configStore, 'evolution');
+    const skillResolved = resolveRoleTarget(configStore, 'evolution_skill');
     return {
-      evolutionConfig: cfg.evolution || { enabled: true, model: 'gemini-4-hydrogen-xhigh' },
+      evolutionConfig: cfg.evolution || { enabled: true, model: 'gemini-4-neon-high', skillModel: 'gemini-4-neon-medium' },
       resolvedTarget: {
         mode: resolved.mode,
         protocol: resolved.provider?.protocol || 'openai-chat',
         baseURL: resolved.provider?.baseURL || '',
         model: resolved.provider?.model || '',
+      },
+      skillResolvedTarget: {
+        mode: skillResolved.mode,
+        protocol: skillResolved.provider?.protocol || 'openai-chat',
+        baseURL: skillResolved.provider?.baseURL || '',
+        model: skillResolved.provider?.model || '',
       },
       providers: (cfg.llm?.providers || []).map((p) => ({ id: p.id, name: p.name, model: p.model, protocol: p.protocol || p.transport || 'openai-chat' })),
       proposals: store.listProposals(),

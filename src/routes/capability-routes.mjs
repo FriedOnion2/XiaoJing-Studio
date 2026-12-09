@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { probeAgyModels, resolveAgyBinary } from '../agy-cli.mjs';
 import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from '../capability-import.mjs';
 import { CAPABILITY_ROLES, resolveRoleTarget } from '../capability-router.mjs';
 import { bootstrapWorkspace, getOnboardingStatus } from '../onboarding.mjs';
@@ -7,7 +8,72 @@ import { readJsonBody, sendJson } from './http.mjs';
 export function createCapabilityRoutes({
   configStore, traceHub, memoryEngine, llmEngine, visionEngine, mcpClient,
 }) {
+  let liveModelsCache = null;
+  let liveModelsInFlight = null;
+  const LIVE_MODELS_TTL_MS = 45_000;
+
+  async function queryLiveModels({ force = false } = {}) {
+    if (!force && liveModelsCache && (Date.now() - liveModelsCache.at) < LIVE_MODELS_TTL_MS) {
+      return liveModelsCache.data;
+    }
+    if (!force && liveModelsInFlight) return liveModelsInFlight;
+    const run = (async () => {
+      const cfg = configStore.load();
+      const configured = Array.isArray(cfg.llm?.providers) ? cfg.llm.providers : [];
+      let agyOk = false;
+      let agyModels = [];
+      let agyError = '';
+      if (resolveAgyBinary().found) {
+        try {
+          const probe = await probeAgyModels({});
+          agyOk = Boolean(probe?.ok);
+          if (Array.isArray(probe?.sampleModels)) agyModels = probe.sampleModels.filter(Boolean);
+          if (!agyOk) agyError = String(probe?.errorMessage || '');
+        } catch (err) {
+          agyError = String(err?.message || err).slice(0, 120);
+        }
+      }
+      const existingAgyModels = new Set(
+        configured
+          .filter((p) => (p.transport === 'agy-cli' || p.protocol === 'agy-cli' || String(p.baseURL || '').startsWith('agy-cli://')))
+          .map((p) => String(p.model || '').trim())
+          .filter(Boolean),
+      );
+      const extraProviders = agyModels
+        .filter((m) => !existingAgyModels.has(m))
+        .map((m) => ({
+          id: `agy:${m}`,
+          name: `Antigravity 实时 (${m})`,
+          model: m,
+          transport: 'agy-cli',
+          protocol: 'agy-cli',
+          live: true,
+        }));
+      const models = [...new Set([
+        ...agyModels,
+        ...configured.map((p) => String(p.model || '').trim()),
+      ].filter(Boolean))];
+      const data = {
+        ok: true,
+        probedAt: new Date().toISOString(),
+        agyOk,
+        ...(agyError ? { agyError } : {}),
+        agyModels,
+        models,
+        extraProviders,
+      };
+      liveModelsCache = { at: Date.now(), data };
+      return data;
+    })().finally(() => { liveModelsInFlight = null; });
+    liveModelsInFlight = run;
+    return run;
+  }
+
   return [
+    ['GET /api/llm/live-models', async (_req, res, urlObj) => {
+      const force = urlObj.searchParams.get('refresh') === '1' || urlObj.searchParams.get('force') === '1';
+      sendJson(res, 200, await queryLiveModels({ force }));
+    }],
     ['GET /api/capabilities/overview', async (_req, res) => {
       const secrets = configStore.getMaskedSecretsSummary();
       const slots = {};

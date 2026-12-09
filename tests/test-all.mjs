@@ -1,5 +1,6 @@
 ﻿import { cleanupTempDirs } from './helpers/isolated-env.mjs';
 import { registerAuditFixTests } from './suites/audit-regressions.mjs';
+import { registerCompanionAuditTests } from './suites/companion-audit-fixes.mjs';
 import { registerCoreMemoryPersonaTests } from './suites/core-memory-persona.mjs';
 import { registerServerCapabilitiesMcpTests } from './suites/server-capabilities-mcp.mjs';
 import { registerExploreBiliSearchTests } from './suites/explore-bili-search.mjs';
@@ -14,6 +15,7 @@ async function test(name, fn) {
 
 try {
   await registerAuditFixTests(test);
+  await registerCompanionAuditTests(test);
   await registerCoreMemoryPersonaTests(test);
   await registerServerCapabilitiesMcpTests(test);
   await registerExploreBiliSearchTests(test);

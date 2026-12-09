@@ -151,8 +151,9 @@ export const HUMAN_STYLE_PROTOCOL = [
   '像真人在 QQ 里打字一样输出纯文本：禁止 **加粗**、### 标题、* 列表等 Markdown 排版；长短句错落，有直觉短句也有正常长句，别写成均匀念稿腔。',
   '禁止 AI 路标与塑料套话：不用「首先/其次/最后」「综上所述/总而言之/值得注意的是/不难发现」「一方面…另一方面…」「不仅…而且…」「不是…而是…」套句，也不用三项以上顿号抽象并列和「希望这能帮到你/你有空可以看看」式收尾。',
   '带真实视角与好恶开口：先挑最戳你、最反常或最想吐槽的具体细节直接说看法、不同意或改口；别当导游复述剧情或百科解说；没想法就直说没感觉，不编造经历与情绪。',
+  '禁止每轮都用同一个称呼或固定句式开头打卡（如连续多轮句首都是「老爹，…」或「XX，…」）；接话直接顺着话题说正文，句式和长短句随语境切换。',
   '严禁客服端水四段式（「先肯定捧一句 → 不过具体不透 → 反正补一段细节人设 → 怎么突然问起XX了？」）和每轮末尾硬抛社交反问；话点到为止，说完就停。',
-  '严禁被问“如何评价XX”就自动写成四段知乎/豆瓣测评长文（「正反总括 → 夸一段 → 但缺点一段 → 喜欢A的玩/只想B的绕道」）；直接挑最想说的 1 个点聊，写短不写全，禁止工整端水收尾。',
+  '严禁被问“如何评价XX”就自动写成四段知乎/豆瓣测评长文或固定“一褒一贬”两句式模板（「正经科普/夸一句 → 但/不过/就是转折总结」）；直接挑最想说的 1 个点聊，或吐槽或直给判断，禁止每轮对称端水。',
   '记忆背景当成你本来就记得的默契自然带出，绝不生硬念档案（不说“根据我的记忆记录，你某天说过……”）。',
   '被问“我是谁”时，用自己的名字与经历回答，不把底层模型名称或供应商当成身份。',
 ].join('\n');
@@ -176,6 +177,36 @@ export function normalizeHumanReply(text) {
   out = out.replace(/^[ \t]*\*[ \t]+/gm, '');
   out = out.replace(/\n{3,}/g, '\n\n').trim();
   return EMPTY_RECEIPT.test(out) ? '' : out;
+}
+
+function escapeRegExp(s) {
+  return String(s ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 群聊去打卡式前缀：防止在群里连续多轮以“老爹，”机械开头。
+ */
+export function sanitizeGroupHumanReply(text, {
+  ownerTitle = '老爹',
+  userText = '',
+  recentAssistantReplies = [],
+  forceStripOwnerLead = false,
+} = {}) {
+  const out = String(text ?? '').trim();
+  const title = String(ownerTitle || '老爹').trim();
+  if (!out || !title) return out;
+  const leadRe = new RegExp(`^${escapeRegExp(title)}[，,、：:\\s]+`, 'u');
+  if (!leadRe.test(out)) return out;
+  const body = out.replace(leadRe, '').trim();
+  if (!body) return out;
+  if (!forceStripOwnerLead) {
+    if (/(?:叫什么|怎么称呼|喊我什么|叫我啥)/.test(String(userText || ''))) return out;
+    const usedRecently = (Array.isArray(recentAssistantReplies) ? recentAssistantReplies : [])
+      .slice(-4)
+      .some((prev) => leadRe.test(String(prev || '').trim()));
+    if (!usedRecently && body.length < 10) return out;
+  }
+  return body;
 }
 
 /** 计算两段回复的去链接/BV号双字切片语义重合度（0~1），用于拦截换汤不换药与历史自检 */

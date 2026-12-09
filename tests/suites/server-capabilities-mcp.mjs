@@ -415,7 +415,10 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
         });
         return child;
       };
-      const store2 = makeIsoStore(tmp, { llm: { activeProviderId: 'antigravity-hydrogen-xhigh' } });
+      const store2 = makeIsoStore(tmp, {
+        llm: { activeProviderId: 'antigravity-hydrogen-xhigh' },
+        evolution: { mode: 'provider', providerId: 'antigravity-hydrogen-xhigh', model: 'gemini-4-hydrogen-xhigh' },
+      });
       const llm2 = createLlmEngine(store2, trace, ledger, { spawnImpl: mockInvalidSpawn });
       const b1 = await llm2.chat({ channel: 'autonomous', role: 'evolution', system: 'sys', messages: [{ role: 'user', content: 'evo1' }] });
       assert.equal(b1.text, '可用档位回复');

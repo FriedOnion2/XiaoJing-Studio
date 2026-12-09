@@ -4,11 +4,32 @@
  */
 import { normalizeProtocol } from './api-adapters.mjs';
 
-export const CAPABILITY_ROLES = ['vision', 'vision_fallback', 'thinking', 'evolution', 'memory_llm', 'memory_embed'];
+export const CAPABILITY_ROLES = ['vision', 'vision_fallback', 'thinking', 'evolution', 'evolution_skill', 'memory_llm', 'memory_embed'];
 
 function findProvider(cfg, id) {
   const list = cfg.llm?.providers || [];
-  return list.find((p) => p.id === id) || null;
+  const hit = list.find((p) => p.id === id);
+  if (hit) return hit;
+  const raw = String(id || '').trim();
+  if (raw.startsWith('agy:')) {
+    const model = raw.slice(4).trim();
+    if (model) {
+      return {
+        id: raw,
+        name: `Antigravity 实时模型 (${model})`,
+        transport: 'agy-cli',
+        protocol: 'agy-cli',
+        baseURL: 'agy-cli://local',
+        cliPath: '',
+        model,
+        apiKeyEnv: '',
+        supportsVision: /gemini|claude/i.test(model),
+        inputPricePer1MCNY: 0,
+        outputPricePer1MCNY: 0,
+      };
+    }
+  }
+  return null;
 }
 
 function buildExternalTarget({ id, name, slot, apiKey, defaultBase = '', defaultModel = '' }) {
@@ -41,7 +62,7 @@ function buildExternalTarget({ id, name, slot, apiKey, defaultBase = '', default
 function resolveChatDefault(configStore, cfg, overrideProviderId = '') {
   const list = cfg.llm?.providers || [];
   const wanted = overrideProviderId || cfg.llm?.activeProviderId;
-  const provider = list.find((p) => p.id === wanted) || list[0];
+  const provider = findProvider(cfg, wanted) || list[0];
   if (!provider) throw new Error('尚未配置任何模型通道，请在「模型与额度」中添加');
   const apiKey = configStore.getSecret(`provider:${provider.id}`, provider.apiKeyEnv || '');
   return { provider: { ...provider, protocol: normalizeProtocol(provider.protocol || provider.transport, provider.baseURL) }, apiKey, mode: 'provider' };
@@ -73,26 +94,36 @@ export function resolveRoleTarget(configStore, role = 'chat', { overrideProvider
     return { ...resolveChatDefault(configStore, cfg), mode: 'inherit' };
   }
 
-  if (role === 'evolution') {
+  if (role === 'evolution' || role === 'evolution_skill') {
     const evo = cfg.evolution || {};
-    if (evo.mode === 'inherit') {
+    const wantSkill = role === 'evolution_skill';
+    const slotMode = wantSkill
+      ? (evo.skillMode || (evo.skillBaseURL && evo.skillModel ? 'external' : ((evo.skillProviderId || evo.skillModel) ? 'provider' : (evo.mode || 'provider'))))
+      : (evo.mode || 'provider');
+    if (slotMode === 'inherit') {
       return { ...resolveChatDefault(configStore, cfg), mode: 'inherit' };
     }
-    if (evo.mode === 'external' && evo.baseURL && evo.model) {
-      const key = configStore.getSecret('role:evolution', evo.apiKeyEnv || '');
-      return { ...buildExternalTarget({ id: 'role:evolution', name: '迭代专用外部 API', slot: evo, apiKey: key }), mode: 'external' };
+    if (slotMode === 'external') {
+      const slot = wantSkill
+        ? { baseURL: evo.skillBaseURL, protocol: evo.skillProtocol, model: evo.skillModel, apiKeyEnv: evo.skillApiKeyEnv, temperature: evo.temperature, maxTokens: evo.maxTokens, timeoutMs: evo.timeoutMs }
+        : evo;
+      if (slot.baseURL && slot.model) {
+        const key = configStore.getSecret(wantSkill ? 'role:evolution_skill' : 'role:evolution', slot.apiKeyEnv || '');
+        return { ...buildExternalTarget({ id: `role:${role}`, name: wantSkill ? '写技能专用外部 API' : '迭代专用外部 API', slot, apiKey: key }), mode: 'external' };
+      }
     }
     const providers = cfg.llm?.providers || [];
-    const evoModel = String(evo.model || '').trim();
-    const byId = evo.providerId ? findProvider(cfg, evo.providerId) : null;
-    const byModel = evoModel ? providers.find((p) => p.model === evoModel) : null;
+    const slotModel = String((wantSkill ? (evo.skillModel || evo.model) : evo.model) || '').trim();
+    const slotPid = wantSkill ? (evo.skillProviderId || evo.providerId) : evo.providerId;
+    const byId = slotPid ? findProvider(cfg, slotPid) : null;
+    const byModel = slotModel ? providers.find((p) => p.model === slotModel) : null;
     const chosen = byId || byModel;
     if (chosen) {
       const key = configStore.getSecret(`provider:${chosen.id}`, chosen.apiKeyEnv || '');
       return {
         provider: {
           ...chosen,
-          ...(evoModel ? { model: evoModel } : {}),
+          ...(slotModel ? { model: slotModel } : {}),
           protocol: normalizeProtocol(chosen.protocol || chosen.transport, chosen.baseURL),
           ...(evo.temperature != null ? { temperature: Number(evo.temperature) } : {}),
           ...(evo.maxTokens != null ? { maxTokens: Number(evo.maxTokens) } : {}),

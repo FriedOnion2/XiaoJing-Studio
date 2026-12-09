@@ -35,6 +35,10 @@ import { createVisionEngine } from './vision.mjs';
 import { createImageSourceFinder } from './image-source.mjs';
 import { createMcpClient } from './mcp-client.mjs';
 import { createDirectChatService } from './direct-chat.mjs';
+import { createGroupAmbientStore } from './group-ambient.mjs';
+import { createStickerStore } from './sticker-store.mjs';
+import { createReminderService } from './reminders.mjs';
+import { createScreenWatcher } from './screen-watch.mjs';
 import { probeLocalEmbeddingOnFirstBoot } from './onboarding.mjs';
 import { sendJson } from './routes/http.mjs';
 import { createCoreRoutes } from './routes/core-routes.mjs';
@@ -44,6 +48,7 @@ import { createChatRoutes } from './routes/chat-routes.mjs';
 import { createChannelRoutes } from './routes/channel-routes.mjs';
 import { createExploreRoutes } from './routes/explore-routes.mjs';
 import { createEvolutionRoutes } from './routes/evolution-routes.mjs';
+import { createCompanionRoutes } from './routes/companion-routes.mjs';
 import { resolveCharacterStaticFile } from './stage-assets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -66,7 +71,7 @@ const MIME_TYPES = {
   '.webm': 'video/webm',
 };
 const STATIC_UI_FILES = new Set([
-  '/', '/index.html', '/styles.css', '/app.js', '/common.js', '/capabilities.js', '/evolution.js', '/verify.js',
+  '/', '/index.html', '/styles.css', '/app.js', '/common.js', '/capabilities.js', '/evolution.js', '/verify.js', '/companion.js',
   '/xiaojing.png', '/xiaojing.ico', '/favicon.ico',
 ]);
 
@@ -78,6 +83,32 @@ function isLoopbackOrigin(origin) {
   } catch {
     return false;
   }
+}
+
+function isLoopbackHost(hostHeader, expectedPort = null) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return false;
+  let host = raw;
+  let port = '';
+  if (raw.startsWith('[')) {
+    const idx = raw.indexOf(']');
+    if (idx < 0) return false;
+    host = raw.slice(1, idx);
+    const rest = raw.slice(idx + 1);
+    if (rest) {
+      if (!rest.startsWith(':')) return false;
+      port = rest.slice(1);
+    }
+  } else {
+    const parts = raw.split(':');
+    if (parts.length > 2) return false;
+    host = parts[0];
+    port = parts[1] || '';
+  }
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') return false;
+  if (port && !/^\d+$/.test(port)) return false;
+  if (expectedPort && port && Number(port) !== Number(expectedPort)) return false;
+  return true;
 }
 
 
@@ -151,10 +182,17 @@ export function createXiaoJingApp({
   });
   const imageSourceFinder = createImageSourceFinder({ traceHub, webExplorer, fetchImpl });
   const mcpClient = createMcpClient({ configStore, traceHub, fetchImpl, ...(spawnImpl ? { spawnImpl } : {}) });
+  const groupAmbient = createGroupAmbientStore({ dataDir });
+  const stickerStore = createStickerStore({ dataDir, visionEngine });
+  const screenWatcher = createScreenWatcher({ dataDir, visionEngine, ...(spawnImpl ? { spawnImpl } : {}) });
+  let reminderService = null;
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
-    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, interestLoop, humanVerify, fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
+    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, interestLoop, humanVerify,
+    groupAmbient, stickerStore, getReminderService: () => reminderService,
+    fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });
+  reminderService = createReminderService({ dataDir, qqService, traceHub });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,
     dataDir,
@@ -174,7 +212,7 @@ export function createXiaoJingApp({
   const directChatService = createDirectChatService({
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
     memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-    egoExplorer, interestLoop, imageSourceFinder, mcpClient, dataDir,
+    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, dataDir,
   });
   const routes = new Map([
     ...createCoreRoutes({
@@ -201,6 +239,9 @@ export function createXiaoJingApp({
     ...createEvolutionRoutes({
       selfSkills, selfEvolution,
     }),
+    ...createCompanionRoutes({
+      stickerStore, reminderService, groupAmbient, screenWatcher, traceHub,
+    }),
   ]);
 
   function isAuthorized(req, urlObj) {
@@ -215,6 +256,11 @@ export function createXiaoJingApp({
   }
 
   async function handleRequest(req, res) {
+    const actualPort = Number(server.address()?.port || 0);
+    if (!isLoopbackHost(req.headers.host, actualPort)) {
+      sendJson(res, 403, { ok: false, error: '禁止非本机回环 Host 访问' });
+      return;
+    }
     const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = urlObj.pathname;
 
@@ -275,6 +321,19 @@ export function createXiaoJingApp({
     }
 
     try {
+      if (req.method === 'GET' && pathname.startsWith('/api/stickers/file/')) {
+        const name = decodeURIComponent(pathname.slice('/api/stickers/file/'.length));
+        const full = stickerStore.resolveStickerFile(name);
+        if (!full) {
+          sendJson(res, 404, { ok: false, error: '表情包不存在' });
+          return;
+        }
+        const ext = path.extname(full).toLowerCase();
+        const mime = ext === '.gif' ? 'image/gif' : ext === '.webp' ? 'image/webp' : (ext === '.jpg' || ext === '.jpeg') ? 'image/jpeg' : 'image/png';
+        res.writeHead(200, { 'content-type': mime, 'cache-control': 'private, max-age=3600' });
+        res.end(fs.readFileSync(full));
+        return;
+      }
       if (req.method === 'GET' && pathname.startsWith('/api/tts/audio/')) {
         const key = pathname.slice('/api/tts/audio/'.length);
         const entry = ttsClient.readAudioWithMime?.(key);
@@ -322,6 +381,10 @@ export function createXiaoJingApp({
   });
 
   function listen(port = null, host = '127.0.0.1') {
+    const normalizedHost = String(host || '127.0.0.1').trim().toLowerCase();
+    if (normalizedHost !== '127.0.0.1' && normalizedHost !== 'localhost' && normalizedHost !== '::1') {
+      return Promise.reject(new Error(`仅允许绑定本机回环地址，拒绝监听：${host}`));
+    }
     const targetPort = port == null ? (configStore.load().server?.port || 3210) : port;
     return new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -354,6 +417,7 @@ export function createXiaoJingApp({
         if (configStore.load().autonomous?.enabled) {
           autonomousLoop.start();
         }
+        reminderService.start();
         resolve({ host, port: addr.port, url: `http://${host}:${addr.port}`, token: configStore.consoleToken });
       });
     });
@@ -362,6 +426,7 @@ export function createXiaoJingApp({
   function close() {
     qqService.stop();
     autonomousLoop.stop();
+    reminderService.stop();
     return new Promise((resolve) => server.close(() => resolve()));
   }
 

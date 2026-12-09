@@ -201,7 +201,7 @@ export function createInterestLoop({
           system: '你是小鲸。请输出严格的 JSON 数组，不要多余解释。',
           messages: [{
             role: 'user',
-            content: `结合你最近记住的事（${memHints.join('、') || '海洋生物、动画制作、AI记忆'}）以及你已经看过的主题（${doneTopics.join('、') || '无'}），自己挑 2 个真正好奇、具体、适合去查百科/论文/GitHub/番组的新主题。格式：[{"topic":"具体关键词","sourceHint":"wikipedia|arxiv|github|bangumi|auto"}]`,
+            content: `结合你最近记住的事（${memHints.join('、') || '海洋生物、动画制作、AI记忆'}）以及你已经看过的主题（${doneTopics.join('、') || '无'}），自己挑 3～4 个真正好奇、具体、跨越技术/科学/人文/二次元等不同领域的主题去查百科、论文、GitHub、番组或自由网页。格式：[{"topic":"具体关键词","sourceHint":"wikipedia|arxiv|github|bangumi|auto"}]`,
           }],
           stream: false,
         });
@@ -209,7 +209,7 @@ export function createInterestLoop({
         if (m) {
           const parsed = JSON.parse(m[0]);
           if (Array.isArray(parsed)) {
-            for (const row of parsed.slice(0, 3)) {
+            for (const row of parsed.slice(0, 4)) {
               const title = String(row?.topic || '').trim().slice(0, 100);
               if (!title || existingSet.has(title.toLowerCase())) continue;
               existingSet.add(title.toLowerCase());
@@ -223,11 +223,13 @@ export function createInterestLoop({
     // 2) 从已配置的 RSS 订阅源抓取未读头条作为好奇主题（零模型费用）
     const feeds = Array.isArray(cfg.explore?.rssFeeds) ? cfg.explore.rssFeeds : [];
     if (webExplorer?.readRss && feeds.length) {
-      for (const feed of feeds.slice(0, 3)) {
-        if (!feed?.url || added.length >= 4) break;
+      for (const feed of feeds) {
+        if (!feed?.url || added.length >= 8) break;
         try {
-          const r = await webExplorer.readRss({ url: feed.url, limit: 4 });
+          const r = await webExplorer.readRss({ url: feed.url, limit: 8 });
+          let feedPicked = 0;
           for (const it of (r.items || [])) {
+            if (feedPicked >= 2 || added.length >= 8) break;
             const title = String(it?.title || '').replace(/\s+/g, ' ').trim().slice(0, 90);
             if (!title || existingSet.has(title.toLowerCase())) continue;
             existingSet.add(title.toLowerCase());
@@ -245,7 +247,7 @@ export function createInterestLoop({
             gNow.topics.unshift(item);
             saveGraph(gNow);
             added.push(item);
-            break;
+            feedPicked += 1;
           }
         } catch {}
       }
@@ -318,18 +320,18 @@ export function createInterestLoop({
       rawHits = [{ title: chosen.topic, url: chosen.seedUrl, snippet: chosen.topic }];
       usedChannel = 'rss:feed';
     } else if (isAuthSource) {
-      const res = await authorityExplorer.query({ source: hint, query: chosen.topic, limit: 5 });
+      const res = await authorityExplorer.query({ source: hint, query: chosen.topic, limit: 8 });
       rawHits = res.items || [];
       usedChannel = `authority:${hint}`;
       if (!rawHits.length && webExplorer?.search) {
         try {
-          const fb = await webExplorer.search({ query: chosen.topic, maxResults: 6 });
+          const fb = await webExplorer.search({ query: chosen.topic, maxResults: 10 });
           rawHits = fb.results || [];
           usedChannel = `web:${fb.engine}`;
         } catch {}
       }
     } else {
-      const res = await webExplorer.search({ query: chosen.topic, maxResults: 6 });
+      const res = await webExplorer.search({ query: chosen.topic, maxResults: 10 });
       rawHits = res.results || [];
       usedChannel = `web:${res.engine}`;
     }
@@ -337,7 +339,7 @@ export function createInterestLoop({
     const filtered = scoreAndFilterCandidates(rawHits, {
       allowlist: g.qualityAllowlist,
       denylist: g.lowQualityDenylist,
-    }).slice(0, 3);
+    }).slice(0, 6);
 
     if (!filtered.length) throw new Error(`主题「${chosen.topic}」未找到通过质量筛选的结果`);
 
@@ -355,7 +357,7 @@ export function createInterestLoop({
       let candDigest = null;
       if (useEgo && cand.url) {
         try {
-          const egoRes = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 1, captureScreenshot: false });
+          const egoRes = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 3, followOneLink: true, captureScreenshot: false });
           if (egoRes.ok) candDigest = egoRes.digest;
         } catch {}
       }
@@ -365,14 +367,23 @@ export function createInterestLoop({
         let pageImages = [];
         if (!isAuthSource && cand.url) {
           try {
-            const page = await webExplorer.readPage({ url: cand.url, renderJs: false, maxChars: 6000 });
+            const page = await webExplorer.readPage({ url: cand.url, renderJs: false, maxChars: 12000 });
             rawText = page.text || rawText;
             links = page.links || [];
             pageImages = Array.isArray(page.images) ? page.images : [];
+            const extLink = links.find((l) => l?.url && l.url !== cand.url && !g.lowQualityDenylist.some((d) => String(l.url).toLowerCase().includes(d.toLowerCase())));
+            if (extLink && rawText.length >= 300) {
+              try {
+                const subPage = await webExplorer.readPage({ url: extLink.url, renderJs: false, maxChars: 4500, autoEgoFallback: false });
+                if (subPage?.text && subPage.text.length >= 200) {
+                  rawText = `${rawText}\n\n--- 顺链延伸阅读：${subPage.title || extLink.text} (${extLink.url}) ---\n${subPage.text}`;
+                }
+              } catch {}
+            }
           } catch {}
           if (rawText.length < 300 && egoExplorer?.exploreInteractive) {
             try {
-              const egoFallback = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 2, captureScreenshot: false });
+              const egoFallback = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 3, followOneLink: true, captureScreenshot: false });
               if (egoFallback?.ok && egoFallback.digest) candDigest = egoFallback.digest;
             } catch {}
           }

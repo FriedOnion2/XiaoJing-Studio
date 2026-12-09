@@ -11,16 +11,16 @@ import { searchPublicImages } from './outbound-image.mjs';
 
 const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
 const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
-const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_IMAGE)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_IMAGE|STICKER)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
 
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
 
 export function resolveProactiveSearchLimits(cfg = {}) {
   const source = cfg.explore || cfg.proactiveSearch || cfg.proactive || cfg;
-  const maxRounds = Math.max(1, Math.min(20, Number(source.maxRounds ?? source.maxProactiveRounds) || 12));
-  const maxDirectivesPerRound = Math.max(1, Math.min(8, Number(source.maxDirectivesPerRound) || 4));
-  const maxTotalLookups = Math.max(maxRounds, Math.min(48, Number(source.maxTotalLookups) || 24));
+  const maxRounds = Math.max(1, Math.min(36, Number(source.maxRounds ?? source.maxProactiveRounds) || 18));
+  const maxDirectivesPerRound = Math.max(1, Math.min(12, Number(source.maxDirectivesPerRound) || 6));
+  const maxTotalLookups = Math.max(maxRounds, Math.min(96, Number(source.maxTotalLookups) || 48));
   return { maxRounds, maxDirectivesPerRound, maxTotalLookups };
 }
 
@@ -197,7 +197,7 @@ export async function executeProactiveLookup({
     if (!allowBrowser || channel === 'qq_group') return { text: '', info: null };
     if (egoExplorer?.exploreInteractive) {
       try {
-        const egoRes = await egoExplorer.exploreInteractive({ url: directive.url, scrollSteps: 2, captureScreenshot: true });
+        const egoRes = await egoExplorer.exploreInteractive({ url: directive.url, scrollSteps: 4, followOneLink: true, captureScreenshot: true });
         if (egoRes?.needsHuman) {
           return { text: `【专属浏览器遇人工验证门禁】${egoRes.reason}（${egoRes.url}），不要编造页面内容。`, info: { engine: 'ego_needs_human', count: 0 } };
         }
@@ -215,7 +215,7 @@ export async function executeProactiveLookup({
       } catch {}
     }
     if (webExplorer?.readPage) {
-      const page = await webExplorer.readPage({ url: directive.url, renderJs: true, maxChars: 2200, allowAuthenticated: Boolean(allowBrowser) });
+      const page = await webExplorer.readPage({ url: directive.url, renderJs: true, maxChars: 6500, allowAuthenticated: Boolean(allowBrowser) });
       traceHub?.record({ correlationId, channel, stage: 'recall', summary: `小鲸主动渲染抓取网页：${String(page?.title || directive.url).slice(0, 28)}` });
       return { text: `【渲染抓屏结果】\n标题：${page.title}\n网址：${page.url}\n正文：${page.text}`, info: { engine: `web_read:${page.mode}`, count: 1 } };
     }
@@ -285,7 +285,7 @@ function directiveKey(d) {
   return `${d.kind}:${String(d.query || d.keyword || d.url || '').trim().toLowerCase()}`;
 }
 
-function buildCumulativeContext(blocks, maxChars = 6000) {
+function buildCumulativeContext(blocks, maxChars = 14000) {
   const clean = blocks.filter(Boolean);
   if (!clean.length) return '';
   let out = '';
@@ -325,9 +325,9 @@ export async function runChatWithProactiveSearch({
   userText = '',
   stream = false,
   allowProactive = true,
-  maxRounds = 12,
-  maxDirectivesPerRound = 4,
-  maxTotalLookups = 24,
+  maxRounds = 18,
+  maxDirectivesPerRound = 6,
+  maxTotalLookups = 48,
   correlationId = '',
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,

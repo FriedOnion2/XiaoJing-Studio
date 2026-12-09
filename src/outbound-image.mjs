@@ -45,7 +45,11 @@ export function isAllowedOutboundLocalImage(rawPath, { dataDir = path.join(APP_R
     const resolved = fs.realpathSync(s);
     if (!fs.statSync(resolved).isFile()) return '';
     const low = resolved.toLowerCase();
-    if (low.includes(`${path.sep}.ssh${path.sep}`) || low.includes(`${path.sep}.gemini${path.sep}`)) return '';
+    if (
+      low.includes(`${path.sep}.ssh${path.sep}`)
+      || low.includes(`${path.sep}.gemini${path.sep}`)
+      || low.includes(`${path.sep}_private-screen${path.sep}`)
+    ) return '';
     const roots = [
       path.join(dataDir, 'explore-cache', 'shots'),
       path.join(dataDir, 'tmp'),

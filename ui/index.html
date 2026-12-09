@@ -47,9 +47,9 @@
         <div class="topbar-right">
           <span class="badge" id="topModelBadge">模型：--</span>
           <span class="badge" id="topBudgetBadge">额度：--</span>
-          <span id="toast" class="toast hidden"></span>
         </div>
       </header>
+      <span id="toast" class="toast hidden"></span>
 
       <!-- 1. 对话舱 -->
       <section class="tab-panel active" id="tab-chat">
@@ -62,8 +62,10 @@
             <label class="check-label"><input type="checkbox" id="chkChatDeepThink" /> 深度思考</label>
             <label class="check-label"><input type="checkbox" id="chkChatWebSearch" /> 本轮联网检索</label>
             <label class="check-label"><input type="checkbox" id="chkChatVoice" /> 语音朗读</label>
+            <label class="check-label"><input type="checkbox" id="chkChatScreen" /> 👀 本轮看我屏幕</label>
           </div>
           <div class="row gap-8">
+            <button class="btn btn-ghost btn-sm" id="btnMiniMode" type="button">🧸 迷你模式</button>
             <button class="btn btn-ghost btn-sm" id="btnToggleStage">隐藏立绘</button>
             <button class="btn btn-ghost btn-sm" id="btnToggleInspector">透视面板</button>
             <button class="btn btn-danger-ghost btn-sm" id="btnClearChat">清空对话</button>
@@ -111,6 +113,7 @@
                 <div class="row gap-8" style="align-items:center;">
                   <input id="chatImageFile" type="file" accept="image/*" multiple style="display:none;" />
                   <button class="btn btn-ghost btn-sm" id="btnAttachImage" type="button">🖼️ 传图</button>
+                  <button class="btn btn-ghost btn-sm" id="btnVoiceInput" type="button" title="说话自动打断播报并转文字">🎤 语音</button>
                   <span class="muted" id="chatHint">就绪 · 本地回环加密通道</span>
                 </div>
                 <button class="btn btn-primary" id="btnSendChat">发送</button>
@@ -131,6 +134,7 @@
               </div>
             </div>
             <div class="stage-controls">
+              <span class="pill pill-muted" id="stageMoodBadge">🐋 陪聊中</span>
               <input id="stageFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm" style="display:none;" />
               <button class="btn btn-ghost btn-sm" id="btnImportIdleStage" type="button">导入待机</button>
               <button class="btn btn-ghost btn-sm" id="btnImportSpeakStage" type="button">导入说话</button>
@@ -327,6 +331,24 @@
           </div>
           <div id="memoryList" class="mem-list mt-8"></div>
         </div>
+
+        <div class="card mt-12">
+          <div class="row between wrap gap-8">
+            <div>
+              <h3>🕒 记忆演化时间线与信任域审计</h3>
+              <div class="muted" id="memTimelineSummary">按来源信任等级查看记忆演化、替代与归档状态</div>
+            </div>
+            <div class="row gap-8">
+              <select id="memTimelineTrust">
+                <option value="all">全部信任域</option>
+                <option value="high">仅高信任区</option>
+                <option value="low">仅低信任只读区</option>
+              </select>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshTimeline" type="button">刷新时间线</button>
+            </div>
+          </div>
+          <div id="memTimelineList" class="mem-list mt-8"></div>
+        </div>
       </section>
 
       <!-- 4. 模型与额度 -->
@@ -372,7 +394,7 @@
                   <option value="anthropic">Anthropic Claude 原生</option>
                 </select>
               </label>
-              <label>模型名<input id="newProvModel" type="text" placeholder="deepseek-chat" /></label>
+              <label>模型名<input id="newProvModel" list="xjLiveModelsDatalist" type="text" placeholder="deepseek-chat" /></label>
               <label class="span-2">Base URL<input id="newProvUrl" type="text" placeholder="https://api.example.com/v1" /></label>
               <label class="span-2">API Key（可选，加密存 secrets.local.json）<input id="newProvApiKey" type="password" placeholder="sk-... 或留空后在下方保存" /></label>
             </div>
@@ -385,8 +407,11 @@
 
         <div class="card mt-12">
           <div class="row between wrap gap-8">
-            <h3>四大能力外部 API 独立接入与分开导入</h3>
-            <span class="muted">识图 / 思考 / 迭代 / 记忆管理各自独立存储与导入，互不覆盖；密钥仅脱敏保存。</span>
+            <h3>独立能力槽位与外部 API 分开接入</h3>
+            <div class="row wrap gap-8" style="align-items:center;">
+              <span class="muted">识图 / 思考 / 迭代 / 写技能 / 记忆管理各自独立存储。</span>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshLiveModels" type="button">🔄 拉取可用模型</button>
+            </div>
           </div>
           <div id="capabilitiesGrid" class="grid-2 mt-12"></div>
         </div>
@@ -495,6 +520,27 @@
               </div>
               <div id="ttsTestAudio" class="mt-8"></div>
             </div>
+          </div>
+        </div>
+
+        <div class="grid-2 mt-12">
+          <div class="card">
+            <div class="row between wrap gap-8">
+              <h3>🎭 自有表情包库（QQ / 独立舱情绪配图）</h3>
+              <input id="stickerFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none;" />
+              <button class="btn btn-primary btn-sm" id="btnUploadSticker" type="button">+ 上传表情包</button>
+            </div>
+            <input id="stickerTagsInput" class="mt-8" style="width:100%;" type="text" placeholder="可选标签（留空则自动用识图模型打标签，如：无语,吐槽,开心）" />
+            <div id="stickerList" class="mem-list mt-8"></div>
+          </div>
+
+          <div class="card">
+            <h3>⏰ 精准自然语言定时提醒（仅主人私域）</h3>
+            <div class="row gap-8 mt-8">
+              <input id="reminderQuickInput" class="flex-1" type="text" placeholder="如：30分钟后提醒我喝水 / 明早8点半叫我开会" />
+              <button class="btn btn-primary btn-sm" id="btnAddReminder" type="button">设定提醒</button>
+            </div>
+            <div id="reminderList" class="mem-list mt-8"></div>
           </div>
         </div>
       </section>
@@ -643,7 +689,7 @@
                 <option value="gemini-native">gemini-native</option>
                 <option value="anthropic">anthropic</option>
               </select>
-              <input id="evoModelInput" list="evoModelDatalist" type="text" placeholder="自由输入或点选任意模型名" style="min-width:180px;flex:1;" />
+              <input id="evoModelInput" list="xjLiveModelsDatalist" type="text" placeholder="自由输入或点选任意实时模型名" style="min-width:180px;flex:1;" />
               <datalist id="evoModelDatalist"></datalist>
               <button class="btn btn-ghost btn-sm" id="btnEvoProbeModels" type="button">拉取模型</button>
               <button class="btn btn-primary btn-sm" id="btnEvoSaveModel" type="button">应用模型</button>
@@ -663,7 +709,16 @@
           </div>
 
           <div class="card">
-            <h3>🛠️ 第二层：沙盒自建技能箱</h3>
+            <div class="row between wrap gap-8">
+              <h3>🛠️ 第二层：沙盒自建技能箱</h3>
+              <span class="pill pill-ok" id="evoSkillModelPill">写技能：--</span>
+            </div>
+            <div class="row wrap gap-8 mt-8" style="align-items:center;">
+              <select id="evoSkillProviderSelect" title="选择写技能通道"></select>
+              <input id="evoSkillModelInput" list="xjLiveModelsDatalist" type="text" placeholder="选择或输入写技能模型名" style="min-width:170px;flex:1;" />
+              <button class="btn btn-ghost btn-sm" id="btnEvoSkillProbeModels" type="button">拉取模型</button>
+              <button class="btn btn-primary btn-sm" id="btnEvoSkillSaveModel" type="button">应用技能模型</button>
+            </div>
             <p class="muted mt-4">让小鲸沉淀可复用的专用查表/整理技能，经静态安全扫描后由你一键启停；启用后在私聊、群聊和独立舱自动生效。</p>
             <div class="row gap-8 mt-8">
               <input id="evoSkillGoal" class="flex-1" type="text" placeholder="输入想让她学会的新技能（如：宝可梦双打配队查证流程）" />
@@ -768,5 +823,6 @@
   <script src="/capabilities.js"></script>
   <script src="/evolution.js"></script>
   <script src="/verify.js"></script>
+  <script src="/companion.js"></script>
 </body>
 </html>
