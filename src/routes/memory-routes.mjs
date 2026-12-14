@@ -99,5 +99,26 @@ export function createMemoryRoutes({
       });
       sendJson(res, 200, { ok: true, result, stats: memoryEngine.stats() });
     }],
+    ['POST /api/memory/rebuild-graph', async (req, res) => {
+      const body = await readJsonBody(req);
+      const result = await memoryEngine.backfillGraph({
+        limit: Number(body.limit) || 40,
+        useLlm: false,
+        rebuildSynonyms: body.rebuildSynonyms !== false,
+        embedLimit: Number(body.embedLimit) || 40,
+        forceFullSynonyms: Boolean(body.forceFullSynonyms),
+      });
+      sendJson(res, 200, { ok: true, result, stats: memoryEngine.stats() });
+    }],
+    ['POST /api/memory/metabolism', async (req, res) => {
+      const body = await readJsonBody(req);
+      const result = memoryEngine.runMetabolism({
+        dedupThreshold: body.dedupThreshold,
+        archiveMaxAgeDays: body.archiveMaxAgeDays,
+        dedupLimit: Number(body.dedupLimit) || 40,
+        archiveLimit: Number(body.archiveLimit) || 30,
+      });
+      sendJson(res, 200, { ok: true, result, stats: memoryEngine.stats() });
+    }],
   ];
 }

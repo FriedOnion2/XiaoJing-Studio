@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -53,7 +54,27 @@ namespace XiaoJingStudio
         private readonly NotifyIcon _tray;
         private Process _serverProc;
         private Process _snowlumaProc;
+        private CoreWebView2Environment _wvEnv;
+        private Form _overlayForm;
+        private WebView2 _overlayWebView;
+        private bool _overlayClickThrough;
+        private double _overlayOpacity = 0.90;
         private bool _exiting;
+
+        private const int HOTKEY_ID_CLICKTHROUGH = 0x584A;
+        private const uint MOD_ALT = 0x0001;
+        private const uint VK_X = 0x58;
+        private const int WM_HOTKEY = 0x0312;
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_LAYERED = 0x80000;
+        private const int WS_EX_TRANSPARENT = 0x20;
+        private const uint LWA_ALPHA = 0x2;
+
+        [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+        [DllImport("user32.dll")] private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
         private static string ResolveAppDir()
         {
@@ -125,6 +146,8 @@ namespace XiaoJingStudio
 
             var menu = new ContextMenuStrip();
             menu.Items.Add("显示小鲸独立舱", null, (s, e) => RestoreWindow());
+            menu.Items.Add("置顶半透明伴侣浮窗", null, async (s, e) => await ToggleOverlayAsync());
+            menu.Items.Add("切换浮窗鼠标穿透 (Alt+X)", null, (s, e) => SetOverlayClickThrough(!_overlayClickThrough));
             menu.Items.Add("刷新界面", null, (s, e) => { try { if (_webView.CoreWebView2 != null) _webView.CoreWebView2.Reload(); } catch { } });
             menu.Items.Add("重启本地服务", null, async (s, e) => await RestartBackendAsync());
             menu.Items.Add("重启 QQ 协议端 (SnowLuma)", null, async (s, e) => await Task.Run(() => { StopSnowLuma(); EnsureSnowLumaRunning(); }));
@@ -138,12 +161,18 @@ namespace XiaoJingStudio
             FormClosing += (s, e) =>
             {
                 _exiting = true;
+                try { UnregisterHotKey(Handle, HOTKEY_ID_CLICKTHROUGH); } catch { }
+                try { if (_overlayForm != null && !_overlayForm.IsDisposed) _overlayForm.Close(); } catch { }
                 try { _tray.Visible = false; } catch { }
                 StopServer();
                 StopSnowLuma();
             };
 
-            Shown += async (s, e) => await BootAsync();
+            Shown += async (s, e) =>
+            {
+                try { RegisterHotKey(Handle, HOTKEY_ID_CLICKTHROUGH, MOD_ALT, VK_X); } catch { }
+                await BootAsync();
+            };
             StartShowListener();
         }
 
@@ -216,6 +245,7 @@ namespace XiaoJingStudio
                 string wvDir = PickWritableWv2Dir();
                 AppendLog("[WV2] userDataFolder=" + wvDir);
                 var env = await CoreWebView2Environment.CreateAsync(null, wvDir, new CoreWebView2EnvironmentOptions("--no-proxy-server"));
+                _wvEnv = env;
                 await _webView.EnsureCoreWebView2Async(env);
                 _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
                 _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
@@ -231,6 +261,7 @@ namespace XiaoJingStudio
                     string msg = "";
                     try { msg = e.TryGetWebMessageAsString(); } catch { }
                     if (msg == "restart-server") await RestartBackendAsync();
+                    else if (msg == "overlay-toggle") await ToggleOverlayAsync();
                 };
                 _webView.CoreWebView2.NavigationCompleted += (s, e) =>
                 {
@@ -244,6 +275,137 @@ namespace XiaoJingStudio
                 AppendLog("[BOOT_ERR] " + ex);
                 MessageBox.Show("初始化原生窗口失败：" + ex.Message, "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 QuitApp();
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID_CLICKTHROUGH)
+            {
+                SetOverlayClickThrough(!_overlayClickThrough);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        private void ApplyOverlayAlpha(Form ov, double alpha)
+        {
+            _overlayOpacity = Math.Max(0.45, Math.Min(1.0, alpha));
+            if (ov == null || ov.IsDisposed) return;
+            try
+            {
+                int ex = GetWindowLong(ov.Handle, GWL_EXSTYLE) | WS_EX_LAYERED;
+                if (_overlayClickThrough) ex |= WS_EX_TRANSPARENT;
+                else ex &= ~WS_EX_TRANSPARENT;
+                SetWindowLong(ov.Handle, GWL_EXSTYLE, ex);
+                byte bAlpha = (byte)Math.Max(115, Math.Min(255, (int)Math.Round(_overlayOpacity * 255.0)));
+                SetLayeredWindowAttributes(ov.Handle, 0, bAlpha, LWA_ALPHA);
+            }
+            catch { }
+        }
+
+        private void SetOverlayClickThrough(bool enable)
+        {
+            _overlayClickThrough = enable;
+            if (_overlayForm == null || _overlayForm.IsDisposed) return;
+            ApplyOverlayAlpha(_overlayForm, _overlayOpacity);
+            try
+            {
+                _overlayForm.Text = enable ? "小鲸伴侣浮窗 [鼠标穿透 · Alt+X 切回]" : "小鲸伴侣浮窗 [Alt+X 鼠标穿透]";
+                if (_overlayWebView != null && _overlayWebView.CoreWebView2 != null)
+                {
+                    _overlayWebView.CoreWebView2.PostWebMessageAsString(enable ? "clickthrough:1" : "clickthrough:0");
+                }
+            }
+            catch { }
+        }
+
+        private async Task ToggleOverlayAsync()
+        {
+            if (_overlayForm != null && !_overlayForm.IsDisposed)
+            {
+                if (_overlayForm.Visible)
+                {
+                    SetOverlayClickThrough(false);
+                    _overlayForm.Hide();
+                    return;
+                }
+                var curWa = Screen.FromControl(this).WorkingArea;
+                if (!_overlayForm.Bounds.IntersectsWith(curWa))
+                {
+                    _overlayForm.Location = new Point(Math.Max(curWa.Left + 20, curWa.Right - _overlayForm.Width - 28), Math.Max(curWa.Top + 20, curWa.Bottom - _overlayForm.Height - 28));
+                }
+                _overlayForm.Show();
+                if (_overlayForm.WindowState == FormWindowState.Minimized) _overlayForm.WindowState = FormWindowState.Normal;
+                _overlayForm.TopMost = true;
+                ApplyOverlayAlpha(_overlayForm, _overlayOpacity);
+                _overlayForm.BringToFront();
+                _overlayForm.Activate();
+                AppendLog("[OVERLAY] reshown at " + _overlayForm.Location);
+                return;
+            }
+            if (_wvEnv == null) { AppendLog("[OVERLAY] skip: _wvEnv is null"); return; }
+            var wa = Screen.FromControl(this).WorkingArea;
+            var ov = new Form
+            {
+                Text = "小鲸伴侣浮窗 [Alt+X 鼠标穿透]",
+                Icon = Icon,
+                Width = 410,
+                Height = 540,
+                MinimumSize = new Size(340, 380),
+                TopMost = true,
+                Opacity = 1.0,
+                ShowInTaskbar = true,
+                FormBorderStyle = FormBorderStyle.Sizable,
+                StartPosition = FormStartPosition.Manual,
+                BackColor = Color.FromArgb(11, 19, 32)
+            };
+            ov.Location = new Point(Math.Max(wa.Left + 20, wa.Right - ov.Width - 28), Math.Max(wa.Top + 20, wa.Bottom - ov.Height - 28));
+            var wv = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(11, 19, 32) };
+            ov.Controls.Add(wv);
+            ov.FormClosing += (s, e) =>
+            {
+                if (!_exiting) { e.Cancel = true; SetOverlayClickThrough(false); ov.Hide(); }
+            };
+            _overlayForm = ov;
+            _overlayWebView = wv;
+            ov.Show();
+            ov.TopMost = true;
+            ov.BringToFront();
+            ov.Activate();
+            AppendLog("[OVERLAY] created at " + ov.Location + " wa=" + wa);
+            try
+            {
+                await wv.EnsureCoreWebView2Async(_wvEnv);
+                wv.CoreWebView2.Settings.IsStatusBarEnabled = false;
+                wv.CoreWebView2.NavigationCompleted += (s, e) =>
+                {
+                    ApplyOverlayAlpha(ov, _overlayOpacity);
+                };
+                wv.CoreWebView2.WebMessageReceived += (s, e) =>
+                {
+                    Uri srcUri;
+                    if (!Uri.TryCreate(e.Source, UriKind.Absolute, out srcUri) || srcUri.Host != "127.0.0.1" || srcUri.Port != _port) return;
+                    string msg = "";
+                    try { msg = e.TryGetWebMessageAsString(); } catch { }
+                    if (msg.StartsWith("overlay-opacity:"))
+                    {
+                        double val;
+                        if (double.TryParse(msg.Substring("overlay-opacity:".Length), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out val))
+                        {
+                            ApplyOverlayAlpha(ov, val);
+                        }
+                    }
+                    else if (msg == "overlay-clickthrough:toggle")
+                    {
+                        SetOverlayClickThrough(!_overlayClickThrough);
+                    }
+                };
+                wv.CoreWebView2.Navigate(_baseUrl + "overlay.html");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[OVERLAY_ERR] " + ex.Message);
             }
         }
 

@@ -65,7 +65,8 @@
             <label class="check-label"><input type="checkbox" id="chkChatScreen" /> 👀 本轮看我屏幕</label>
           </div>
           <div class="row gap-8">
-            <button class="btn btn-ghost btn-sm" id="btnMiniMode" type="button">🧸 迷你模式</button>
+            <button class="btn btn-ghost btn-sm" id="btnOverlayToggle" type="button" title="打开/关闭独立置顶半透明伴侣聊天框">🪟 伴侣浮窗</button>
+            <button class="btn btn-ghost btn-sm" id="btnWatchTogether" type="button" title="显式开关一起看/陪玩陪伴模式">🎬 陪我看</button>
             <button class="btn btn-ghost btn-sm" id="btnToggleStage">隐藏立绘</button>
             <button class="btn btn-ghost btn-sm" id="btnToggleInspector">透视面板</button>
             <button class="btn btn-danger-ghost btn-sm" id="btnClearChat">清空对话</button>
@@ -541,6 +542,47 @@
               <button class="btn btn-primary btn-sm" id="btnAddReminder" type="button">设定提醒</button>
             </div>
             <div id="reminderList" class="mem-list mt-8"></div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="row between wrap gap-8">
+            <h3>📺 B 站私信账号与一键扫码登录（仅发给下方主人 UID）</h3>
+            <span class="pill pill-muted" id="biliAccStatusPill">未加载</span>
+          </div>
+          <div class="grid-2 mt-12">
+            <div>
+              <div class="form-row">
+                <label>主人收信 UID（可自由修改）</label>
+                <input id="biliOwnerMidInput" type="text" placeholder="输入收信人的 B 站纯数字 UID" />
+              </div>
+              <div class="form-row">
+                <label>主人称呼</label>
+                <input id="biliOwnerNameInput" type="text" placeholder="老爹" />
+              </div>
+              <div class="form-row">
+                <label>小鲸 B 站 UID（扫码后自动回填，也可手动改）</label>
+                <input id="biliSelfMidInput" type="text" placeholder="扫码登录小鲸账号后自动填写" />
+              </div>
+              <div class="form-row">
+                <label>小鲸昵称</label>
+                <input id="biliSelfNameInput" type="text" placeholder="小鲸" />
+              </div>
+              <div class="row wrap gap-8 mt-8">
+                <button class="btn btn-primary btn-sm" id="btnBiliSaveAccount" type="button">💾 保存 UID 配置</button>
+                <button class="btn btn-ghost btn-sm" id="btnBiliStartQr" type="button">📱 生成 / 刷新扫码二维码</button>
+                <button class="btn btn-danger-ghost btn-sm" id="btnBiliLogout" type="button">清除凭据</button>
+              </div>
+              <div class="muted mt-8" id="biliAccMeta">凭据仅保存在本机 F 盘 data/bili/，扫码确认后立即生效。</div>
+            </div>
+            <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-height:180px;">
+              <img id="biliQrImg" class="hidden" style="width:190px;height:190px;background:#fff;padding:8px;border-radius:10px;" alt="B站扫码登录二维码" />
+              <div id="biliQrStatus" class="muted" style="text-align:center;">点击「生成 / 刷新扫码二维码」后，用手机 B 站扫码登录小鲸账号</div>
+              <div class="row gap-8 mt-8" style="width:100%;">
+                <input id="biliCookieImportInput" class="flex-1" type="password" placeholder="备用：如扫码风控，可粘贴完整 B 站 Cookie 一键导入" />
+                <button class="btn btn-ghost btn-sm" id="btnBiliImportCookie" type="button">导入 Cookie</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>

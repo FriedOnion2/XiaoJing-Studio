@@ -16,6 +16,20 @@ import { atomicWriteFile } from './config.mjs';
 import * as sqlite from 'node:sqlite';
 import { callEmbeddingAdapter, joinEndpoint } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
+import {
+  ensureGraphSchema,
+  extractGraphWithLlm,
+  extractHeuristicGraph,
+  getGraphStats,
+  rebuildSynonymEdgesOnDb,
+  removeMemoryGraph,
+  saveGraphNodeVectors,
+  selectUnembeddedGraphNodes,
+  upsertMemoryGraph,
+} from './memory-graph.mjs';
+import { createMemorySnapshotCache, matchesViewerScope } from './memory-cache.mjs';
+import { runCachedLocalGraphPpr } from './memory-graph-ppr.mjs';
+import { autoArchiveStaleLowTrustOnDb, consolidateLowTrustDuplicatesOnDb } from './memory-metabolism.mjs';
 
 const STORE_VERSION = 3;
 
@@ -186,6 +200,7 @@ export function ensureContinuitySchema(db) {
   `);
   const ver = Number(db.prepare('PRAGMA user_version').get()?.user_version || 0);
   if (ver < STORE_VERSION) db.exec(`PRAGMA user_version = ${STORE_VERSION};`);
+  ensureGraphSchema(db);
 }
 
 function decodeEventRow(row) {
@@ -361,6 +376,7 @@ function inferEvidenceLevel(sourceKind, explicit = '') {
 
 export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch } = {}) {
   const heatFile = path.join(configStore.dataDir, 'recall-heat.json');
+  const snapshotCache = createMemorySnapshotCache();
   let heatCache = null;
 
   function loadHeat() {
@@ -531,6 +547,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         superseded,
         vectors: vectorCount,
         vectorModels,
+        graph: getGraphStats(db),
         byVisibility,
       };
     }, { readonly: true });
@@ -563,30 +580,17 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       if (m.includes('bge-m3') && qModel.includes('bge-m3')) return true;
       return false;
     };
-    const items = withDb((db) => {
-      const where = scopeWhereClause(viewer);
-      const rows = db.prepare(`SELECT * FROM events WHERE ${where.sql} ORDER BY seq ASC`).all(...where.params).map(decodeEventRow);
-      const all = projectMemoryEvents(rows).filter((it) => it.status === 'active' || it.status === 'archived');
+    const snap = withDb((db, file) => snapshotCache.getSnapshot(db, file, {
+      decodeEventRow,
+      projectMemoryEvents,
+      itemText,
+      tokenize,
+      decodeVector,
+      needVectors: Boolean(qVec),
+    }), { readonly: true });
 
-      // 仅取当前可见候选且与当前 Embedding 模型匹配的向量，防止跨模型同维度向量混算。
-      const vecMap = new Map();
-      try {
-        for (let i = 0; qVec && i < all.length; i += 500) {
-          const ids = all.slice(i, i + 500).map((item) => item.id);
-          const params = ids.map(() => '?').join(',');
-          const rows = db.prepare(`SELECT aggregate_id, model, dimensions, vector FROM continuity_vectors WHERE aggregate_id IN (${params})`).all(...ids);
-          for (const row of rows) {
-            if (!isModelCompatible(row.model)) continue;
-            const vec = decodeVector(row.vector, row.dimensions);
-            if (vec && vec.length === qVec.length) vecMap.set(String(row.aggregate_id), vec);
-          }
-        }
-      } catch {}
-      return { all, vecMap };
-    }, { readonly: true });
-
-    if (!items || !items.all.length) {
-      return { text: '', items: [], mode: 'empty', chars: 0, recoveredArchived: 0 };
+    if (!snap || !snap.activeAndArchived.length) {
+      return { text: '', items: [], mode: 'empty', chars: 0, recoveredArchived: 0, graphExpandedCount: 0, topBridgeEntities: [] };
     }
 
     const qTerms = tokenize(q);
@@ -596,9 +600,13 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     const nowMs = Date.now();
 
     const minTrust = viewer?.minTrust === 'high' ? 'high' : 'all';
-    const candidatePool = minTrust === 'high'
-      ? items.all.filter((it) => it.trustLevel === 'high')
-      : items.all;
+    const candidatePool = snap.activeAndArchived.filter((it) => (
+      matchesViewerScope(it.scope, viewer)
+      && (minTrust !== 'high' || it.trustLevel === 'high')
+    ));
+    if (!candidatePool.length) {
+      return { text: '', items: [], mode: 'empty', chars: 0, recoveredArchived: 0, graphExpandedCount: 0, topBridgeEntities: [] };
+    }
 
     // 1. 长期锚点（仅高信任 active 记忆，严禁低信任外源/群聊锚定进系统常驻提示）
     const anchors = includeAnchors
@@ -608,25 +616,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       : [];
 
     // 2. 四维 ACT-R 融合打分：相关性(词项+向量) × (重要度 + 时间衰减 + 再巩固热度 + 情绪)
-    const scoredActive = [];
-    const scoredArchived = [];
-    for (const it of candidatePool) {
-      const body = itemText(it);
-      const docTerms = new Set(tokenize(body));
-      let overlap = 0;
-      for (const t of qTerms) if (docTerms.has(t)) overlap += 1;
-      const kwScore = qTerms.length ? overlap / qTerms.length : 0;
-
-      let vecScore = 0;
-      if (qVec && items.vecMap.has(it.id)) {
-        const sim = cosine(qVec, items.vecMap.get(it.id));
-        if (sim >= minSim) vecScore = sim;
-      }
-
-      const exactBonus = q.length >= 3 && body.toLowerCase().includes(q.toLowerCase()) ? 0.35 : 0;
-      const relevance = kwScore * 0.55 + vecScore * 0.85 + exactBonus;
-      if (relevance <= 0.08) continue;
-
+    const computeActrScore = (it, relevance) => {
       const h = heat[it.id];
       const recallCnt = Number(it.payload?.recallCount || 0) + Number(h?.count || 0);
       const lastTouch = h?.lastAt || it.payload?.lastSeenAt || it.updatedAt || it.occurredAt;
@@ -634,8 +624,35 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       const rec = recencyFactor(lastTouch, nowMs);
       const freqBoost = Math.min(1, Math.log1p(recallCnt) / 3);
       const emoBoost = it.payload?.emotional ? 0.08 : 0;
-      const totalScore = relevance * (1 + 0.25 * imp + 0.15 * rec + 0.10 * freqBoost + emoBoost);
+      return relevance * (1 + 0.25 * imp + 0.15 * rec + 0.10 * freqBoost + emoBoost);
+    };
 
+    const scoredActive = [];
+    const scoredArchived = [];
+    const directScores = new Map();
+    const activeById = new Map();
+    const qLower = q.toLowerCase();
+    for (const it of candidatePool) {
+      if (it.status === 'active') activeById.set(it.id, it);
+      const prep = snap.preparedDocs.get(it.id);
+      const docTerms = prep ? prep.termsSet : new Set(tokenize(itemText(it)));
+      const bodyLower = prep ? prep.bodyLower : itemText(it).toLowerCase();
+      let overlap = 0;
+      for (const t of qTerms) if (docTerms.has(t)) overlap += 1;
+      const kwScore = qTerms.length ? overlap / qTerms.length : 0;
+
+      let vecScore = 0;
+      const storedVec = qVec ? snap.vectorsById.get(it.id) : null;
+      if (storedVec && storedVec.vec.length === qVec.length && isModelCompatible(storedVec.model)) {
+        const sim = cosine(qVec, storedVec.vec);
+        if (sim >= minSim) vecScore = sim;
+      }
+
+      const exactBonus = q.length >= 3 && bodyLower.includes(qLower) ? 0.35 : 0;
+      const relevance = kwScore * 0.55 + vecScore * 0.85 + exactBonus;
+      if (relevance <= 0.08) continue;
+
+      const totalScore = computeActrScore(it, relevance);
       if (it.status === 'archived') {
         // 遗忘库平时不混排；只有高向量相似度或极高词项精确命中时才“偶然唤起”
         const canRecover = (vecScore >= archiveRecoverSim) || (kwScore >= 0.65 && exactBonus > 0);
@@ -643,7 +660,74 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           scoredArchived.push({ item: it, score: totalScore, kwScore, vecScore });
         }
       } else {
-        scoredActive.push({ item: it, score: totalScore, kwScore, vecScore });
+        const entry = { item: it, score: totalScore, kwScore, vecScore, relevance, viaGraph: false, bridgeEntities: [] };
+        scoredActive.push(entry);
+        directScores.set(it.id, entry);
+      }
+    }
+
+    // 2.5 HippoRAG 2 局部 3 跳子图 PPR 补强（直接读进程内热缓存 + 突触可塑性边权，零额外 SQLite 查询）
+    let graphExpandedCount = 0;
+    let graphUsed = false;
+    let graphElapsedMs = 0;
+    let topBridgeEntities = [];
+    if (cfg.memory?.graphPprEnabled !== false && q.length >= 2 && activeById.size >= 2) {
+      const pprRes = runCachedLocalGraphPpr({
+        graphSnapshot: snap.graph,
+        visibleItems: candidatePool,
+        directScores,
+        query: q,
+        qVec,
+        qModel,
+        heat,
+        nowMs,
+        options: {
+          damping: Number(cfg.memory?.graphPprDamping ?? 0.65),
+          maxLocalNodes: Number(cfg.memory?.graphPprMaxLocalNodes ?? 900),
+        },
+      });
+      if (pprRes && pprRes.seedCount > 0) {
+        graphUsed = true;
+        graphElapsedMs = pprRes.elapsedMs || 0;
+        topBridgeEntities = pprRes.topEntities || [];
+        const graphOnly = [];
+        for (const [aggId, g] of pprRes.expanded.entries()) {
+          const existing = directScores.get(aggId);
+          if (existing) {
+            existing.score += Math.min(0.22, g.graphScore * 0.30);
+            existing.bridgeEntities = g.bridgeEntities || [];
+          } else {
+            const it = activeById.get(aggId);
+            if (it) graphOnly.push({ item: it, g });
+          }
+        }
+        const maxExpand = Math.max(0, Math.min(6, Number(cfg.memory?.graphPprMaxExpand ?? 3)));
+        graphOnly.sort((a, b) => b.g.pprScore - a.g.pprScore);
+        // 对同名重复探索卡片去重（避免3个扩召回名额全被同一主题的多条重复抓取占满，留出名额给跨跳高信任记忆）
+        const seenGraphTitles = new Set();
+        const isGenericTitle = (t) => !t || /^(?:QQ私聊|QQ群聊|对话记录|小鲸自我复盘沉淀|自主唤醒私信老爹|逛\s*B\s*站.*)$/i.test(t);
+        for (const d of directScores.values()) {
+          const dt = String(d.item?.payload?.title || '').trim();
+          if (!isGenericTitle(dt)) seenGraphTitles.add(dt.toLowerCase());
+        }
+        let addedGraph = 0;
+        for (const { item: it, g } of graphOnly) {
+          if (addedGraph >= maxExpand) break;
+          const titleKey = String(it.payload?.title || '').trim().toLowerCase();
+          if (!isGenericTitle(titleKey) && seenGraphTitles.has(titleKey)) continue;
+          if (!isGenericTitle(titleKey)) seenGraphTitles.add(titleKey);
+          const score = computeActrScore(it, g.graphScore);
+          scoredActive.push({
+            item: it,
+            score,
+            kwScore: 0,
+            vecScore: 0,
+            relevance: g.graphScore,
+            viaGraph: true,
+            bridgeEntities: g.bridgeEntities || [],
+          });
+          addedGraph += 1;
+        }
       }
     }
     scoredActive.sort((a, b) => b.score - a.score);
@@ -704,6 +788,8 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           sourceChannel: it.sourceChannel || src,
           isAnchor: Boolean(!isLow && (p.pinned || p.firstMet || p.anchor)),
           fromAnchorSection: headerText.includes('锚点'),
+          viaGraph: Boolean(entry.viaGraph),
+          bridgeEntities: Array.isArray(entry.bridgeEntities) ? entry.bridgeEntities : [],
         });
       }
       if (sectionAdded && footerLine) {
@@ -727,6 +813,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       recordRecallHeat(pickedItems.map((p) => p.id));
     }
 
+    graphExpandedCount = pickedItems.filter((p) => p.viaGraph).length;
     const text = lines.join('\n');
     return {
       text,
@@ -734,6 +821,11 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       trustedCount: pickedItems.filter((p) => p.trustLevel === 'high').length,
       untrustedCount: pickedItems.filter((p) => p.trustLevel !== 'high').length,
       mode: qVec ? 'hybrid_bge_actr' : 'keyword_actr',
+      graphUsed,
+      graphExpandedCount,
+      graphElapsedMs,
+      topBridgeEntities,
+      cacheHit: Boolean(snap.cacheHit),
       chars: text.length,
       recoveredArchived: pickedItems.filter((p) => p.status === 'archived').length,
     };
@@ -763,6 +855,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           throw e;
         }
       });
+      snapshotCache.invalidate();
       return { ok: true, id: aggregateId, dimensions: vecRes.dimensions, model: vecRes.model };
     } catch (err) {
       return { ok: false, reason: String(err?.message || err).slice(0, 100) };
@@ -797,6 +890,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         throw e;
       }
       if (deleted > 0) {
+        snapshotCache.invalidate();
         try { db.exec('VACUUM'); } catch {}
       }
       return { ok: true, deleted };
@@ -837,6 +931,193 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       if (r.ok) updated += 1;
     }
     return { ok: true, checked: missing.length, updated, deleted, model: targetModel, dimensions: targetDims };
+  }
+
+  /** 增量补建双层记忆图谱（支持离线启发式零成本补建 + 睡眠期 LLM OpenIE 升级 + BGE 同义词边重建） */
+  async function backfillGraph({
+    limit = 24,
+    useLlm = false,
+    llmEngine = null,
+    rebuildSynonyms = true,
+    embedLimit = 40,
+    forceReindex = false,
+    forceFullSynonyms = false,
+  } = {}) {
+    const cfg = configStore.load();
+    const cap = Math.max(0, Math.min(500, Number(limit) || 24));
+    const plan = withDb((db) => {
+      ensureGraphSchema(db);
+      const rows = db.prepare('SELECT * FROM events ORDER BY seq ASC').all().map(decodeEventRow);
+      const active = projectMemoryEvents(rows).filter((it) => it.status === 'active');
+      const existing = new Map();
+      for (const r of db.prepare('SELECT aggregate_id, MAX(CASE WHEN source = \'llm\' THEN 1 ELSE 0 END) AS has_llm FROM memory_graph_mentions GROUP BY aggregate_id').all()) {
+        existing.set(String(r.aggregate_id), Number(r.has_llm || 0) === 1);
+      }
+      // LLM OpenIE 升级优先处理高信任私聊与自我复盘（把 14B 算力花在刀刃上）
+      const ordered = useLlm
+        ? [...active].sort((a, b) => {
+          const ta = a.trustLevel === 'high' ? 1 : 0;
+          const tb = b.trustLevel === 'high' ? 1 : 0;
+          if (ta !== tb) return tb - ta;
+          return (Date.parse(b.updatedAt || b.occurredAt || 0) || 0) - (Date.parse(a.updatedAt || a.occurredAt || 0) || 0);
+        })
+        : active;
+      const todo = [];
+      for (const it of ordered) {
+        if (todo.length >= cap) break;
+        const hasMention = existing.has(it.id);
+        const hasLlm = existing.get(it.id) === true;
+        if (forceReindex || !hasMention || (useLlm && !hasLlm)) todo.push(it);
+      }
+      return { todo, totalActive: active.length };
+    }) || { todo: [], totalActive: 0 };
+
+    const extracted = [];
+    for (const it of plan.todo) {
+      const p = it.payload || {};
+      const input = { title: p.title || '', text: p.text || p.detail || p.claim || '', quote: p.quote || '', tags: p.tags || [] };
+      const g = (useLlm && llmEngine)
+        ? await extractGraphWithLlm(llmEngine, input)
+        : extractHeuristicGraph(input);
+      extracted.push({ id: it.id, graph: g, fullText: itemText(it) });
+    }
+
+    let indexed = 0;
+    let totalEntities = 0;
+    let totalTriples = 0;
+    if (extracted.length > 0) {
+      withDb((db) => {
+        const knownNodes = db.prepare('SELECT entity_key, label FROM memory_graph_nodes').all();
+        const knownSet = new Set(knownNodes.map((n) => String(n.entity_key)));
+        // 先汇总本批新抽出的全部实体，使较早记忆也能在同一批里立即连向较新记忆引入的主题实体
+        for (const row of extracted) {
+          for (const e of (row.graph?.entities || [])) {
+            if (e?.key && !knownSet.has(e.key)) {
+              knownSet.add(e.key);
+              knownNodes.push({ entity_key: e.key, label: e.label || e.key });
+            }
+          }
+        }
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const row of extracted) {
+            const r = upsertMemoryGraph(db, row.id, row.graph, { fullText: row.fullText, knownNodes });
+            if (r.entities > 0) indexed += 1;
+            totalEntities += r.entities;
+            totalTriples += r.triples;
+          }
+          db.exec('COMMIT');
+        } catch (err) {
+          try { db.exec('ROLLBACK'); } catch {}
+          throw err;
+        }
+      });
+    }
+
+    let nodesEmbedded = 0;
+    let synonymEdges = 0;
+    if (rebuildSynonyms) {
+      const info = await probeBge();
+      const targetModel = info.ok && info.model ? info.model : '';
+      const newlyEmbeddedKeys = [];
+      if (targetModel && embedLimit > 0) {
+        const missingNodes = withDb((db) => selectUnembeddedGraphNodes(db, embedLimit, targetModel), { readonly: true }) || [];
+        const vecEntries = [];
+        for (const n of missingNodes) {
+          const emb = await embedText(n.label);
+          if (emb?.vector) {
+            vecEntries.push({ key: n.key, model: emb.model || targetModel, vector: emb.vector });
+            newlyEmbeddedKeys.push(n.key);
+          }
+        }
+        if (vecEntries.length > 0) {
+          withDb((db) => {
+            db.exec('BEGIN IMMEDIATE');
+            try {
+              nodesEmbedded = saveGraphNodeVectors(db, vecEntries);
+              db.exec('COMMIT');
+            } catch (err) {
+              try { db.exec('ROLLBACK'); } catch {}
+              throw err;
+            }
+          });
+        }
+      }
+      if (forceFullSynonyms || newlyEmbeddedKeys.length > 0) {
+        withDb((db) => {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            const synRes = rebuildSynonymEdgesOnDb(db, {
+              synThreshold: Number(cfg.memory?.graphSynonymThreshold ?? 0.82),
+              maxNeighbors: 5,
+              targetModel,
+              incrementalKeys: forceFullSynonyms ? null : newlyEmbeddedKeys,
+            });
+            synonymEdges = synRes.synonymEdges || 0;
+            db.exec('COMMIT');
+          } catch (err) {
+            try { db.exec('ROLLBACK'); } catch {}
+            throw err;
+          }
+        });
+      }
+    }
+    if (extracted.length > 0 || nodesEmbedded > 0 || forceFullSynonyms) snapshotCache.invalidate();
+    return { ok: true, checked: plan.todo.length, indexed, totalEntities, totalTriples, nodesEmbedded, synonymEdges };
+  }
+
+  /** 睡眠期新陈代谢：低信任探索卡片语义去重 + 超龄零召回低信任外源自动冷归档 */
+  function runMetabolism({
+    dedupThreshold,
+    archiveMaxAgeDays,
+    archiveMaxImportance,
+    dedupLimit = 40,
+    archiveLimit = 30,
+    nowMs = Date.now(),
+  } = {}) {
+    const cfg = configStore.load();
+    const doDedup = cfg.memory?.autoDedupLowTrust !== false;
+    const ageDays = Number(archiveMaxAgeDays ?? cfg.memory?.autoArchiveLowTrustDays ?? 60);
+    const th = Number(dedupThreshold ?? cfg.memory?.lowTrustDedupThreshold ?? 0.90);
+    const impCap = Number(archiveMaxImportance ?? cfg.memory?.autoArchiveMaxImportance ?? 55);
+    const heat = loadHeat();
+    const res = withDb((db, file) => {
+      const snap = snapshotCache.getSnapshot(db, file, { decodeEventRow, projectMemoryEvents, itemText, tokenize, decodeVector });
+      const activeItems = snap.activeAndArchived.filter((it) => it.status === 'active');
+      let dedup = { checkedBuckets: 0, supersededCount: 0, pairs: [] };
+      let archive = { candidates: 0, archivedCount: 0, archivedIds: [] };
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (doDedup) {
+          dedup = consolidateLowTrustDuplicatesOnDb(db, {
+            activeItems,
+            vectorsById: snap.vectorsById,
+            threshold: th,
+            maxSuperseded: dedupLimit,
+          });
+        }
+        if (ageDays > 0) {
+          const skipIds = new Set((dedup.pairs || []).map((p) => p.id));
+          archive = autoArchiveStaleLowTrustOnDb(db, {
+            activeItems: activeItems.filter((it) => !skipIds.has(it.id)),
+            heat,
+            maxAgeDays: ageDays,
+            maxImportance: impCap,
+            limit: archiveLimit,
+            nowMs,
+          });
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+      return { ok: true, dedup, archive };
+    });
+    if ((res?.dedup?.supersededCount || 0) > 0 || (res?.archive?.archivedCount || 0) > 0) {
+      snapshotCache.invalidate();
+    }
+    return res;
   }
 
   function addMemory({
@@ -916,7 +1197,12 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         for (const term of tokenize(`${payload.title} ${payload.text} ${payload.quote || ''}`)) {
           insertTerm.run(eventId, term);
         }
+        try {
+          const graphData = extractHeuristicGraph(payload);
+          upsertMemoryGraph(db, aggregateId, graphData, { fullText: `${payload.title} ${payload.text} ${payload.quote || ''}` });
+        } catch {}
         db.exec('COMMIT');
+        snapshotCache.invalidate();
         return { ok: true, id: aggregateId, eventId, recordedAt: nowIso, superseded: safeSupersedes, trustLevel: trust.trustLevel, sourceChannel: trust.sourceChannel };
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch {}
@@ -974,7 +1260,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           JSON.stringify(spec.payload), '[]', null,
           decodedBase.trustLevel, decodedBase.sourceChannel,
         );
+        if (action === 'forget') removeMemoryGraph(db, id);
         db.exec('COMMIT');
+        snapshotCache.invalidate();
         return { ok: true, id, action, eventId };
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch {}
@@ -1040,6 +1328,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       switched = true;
       if (digest(dest) !== sha256) throw new Error('切换后 SHA256 与临时快照不一致');
       configStore.save({ paths: { continuityDb: dest } });
+      snapshotCache.invalidate();
       return { ok: true, source: src, destination: dest, events, sha256 };
     } catch (err) {
       if (switched) {
@@ -1105,6 +1394,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     upsertVector,
     purgeMismatchedVectors,
     backfillVectors,
+    backfillGraph,
+    runMetabolism,
+    invalidateCache: () => snapshotCache.invalidate(),
     probeBge,
     embedText,
     cloneFromDshSource,

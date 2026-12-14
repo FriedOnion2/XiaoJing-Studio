@@ -39,6 +39,8 @@ import { createGroupAmbientStore } from './group-ambient.mjs';
 import { createStickerStore } from './sticker-store.mjs';
 import { createReminderService } from './reminders.mjs';
 import { createScreenWatcher } from './screen-watch.mjs';
+import { createWatchTogetherService } from './watch-together.mjs';
+import { createSystemAudioService } from './system-audio.mjs';
 import { probeLocalEmbeddingOnFirstBoot } from './onboarding.mjs';
 import { sendJson } from './routes/http.mjs';
 import { createCoreRoutes } from './routes/core-routes.mjs';
@@ -71,7 +73,7 @@ const MIME_TYPES = {
   '.webm': 'video/webm',
 };
 const STATIC_UI_FILES = new Set([
-  '/', '/index.html', '/styles.css', '/app.js', '/common.js', '/capabilities.js', '/evolution.js', '/verify.js', '/companion.js',
+  '/', '/index.html', '/overlay.html', '/styles.css', '/app.js', '/common.js', '/capabilities.js', '/evolution.js', '/verify.js', '/companion.js',
   '/xiaojing.png', '/xiaojing.ico', '/favicon.ico',
 ]);
 
@@ -135,7 +137,7 @@ export function createXiaoJingApp({
     ...(lookupImpl ? { lookupImpl } : {}),
     ...(renderImpl ? { renderImpl } : {}),
   });
-  const biliExplorer = createBiliExplorer(traceHub, { fetchImpl });
+  const biliExplorer = createBiliExplorer(traceHub, { fetchImpl, dataDir });
   const visionEngine = createVisionEngine({
     configStore,
     traceHub,
@@ -185,6 +187,8 @@ export function createXiaoJingApp({
   const groupAmbient = createGroupAmbientStore({ dataDir });
   const stickerStore = createStickerStore({ dataDir, visionEngine });
   const screenWatcher = createScreenWatcher({ dataDir, visionEngine, ...(spawnImpl ? { spawnImpl } : {}) });
+  const systemAudio = createSystemAudioService({ configStore, traceHub, fetchImpl, ...(spawnImpl ? { spawnImpl } : {}) });
+  const watchTogether = createWatchTogetherService({ configStore, screenWatcher, visionEngine, llmEngine, personaEngine, stickerStore, ttsClient, systemAudio, traceHub });
   let reminderService = null;
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
@@ -212,7 +216,7 @@ export function createXiaoJingApp({
   const directChatService = createDirectChatService({
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
     memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, dataDir,
+    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, dataDir,
   });
   const routes = new Map([
     ...createCoreRoutes({
@@ -230,7 +234,7 @@ export function createXiaoJingApp({
       directChatService,
     }),
     ...createChannelRoutes({
-      configStore, ttsClient, qqService, autonomousLoop,
+      configStore, ttsClient, qqService, autonomousLoop, biliExplorer,
     }),
     ...createExploreRoutes({
       webExplorer, biliExplorer, exploreCache, authorityExplorer, humanVerify, egoExplorer,
@@ -240,7 +244,7 @@ export function createXiaoJingApp({
       selfSkills, selfEvolution,
     }),
     ...createCompanionRoutes({
-      stickerStore, reminderService, groupAmbient, screenWatcher, traceHub,
+      stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, traceHub,
     }),
   ]);
 
@@ -303,7 +307,7 @@ export function createXiaoJingApp({
         return;
       }
       let body = fs.readFileSync(file, 'utf8');
-      if (rel === 'index.html') {
+      if (rel === 'index.html' || rel === 'overlay.html') {
         body = body.replaceAll('{{XJ_CONSOLE_TOKEN}}', configStore.consoleToken);
       }
       res.writeHead(200, {
@@ -427,6 +431,8 @@ export function createXiaoJingApp({
     qqService.stop();
     autonomousLoop.stop();
     reminderService.stop();
+    watchTogether.stop();
+    systemAudio.shutdown();
     return new Promise((resolve) => server.close(() => resolve()));
   }
 

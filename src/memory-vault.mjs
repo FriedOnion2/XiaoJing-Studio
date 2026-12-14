@@ -162,5 +162,48 @@ export function createMemoryVaultBridge(configStore) {
     return { ok: true, items, text: lines.join('\n'), count: items.length };
   }
 
-  return { vaultPath, stats, loadSemanticObservations, searchArchive };
+  /** 热图谱实体桥接冷档案（仅主人私域只读）：拿 PPR 激活出的高权重实体顺藤摸瓜翻查历史日记/研究/旧会话 */
+  function searchArchiveByEntities({ entities = [], limit = 2, maxChars = 480 } = {}) {
+    const cfg = configStore.load();
+    if (cfg.memory?.vaultEntityBridgeEnabled === false) {
+      return { ok: true, items: [], text: '', count: 0, matchedEntities: [] };
+    }
+    const cleanEntities = [...new Set(
+      (Array.isArray(entities) ? entities : [])
+        .map((e) => String(e || '').trim())
+        .filter((e) => e.length >= 2 && e.length <= 24),
+    )].slice(0, 3);
+    if (!cleanEntities.length) {
+      return { ok: true, items: [], text: '', count: 0, matchedEntities: [] };
+    }
+    const cap = Math.max(1, Math.min(4, Number(limit) || 2));
+    const hits = [];
+    const seenIds = new Set();
+    const matchedEntities = [];
+    for (const ent of cleanEntities) {
+      if (hits.length >= cap) break;
+      const res = searchArchive({ query: ent, limit: cap, maxChars });
+      let entMatched = false;
+      for (const it of (res?.items || [])) {
+        if (hits.length >= cap) break;
+        if (seenIds.has(it.id)) continue;
+        seenIds.add(it.id);
+        hits.push({ ...it, entity: ent });
+        entMatched = true;
+      }
+      if (entMatched) matchedEntities.push(ent);
+    }
+    if (!hits.length) return { ok: true, items: [], text: '', count: 0, matchedEntities: [] };
+    const lines = [`【冷档案实体联想（经热图谱「${matchedEntities.join('、')}」唤起 · 仅主人私域只读）】`];
+    let used = lines[0].length;
+    for (const it of hits) {
+      const line = `- [archive#${it.id}|${it.kind}] ${it.title ? `${it.title}：` : ''}${String(it.excerpt || '').slice(0, 160)}`;
+      if (used + line.length + 1 > maxChars) break;
+      lines.push(line);
+      used += line.length + 1;
+    }
+    return { ok: true, items: hits, text: lines.length > 1 ? lines.join('\n') : '', count: hits.length, matchedEntities };
+  }
+
+  return { vaultPath, stats, loadSemanticObservations, searchArchive, searchArchiveByEntities };
 }

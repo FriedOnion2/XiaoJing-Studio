@@ -1,7 +1,7 @@
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
-  stickerStore, reminderService, groupAmbient, screenWatcher, traceHub,
+  stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, traceHub,
 }) {
   return [
     ['GET /api/stickers', async (_req, res) => {
@@ -47,6 +47,46 @@ export function createCompanionRoutes({
       const body = await readJsonBody(req);
       const out = await screenWatcher.describeCurrentScreen({ prompt: body.prompt || '' });
       sendJson(res, 200, out);
+    }],
+    ['GET /api/watch-together/status', async (_req, res) => {
+      sendJson(res, 200, { ok: true, status: watchTogether ? watchTogether.getStatus() : { active: false } });
+    }],
+    ['GET /api/watch-together/windows', async (_req, res) => {
+      const windows = screenWatcher?.listVisibleWindows ? await screenWatcher.listVisibleWindows() : [];
+      sendJson(res, 200, { ok: true, windows });
+    }],
+    ['GET /api/watch-together/audio-health', async (_req, res) => {
+      const health = systemAudio?.probeHealth ? await systemAudio.probeHealth() : { ok: false, ready: false };
+      sendJson(res, 200, { ok: true, health, status: systemAudio?.getStatus?.() || null });
+    }],
+    ['GET /api/watch-together/audio-processes', async (_req, res) => {
+      const processes = systemAudio?.listAudioProcesses ? await systemAudio.listAudioProcesses() : [];
+      sendJson(res, 200, { ok: true, processes });
+    }],
+    ['POST /api/watch-together/start', async (req, res) => {
+      if (!watchTogether) throw new Error('陪伴模式模块未初始化');
+      const body = await readJsonBody(req);
+      const status = watchTogether.start({
+        mode: body.mode || 'watch',
+        targetWindow: body.targetWindow || '',
+        withAudio: Boolean(body.withAudio),
+        asrEngine: body.asrEngine || 'funasr-nano',
+        audioProcess: body.audioProcess || '',
+        hotwords: Array.isArray(body.hotwords) ? body.hotwords : [],
+        speakOut: Boolean(body.speakOut),
+        intervalSec: body.intervalSec,
+        cooldownSec: body.cooldownSec,
+      });
+      sendJson(res, 200, { ok: true, status });
+    }],
+    ['POST /api/watch-together/stop', async (_req, res) => {
+      const status = watchTogether ? watchTogether.stop() : { active: false };
+      sendJson(res, 200, { ok: true, status });
+    }],
+    ['POST /api/watch-together/peek', async (_req, res) => {
+      if (!watchTogether) throw new Error('陪伴模式模块未初始化');
+      const result = await watchTogether.peekOnce();
+      sendJson(res, 200, { ok: Boolean(result?.ok), result, status: watchTogether.getStatus() });
     }],
   ];
 }

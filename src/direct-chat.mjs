@@ -11,7 +11,7 @@ import { extractStickerDirectives } from './sticker-store.mjs';
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
   memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, dataDir,
+  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, dataDir,
 }) {
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
   let directHistoryEpoch = 0;
@@ -109,12 +109,15 @@ export function createDirectChatService({
     const webSearchInfo = online.info;
     const skillCtx = selfSkills.buildSkillContextForText(userText);
     const semanticObs = memoryVault.loadSemanticObservations({ maxChars: cfg.memory?.semanticCoreChars ?? 750 });
+    const vaultBridge = (cfg.memory?.vaultEntityBridgeEnabled !== false && recalled.topBridgeEntities?.length)
+      ? memoryVault.searchArchiveByEntities?.({ entities: recalled.topBridgeEntities, limit: 2, maxChars: 480 })
+      : null;
     const crossDigest = memoryLifecycle.buildCrossChannelDigest({ excludeChannel: 'direct' });
     const interestSelf = interestLoop.getInterestSummaryText();
     const browseDigest = humanVerify.buildBrowseAndVerifyDigest();
     const openLoopsBlock = memoryLifecycle.buildOpenLoopsBlock();
     const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
-    const combinedMemory = [semanticObs.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+    const combinedMemory = [semanticObs.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'direct',
       memoryBlock: combinedMemory,
@@ -145,6 +148,9 @@ export function createDirectChatService({
         memoryVault,
         allowArchive: true,
         allowBrowser: true,
+        allowGroupSend: Boolean(qqService?.sendGroupMessage && Array.isArray(cfg.qq?.allowedGroups) && cfg.qq.allowedGroups.length > 0),
+        sendGroupMessage: qqService?.sendGroupMessage || null,
+        allowedGroupIds: (cfg.qq?.allowedGroups || []).map((g) => String(g || '').trim()).filter((g) => /^\d{5,15}$/.test(g)),
         webExplorer,
         biliExplorer,
         egoExplorer,

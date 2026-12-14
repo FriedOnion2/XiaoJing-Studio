@@ -146,6 +146,13 @@
         if (entry?.stage === 'reminder_due' && entry?.summary) {
           showToast(entry.summary);
         }
+        if (entry?.stage === 'watch_comment' && entry?.summary) {
+          appendChatBubble('assistant', entry.summary, `陪看 · ${entry.meta?.modeLabel || '一起看'}`);
+          $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
+        }
+        if (entry?.stage === 'watch_state') {
+          window.dispatchEvent(new CustomEvent('xj:watch-state'));
+        }
       } catch {}
     };
   }

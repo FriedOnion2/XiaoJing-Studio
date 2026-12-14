@@ -269,6 +269,8 @@ export function createPersonaEngine(configStore) {
     allowArchiveDirective = false,
     allowBrowserDirective = false,
     allowFindSourceDirective = false,
+    allowGroupSendDirective = false,
+    allowedGroupIds = [],
     mcpToolsText = '',
     now = Date.now(),
   } = {}) {
@@ -314,6 +316,12 @@ export function createPersonaEngine(configStore) {
       const findSourceLine = allowFindSourceDirective
         ? '\n  [[FIND_SOURCE: {"box_2d":[ymin,xmin,ymax,xmax],"watermark":"水印/作者ID"}]]（对当前/近期图片反查出处、画师或番剧；遇手机截图/多格拼图先用 box_2d 0..1000 框出主体去杂边再搜，整图写 [[FIND_SOURCE: 原图]]）'
         : '';
+      const groupListText = Array.isArray(allowedGroupIds) && allowedGroupIds.length
+        ? `（已授权群：${allowedGroupIds.join('、')}）`
+        : '';
+      const groupSendLine = allowGroupSendDirective
+        ? `\n  [[SEND_QQ_GROUP: 要发到群里的内容]]（主动在已授权 QQ 群${groupListText}发言或替${ownerTitle}在群里转达消息，仅限主人私聊/独立舱；若授权多个群写 [[SEND_QQ_GROUP: 群号 | 内容]]；发到群里的内容严守隐私底线，绝不泄露${ownerTitle}真名、路径或密钥）`
+        : '';
       staticParts.push(
         '【自主理解后再多轮联网与档案检索能力】你已接入本机实时联网搜索、网页正文抓取与 B 站只读检索。'
         + `请先结合对话上下文彻底理解对方真正在问什么，再自行决定是否需要查以及查几轮（最多 ${maxRounds} 轮、每轮最多 ${maxPerRound} 条并行指令、累计最多 ${maxLookups} 次检索，资料够了就立刻停下来回答）：\n`
@@ -327,6 +335,7 @@ export function createPersonaEngine(configStore) {
         + browserLine
         + findSourceLine
         + archiveLine
+        + groupSendLine
         + (mcpToolsText ? `\n${mcpToolsText}` : '')
         + '\n- 如需在最终回复里直接把图片发给对方（支持 QQ 与桌面端）：在正文后附加 [[SEND_IMAGE: 图片URL]]（单轮最多 3 张，只能填本轮 [[FIND_IMAGE:]]、找图源或网页截图里实际拿到的真实图片地址，严禁编造 URL）。\n'
         + '每查完一轮系统会把累计资料递给你，由你自己判断够不够回答——够了就直接自然作答，不够再换词或深挖。',

@@ -1,7 +1,7 @@
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createChannelRoutes({
-  configStore, ttsClient, qqService, autonomousLoop,
+  configStore, ttsClient, qqService, autonomousLoop, biliExplorer = null,
 }) {
   return [
     ['POST /api/qq/start', async (req, res) => {
@@ -41,6 +41,38 @@ export function createChannelRoutes({
       const body = await readJsonBody(req);
       const result = await ttsClient.synthesize(body.text || '');
       sendJson(res, 200, result);
+    }],
+    ['GET /api/bili/account', async (_req, res) => {
+      if (!biliExplorer?.getAccountConfig) throw new Error('B 站模块未初始化');
+      sendJson(res, 200, { ok: true, account: biliExplorer.getAccountConfig() });
+    }],
+    ['POST /api/bili/account', async (req, res) => {
+      if (!biliExplorer?.saveAccountConfig) throw new Error('B 站模块未初始化');
+      const body = await readJsonBody(req);
+      const account = biliExplorer.saveAccountConfig({
+        ownerMid: body.ownerMid,
+        ownerName: body.ownerName,
+        selfMid: body.selfMid,
+        selfName: body.selfName,
+      });
+      sendJson(res, 200, { ok: true, account });
+    }],
+    ['POST /api/bili/account/logout', async (_req, res) => {
+      if (!biliExplorer?.clearCredentials) throw new Error('B 站模块未初始化');
+      sendJson(res, 200, { ok: true, account: biliExplorer.clearCredentials() });
+    }],
+    ['POST /api/bili/qr/start', async (_req, res) => {
+      if (!biliExplorer?.startQrLogin) throw new Error('B 站模块未初始化');
+      sendJson(res, 200, await biliExplorer.startQrLogin());
+    }],
+    ['GET /api/bili/qr/poll', async (_req, res, urlObj) => {
+      if (!biliExplorer?.pollQrLogin) throw new Error('B 站模块未初始化');
+      sendJson(res, 200, await biliExplorer.pollQrLogin(urlObj.searchParams.get('key') || ''));
+    }],
+    ['POST /api/bili/account/cookie', async (req, res) => {
+      if (!biliExplorer?.importCookieString) throw new Error('B 站模块未初始化');
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await biliExplorer.importCookieString(body.cookie || ''));
     }],
   ];
 }

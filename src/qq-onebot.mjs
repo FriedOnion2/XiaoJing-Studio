@@ -318,31 +318,11 @@ export function createQqOneBotService({
     const { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage } = inbound;
 
     try {
-      // 2. 按严格范围召回记忆（群聊绝不跨入私聊/owner记忆）
-      const isOwnerPrivate = !isGroup && qq.ownerQQ && senderId === String(qq.ownerQQ);
-      const viewer = isGroup
-        ? { includeGlobal: false, groupId }
-        : { includeGlobal: true, privateKeys: isOwnerPrivate ? [convKey, 'direct', 'pet'] : [convKey] };
-
-      const recalled = await memoryEngine.recall({
-        query: plainText || '对方发了一张图片',
-        viewer,
-        maxChars: isGroup ? (cfg.memory?.maxCharsGroup ?? 1600) : (cfg.memory?.maxCharsPrivate ?? 2200),
-        limit: cfg.memory?.recallLimit ?? 8,
-      });
-
-      traceHub.record({
-        correlationId: corrId,
-        channel: 'qq',
-        stage: 'recall',
-        summary: `记忆召回 ${recalled.items.length} 条（${recalled.mode} · ${recalled.chars}字）`,
-        meta: { convKey, mode: recalled.mode, count: recalled.items.length },
-      });
-
-      // 2.4 QQ 图片视觉通道与引用文本提取（支持当前消息图、OneBot 引用消息文本/图片、近期缓存图与 get_image 换取）
+      // 2. 先提取同作用域的 OneBot 引用消息文本与图片（使短指代如“这个/那篇”能带上被引用上下文参与记忆召回）
       const wantSource = Boolean(imageSourceFinder && hasImageSourceIntent(plainText));
       const wantLook = hasImageLookIntent(plainText);
       let effectiveRefs = { urls: [...imageRefs.urls], files: [...imageRefs.files] };
+      let replyQuoteText = '';
       let replyQuoteContext = '';
       if (Array.isArray(event.message)) {
         const replySeg = event.message.find((s) => s?.type === 'reply' && s?.data?.id);
@@ -355,6 +335,7 @@ export function createQqOneBotService({
             if (sameScope) {
               const refText = extractPlainTextFromOneBotMessage(refMsg?.message, refMsg?.raw_message).replace(/\[图片\]/g, '').trim();
               if (refText) {
+                replyQuoteText = refText;
                 const refWho = refMsg?.sender?.card || refMsg?.sender?.nickname || '';
                 replyQuoteContext = `【对方正在引用回复的一条消息${refWho ? `（来自 ${refWho}）` : ''}：${refText.slice(0, 180)}】`;
               }
@@ -369,6 +350,32 @@ export function createQqOneBotService({
           } catch {}
         }
       }
+
+      // 2.2 按严格范围召回记忆（群聊绝不跨入私聊/owner记忆；若有同作用域引用文本则并入查询）
+      const isOwnerPrivate = !isGroup && qq.ownerQQ && senderId === String(qq.ownerQQ);
+      const viewer = isGroup
+        ? { includeGlobal: false, groupId }
+        : { includeGlobal: true, privateKeys: isOwnerPrivate ? [convKey, 'direct', 'pet'] : [convKey] };
+      const recallQuery = replyQuoteText
+        ? [plainText, replyQuoteText.slice(0, 140)].filter(Boolean).join(' ')
+        : (plainText || '对方发了一张图片');
+
+      const recalled = await memoryEngine.recall({
+        query: recallQuery,
+        viewer,
+        maxChars: isGroup ? (cfg.memory?.maxCharsGroup ?? 1600) : (cfg.memory?.maxCharsPrivate ?? 2200),
+        limit: cfg.memory?.recallLimit ?? 8,
+      });
+
+      traceHub.record({
+        correlationId: corrId,
+        channel: 'qq',
+        stage: 'recall',
+        summary: `记忆召回 ${recalled.items.length} 条（${recalled.mode}${recalled.graphExpandedCount ? `+ppr:${recalled.graphExpandedCount}` : ''} · ${recalled.chars}字）`,
+        meta: { convKey, mode: recalled.mode, count: recalled.items.length, graphExpandedCount: recalled.graphExpandedCount || 0 },
+      });
+
+      // 2.4 QQ 图片视觉通道（支持当前消息图、引用图、近期缓存图与 get_image 换取）
       if (!effectiveRefs.urls.length && !effectiveRefs.files.length && (wantSource || wantLook)) {
         const cached = recentImages.get(convKey);
         const ttlMs = wantSource ? 15 * 60 * 1000 : 5 * 60 * 1000;
@@ -491,12 +498,15 @@ export function createQqOneBotService({
 
       const skillCtx = selfSkills?.buildSkillContextForText?.(plainText) || { text: '', matched: [] };
       const semanticObs = isOwnerPrivate ? memoryVault?.loadSemanticObservations({ maxChars: cfg.memory?.semanticCoreChars ?? 750 }) : null;
+      const vaultBridge = (isOwnerPrivate && cfg.memory?.vaultEntityBridgeEnabled !== false && recalled.topBridgeEntities?.length)
+        ? memoryVault?.searchArchiveByEntities?.({ entities: recalled.topBridgeEntities, limit: 2, maxChars: 480 })
+        : null;
       const crossDigest = isOwnerPrivate ? memoryLifecycle?.buildCrossChannelDigest({ excludeChannel: 'qq_private' }) : '';
       const interestSelf = isOwnerPrivate ? (interestLoop?.getInterestSummaryText?.() || '') : '';
       const browseDigest = isOwnerPrivate ? (humanVerify?.buildBrowseAndVerifyDigest?.() || '') : '';
       const openLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
       const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
-      const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+      const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
 
       const allowGroupMcp = Boolean(isGroup && mcpClient?.getServers?.().some((s) => s.allowInGroup));
       const allowThisMcp = isOwnerPrivate || allowGroupMcp;
@@ -517,7 +527,14 @@ export function createQqOneBotService({
         role: cfg.thinking?.applyToQq ? 'thinking' : 'chat',
         proactiveRole: cfg.thinking?.applyToProactiveSearch ? 'thinking' : '',
         allowMcp: allowThisMcp,
-        ...(isOwnerPrivate ? { memoryVault, allowArchive: true, allowBrowser: true } : {}),
+        ...(isOwnerPrivate ? {
+          memoryVault,
+          allowArchive: true,
+          allowBrowser: true,
+          allowGroupSend: Array.isArray(qq.allowedGroups) && qq.allowedGroups.length > 0,
+          sendGroupMessage,
+          allowedGroupIds: (qq.allowedGroups || []).map((g) => String(g || '').trim()).filter((g) => /^\d{5,15}$/.test(g)),
+        } : {}),
         memoryBlock: combinedMemoryBlock,
         initialOnline: initialOnlineMerged,
         messages: [...history, { role: 'user', content: userLine }],
@@ -882,5 +899,77 @@ export function createQqOneBotService({
     return { ok: true, segments: segments.length, chars: clean.length };
   }
 
-  return { start, stop, status, handleOneBotEvent, launchSnowLuma, sendPrivateTest, sendOwnerMessage };
+  /** 主动向已授权白名单 QQ 群发言（仅限主人私聊 / 独立舱显式指令触发，严守群聊出站隐私闸） */
+  async function sendGroupMessage({ groupId = '', text = '', correlationId = '' } = {}) {
+    const cfg = configStore.load();
+    const allowed = (cfg.qq?.allowedGroups || [])
+      .map((g) => String(g || '').replace(/^group:/, '').trim())
+      .filter((g) => /^\d{5,15}$/.test(g));
+    if (!allowed.length) {
+      return { ok: false, reason: 'no_allowed_groups', error: '未配置允许发言的 QQ 群白名单（allowedGroups）' };
+    }
+    const reqGroup = String(groupId || '').replace(/^group:/, '').trim();
+    let targetGroup = '';
+    if (reqGroup) {
+      if (!allowed.includes(reqGroup)) {
+        return { ok: false, reason: 'group_not_allowed', error: `目标群 ${reqGroup} 不在 allowedGroups 白名单中（允许：${allowed.join('、')}）` };
+      }
+      targetGroup = reqGroup;
+    } else if (allowed.length === 1) {
+      targetGroup = allowed[0];
+    } else {
+      return { ok: false, reason: 'ambiguous_group', error: `已授权多个群（${allowed.join('、')}），请用「群号 | 内容」指定目标群` };
+    }
+
+    const clean = normalizeHumanReply(text);
+    if (!clean) return { ok: false, reason: 'empty_after_normalize', error: '要发送的群消息内容为空' };
+    const leaks = findOutboundLeaks(clean, {
+      isPublicOrGroup: true,
+      protectedIds: cfg.qq?.protectedIds || [],
+      protectedNames: cfg.qq?.protectedNames || [],
+    });
+    if (leaks.length > 0) {
+      stats.blockedByGuard += 1;
+      traceHub.record({
+        correlationId,
+        channel: 'qq',
+        stage: 'guard_blocked',
+        level: 'warn',
+        summary: `主动群发言安全闸拦截（${leaks.map((l) => l.label).join('、')}）`,
+        meta: { groupId: targetGroup },
+      });
+      return { ok: false, reason: 'guard_blocked', error: `触发群聊安全闸（含敏感内容：${leaks.map((l) => l.label).join('、')}）` };
+    }
+
+    const segments = cfg.qq?.splitLongReplies !== false
+      ? splitMessageBySentences(clean, cfg.qq?.maxSingleMessageChars || 450)
+      : [clean];
+    const sendEpoch = sessionEpoch;
+    for (let i = 0; i < segments.length; i += 1) {
+      if (sendEpoch !== sessionEpoch) {
+        return { ok: false, reason: 'bridge_stopped_during_send', error: 'QQ 通道在发送中途已停止' };
+      }
+      await callOneBotHttp('send_group_msg', { group_id: Number(targetGroup), message: segments[i] });
+      if (i + 1 < segments.length) await new Promise((r) => setTimeout(r, 350));
+    }
+
+    const convKey = `group:${targetGroup}`;
+    const historyKey = `qq:${convKey}`;
+    if (memoryLifecycle) {
+      memoryLifecycle.appendConversationTurn(historyKey, { assistantContent: clean, keepRecent: 12 });
+    } else {
+      pushHistory(convKey, 'assistant', clean);
+    }
+    stats.replied += 1;
+    traceHub.record({
+      correlationId,
+      channel: 'qq',
+      stage: 'sent',
+      summary: `小鲸主动在群(${targetGroup})发送了 ${segments.length} 段消息（${clean.length}字）`,
+      meta: { convKey, groupId: targetGroup, segments: segments.length, chars: clean.length, proactiveGroup: true },
+    });
+    return { ok: true, groupId: targetGroup, segments: segments.length, chars: clean.length, text: clean };
+  }
+
+  return { start, stop, status, handleOneBotEvent, launchSnowLuma, sendPrivateTest, sendOwnerMessage, sendGroupMessage };
 }

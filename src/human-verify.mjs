@@ -229,14 +229,28 @@ export function createHumanVerifyService({
     });
   }
 
-  function launchViaShellExecute(exePath, args = [], raiseProcessName = '') {
+  function launchViaShellExecute(exePath, args = [], raiseProcessName = '', { requireVisibleWindow = false } = {}) {
     const argExpr = args.length ? `-ArgumentList @(${args.map(psQuote).join(',')})` : '';
-    const appTitle = raiseProcessName === 'ego' ? 'Ego' : raiseProcessName === 'msedge' ? 'Edge' : raiseProcessName ? 'Chrome' : '';
-    const raiseSnippet = appTitle
-      ? `Start-Sleep -Milliseconds 300; try { [void](New-Object -ComObject WScript.Shell).AppActivate(${psQuote(appTitle)}) } catch {}`
-      : '';
-    const ps = `$ErrorActionPreference='Stop'; Start-Process -FilePath ${psQuote(exePath)} ${argExpr}; ${raiseSnippet}`.trim();
-    return runHiddenPowerShell(ps, 8000);
+    const procName = String(raiseProcessName || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const ps = [
+      `$ErrorActionPreference='Stop'`,
+      `Start-Process -FilePath ${psQuote(exePath)} ${argExpr}`,
+      procName ? `
+$h = [IntPtr]::Zero
+for ($i = 0; $i -lt 8; $i++) {
+  Start-Sleep -Milliseconds 180
+  $p = Get-Process -Name ${psQuote(procName)} -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+  if ($p) { $h = $p.MainWindowHandle; break }
+}
+if ($h -ne [IntPtr]::Zero) {
+  Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);' -Name XjWin -Namespace Win32 -ErrorAction SilentlyContinue
+  [void][Win32.XjWin]::ShowWindow($h, 9)
+  [void][Win32.XjWin]::SetForegroundWindow($h)
+} elseif (${requireVisibleWindow ? '$true' : '$false'}) {
+  throw '未检测到可见浏览器主窗口（进程可能仅在后台驻留）'
+}` : '',
+    ].filter(Boolean).join('\n');
+    return runHiddenPowerShell(ps, 9000);
   }
 
   function bringEgoWindowToFront(fallbackUrl = '') {
@@ -333,8 +347,8 @@ export function createHumanVerifyService({
       if (!egoInfo && spawnImpl === spawn && process.platform === 'win32') {
         const egoApp = findEgoApp();
         if (egoApp) {
-          try { await launchViaShellExecute(egoApp, ['--new-window', targetUrl], 'ego'); egoInfo = { spaceId: 'desktop-shell' }; }
-          catch (err) { traceHub?.record({ channel: 'system', stage: 'warn', level: 'warn', summary: `Ego 桌面端拉起失败，继续尝试 Chrome/Edge：${err.message}`, meta: { url: targetUrl, browser: egoApp } }); }
+          try { await launchViaShellExecute(egoApp, ['--new-window', targetUrl], 'ego', { requireVisibleWindow: true }); egoInfo = { spaceId: 'desktop-shell' }; }
+          catch (err) { traceHub?.record({ channel: 'system', stage: 'warn', level: 'warn', summary: `Ego 桌面端未弹出可见窗口，自动回退 Chrome/Edge：${err.message}`, meta: { url: targetUrl, browser: egoApp } }); }
         }
       }
       if (egoInfo) {
@@ -376,6 +390,7 @@ export function createHumanVerifyService({
 
     const args = [
       `--user-data-dir=${profileDir}`,
+      '--new-window',
       '--no-first-run',
       '--no-default-browser-check',
       targetUrl,

@@ -5,6 +5,7 @@ import { registerCoreMemoryPersonaTests } from './suites/core-memory-persona.mjs
 import { registerServerCapabilitiesMcpTests } from './suites/server-capabilities-mcp.mjs';
 import { registerExploreBiliSearchTests } from './suites/explore-bili-search.mjs';
 import { registerAutonomousVisionQqTests } from './suites/autonomous-vision-qq.mjs';
+import { registerMemoryGraphPprTests } from './suites/memory-graph-ppr.mjs';
 
 const results = [];
 const failed = [];
@@ -20,6 +21,7 @@ try {
   await registerServerCapabilitiesMcpTests(test);
   await registerExploreBiliSearchTests(test);
   await registerAutonomousVisionQqTests(test);
+  await registerMemoryGraphPprTests(test);
 } finally {
   cleanupTempDirs();
 }

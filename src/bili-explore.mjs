@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { decodeHtmlText, safeFetchPublic } from './web-explore.mjs';
 import { findOutboundLeaks, normalizeHumanReply } from './guards.mjs';
+import { atomicWriteFile } from './config.mjs';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -24,18 +25,27 @@ function readJsonSafe(file) {
   }
 }
 
-export function loadBiliAccountReadOnly(home = os.homedir()) {
-  const base = path.join(home, '.dsh', 'surfcore');
-  const cfg = readJsonSafe(path.join(base, 'bili.config.json'));
-  const cred = readJsonSafe(path.join(base, 'bili', 'credentials.json'));
-  const mid = String(cfg?.self?.mid ?? '').trim();
+export function loadBiliAccountReadOnly(home = os.homedir(), dataDir = '') {
+  const localBiliDir = dataDir ? path.join(dataDir, 'bili') : '';
+  const legacyBase = path.join(home, '.dsh', 'surfcore');
+  const cfgPath = (localBiliDir && fs.existsSync(path.join(localBiliDir, 'bili.config.json')))
+    ? path.join(localBiliDir, 'bili.config.json')
+    : path.join(legacyBase, 'bili.config.json');
+  const credPath = (localBiliDir && fs.existsSync(path.join(localBiliDir, 'credentials.json')))
+    ? path.join(localBiliDir, 'credentials.json')
+    : path.join(legacyBase, 'bili', 'credentials.json');
+  const cfg = readJsonSafe(cfgPath);
+  const cred = readJsonSafe(credPath);
+  const mid = String(cfg?.self?.mid ?? cred?.dedeUserId ?? '').trim();
   const name = String(cfg?.self?.name ?? '').trim();
   const ownerMid = String(cfg?.owner?.mid ?? '').trim();
   const ownerName = String(cfg?.owner?.name ?? '').trim();
+  const buvid3 = String(cred.buvid3 || (cred.sessdata ? 'xiaojing-local-buvid3' : '')).trim();
   const cookie = [
     cred.sessdata ? `SESSDATA=${cred.sessdata}` : '',
     cred.bili_jct ? `bili_jct=${cred.bili_jct}` : '',
-    cred.buvid3 ? `buvid3=${cred.buvid3}` : '',
+    buvid3 ? `buvid3=${buvid3}` : '',
+    mid ? `DedeUserID=${mid}` : '',
   ].filter(Boolean).join('; ');
   return {
     mid,
@@ -43,7 +53,7 @@ export function loadBiliAccountReadOnly(home = os.homedir()) {
     ownerMid,
     ownerName,
     csrf: String(cred.bili_jct || '').trim(),
-    hasCredentials: Boolean(cred.sessdata && cred.bili_jct && cred.buvid3),
+    hasCredentials: Boolean(cred.sessdata && cred.bili_jct),
     headers: {
       'user-agent': UA,
       referer: 'https://www.bilibili.com/',
@@ -70,7 +80,8 @@ function mapVideoCard(v) {
   };
 }
 
-export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, home = os.homedir(), lookupImpl } = {}) {
+export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, home = os.homedir(), dataDir = '', lookupImpl } = {}) {
+  const readAcc = () => loadBiliAccountReadOnly(home, dataDir);
   function resolveBiliHeaders(allowAuthenticated = true) {
     if (!allowAuthenticated) {
       return {
@@ -80,11 +91,11 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
         cookie: 'buvid3=xiaojing-readonly-guest',
       };
     }
-    return loadBiliAccountReadOnly(home).headers;
+    return readAcc().headers;
   }
 
   function status() {
-    const acc = loadBiliAccountReadOnly(home);
+    const acc = readAcc();
     return {
       readOnly: false,
       dmOwnerOnly: Boolean(acc.ownerMid),
@@ -275,7 +286,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
   }
 
   async function fetchMyDynamics() {
-    const acc = loadBiliAccountReadOnly(home);
+    const acc = readAcc();
     if (!acc.mid || !acc.hasCredentials) {
       return { ok: false, items: [], error: '未检测到本地只读 B 站凭据或 mid（不影响热门榜与视频详情）' };
     }
@@ -303,7 +314,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
 
   // 严格仅允许向 bili.config.json 中唯一绑定的 owner.mid 发送 B 站私信，绝不发给陌生人，绝不评论/点赞/发动态
   async function sendOwnerDm(text, { protectedIds = [], protectedNames = [], correlationId = '' } = {}) {
-    const acc = loadBiliAccountReadOnly(home);
+    const acc = readAcc();
     if (!acc.hasCredentials || !acc.csrf || !acc.mid) {
       throw new Error('缺少本地 B 站登录凭据或 self.mid，无法发送 B 站私信');
     }
@@ -361,7 +372,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
   }
 
   async function fetchOwnerDmHistory({ size = 10 } = {}) {
-    const acc = loadBiliAccountReadOnly(home);
+    const acc = readAcc();
     if (!acc.hasCredentials || !acc.mid) {
       return { ok: false, messages: [], error: '未检测到本地只读 B 站凭据或 self.mid' };
     }
@@ -428,5 +439,270 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     return { ok: true, selfMid: acc.mid, ownerMid: acc.ownerMid, messages };
   }
 
-  return { status, fetchPopular, searchVideos, fetchVideoDetail, fetchVideoRichContext, fetchMyDynamics, fetchOwnerDmHistory, sendOwnerDm };
+  function resolveBiliStorageDir() {
+    const dir = dataDir ? path.join(dataDir, 'bili') : path.join(home, '.dsh', 'surfcore', 'bili');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function getAccountConfig() {
+    const acc = readAcc();
+    const dir = dataDir ? path.join(dataDir, 'bili') : path.join(home, '.dsh', 'surfcore');
+    const credPath = dataDir ? path.join(dir, 'credentials.json') : path.join(dir, 'bili', 'credentials.json');
+    const cred = readJsonSafe(credPath);
+    return {
+      hasCredentials: acc.hasCredentials,
+      selfMid: acc.mid,
+      selfName: acc.name || '小鲸',
+      ownerMid: acc.ownerMid,
+      ownerName: acc.ownerName || '老爹',
+      savedAt: String(cred?.savedAt || ''),
+    };
+  }
+
+  function saveAccountConfig({ ownerMid, ownerName, selfMid, selfName } = {}) {
+    const cleanUid = (v, label) => {
+      const s = String(v ?? '').trim();
+      if (!s) return '';
+      if (!/^\d{4,20}$/.test(s)) throw new Error(`${label} 必须为 4~20 位纯数字 UID`);
+      return s;
+    };
+    const dir = resolveBiliStorageDir();
+    const cfgPath = path.join(dir, 'bili.config.json');
+    const cur = readJsonSafe(cfgPath);
+    const nextOwnerMid = ownerMid !== undefined ? cleanUid(ownerMid, '主人收信 UID') : String(cur?.owner?.mid || '').trim();
+    const nextSelfMid = selfMid !== undefined ? cleanUid(selfMid, '小鲸账号 UID') : String(cur?.self?.mid || '').trim();
+    const next = {
+      ...cur,
+      owner: {
+        ...(cur.owner || {}),
+        mid: nextOwnerMid,
+        name: ownerName !== undefined ? String(ownerName || '').trim().slice(0, 24) : String(cur?.owner?.name || '老爹'),
+      },
+      self: {
+        ...(cur.self || {}),
+        mid: nextSelfMid,
+        name: selfName !== undefined ? String(selfName || '').trim().slice(0, 24) : String(cur?.self?.name || '小鲸'),
+      },
+    };
+    atomicWriteFile(cfgPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    traceHub?.record({ channel: 'system', stage: 'info', summary: `已更新 B 站账号配置（小鲸 UID=${nextSelfMid || '未填'} · 主人 UID=${nextOwnerMid || '未填'}）` });
+    return getAccountConfig();
+  }
+
+  function clearCredentials() {
+    const dir = resolveBiliStorageDir();
+    const credPath = path.join(dir, 'credentials.json');
+    try { fs.rmSync(credPath, { force: true }); } catch {}
+    traceHub?.record({ channel: 'system', stage: 'info', summary: '已清除本机 B 站登录凭据' });
+    return getAccountConfig();
+  }
+
+  async function renderQrPngDataUrl(qrUrl) {
+    const providers = [
+      `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(qrUrl)}`,
+      `https://quickchart.io/qr?size=240&margin=2&text=${encodeURIComponent(qrUrl)}`,
+    ];
+    for (const u of providers) {
+      try {
+        const r = await fetchImpl(u, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(6000) });
+        if (!r.ok) continue;
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length > 100) return `data:image/png;base64,${buf.toString('base64')}`;
+      } catch {}
+    }
+    return '';
+  }
+
+  const qrSessions = new Map();
+
+  function parseCookiePairs(rawList = [], urlStr = '') {
+    const ck = {};
+    const put = (k, v) => {
+      const nk = String(k || '').trim().toLowerCase();
+      const nv = String(v || '').trim();
+      if (nk && nv && !ck[nk]) ck[nk] = nv;
+    };
+    for (const raw of rawList) {
+      const kv = String(raw || '').split(';')[0];
+      const eq = kv.indexOf('=');
+      if (eq > 0) put(kv.slice(0, eq), kv.slice(eq + 1));
+    }
+    if (urlStr) {
+      const qIdx = urlStr.indexOf('?');
+      if (qIdx >= 0) {
+        for (const part of urlStr.slice(qIdx + 1).split('&')) {
+          const eq = part.indexOf('=');
+          if (eq > 0) put(part.slice(0, eq), part.slice(eq + 1));
+        }
+      }
+      try {
+        const u = new URL(urlStr);
+        for (const [k, v] of u.searchParams.entries()) put(k, v);
+      } catch {}
+    }
+    return ck;
+  }
+
+  function extractResponseSetCookies(resp) {
+    const rawList = typeof resp?.headers?.getSetCookie === 'function' ? resp.headers.getSetCookie() : [];
+    if (rawList.length) return rawList;
+    const h = resp?.headers?.get?.('set-cookie');
+    return h ? String(h).split(/,\s*(?=[^;,\s]+=)/) : [];
+  }
+
+  async function fetchFreshBuvid() {
+    try {
+      const r = await fetchImpl('https://api.bilibili.com/x/frontend/finger/spi', {
+        headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/' },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (r.ok) {
+        const j = await r.json();
+        return { buvid3: String(j?.data?.b_3 || '').trim(), buvid4: String(j?.data?.b_4 || '').trim() };
+      }
+    } catch {}
+    return { buvid3: '', buvid4: '' };
+  }
+
+  async function startQrLogin() {
+    const { buvid3, buvid4 } = await fetchFreshBuvid();
+    const seedCookies = [
+      buvid3 ? `buvid3=${buvid3}` : '',
+      buvid4 ? `buvid4=${buvid4}` : '',
+      `b_nut=${Math.floor(Date.now() / 1000)}`,
+    ].filter(Boolean).join('; ');
+    const res = await fetchImpl('https://passport.bilibili.com/x/passport-login/web/qrcode/generate', {
+      headers: {
+        'user-agent': UA,
+        referer: 'https://www.bilibili.com/',
+        origin: 'https://www.bilibili.com',
+        ...(seedCookies ? { cookie: seedCookies } : {}),
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`获取 B 站二维码失败 HTTP ${res.status}`);
+    const genSetCookies = extractResponseSetCookies(res);
+    const j = await res.json();
+    if (j?.code !== 0 || !j?.data?.url || !j?.data?.qrcode_key) {
+      throw new Error(`获取 B 站二维码失败：${j?.message || j?.code || '未知'}`);
+    }
+    const qrUrl = String(j.data.url);
+    const qrcodeKey = String(j.data.qrcode_key);
+    const mergedCk = parseCookiePairs([...(seedCookies ? seedCookies.split(/;\s*/) : []), ...genSetCookies]);
+    const sessionCookie = Object.entries(mergedCk).map(([k, v]) => `${k}=${v}`).join('; ');
+    qrSessions.set(qrcodeKey, { cookie: sessionCookie, buvid3, createdAt: Date.now() });
+    if (qrSessions.size > 16) {
+      const oldest = [...qrSessions.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
+      if (oldest) qrSessions.delete(oldest[0]);
+    }
+    const qrImageDataUrl = await renderQrPngDataUrl(qrUrl);
+    return { ok: true, qrcodeKey, qrUrl, qrImageDataUrl, expiresInSec: 180 };
+  }
+
+  async function pollQrLogin(qrcodeKey) {
+    const key = String(qrcodeKey || '').trim();
+    if (!key) throw new Error('缺少 qrcodeKey');
+    const sess = qrSessions.get(key) || {};
+    const res = await fetchImpl(`https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(key)}`, {
+      headers: {
+        'user-agent': UA,
+        referer: 'https://www.bilibili.com/',
+        origin: 'https://www.bilibili.com',
+        ...(sess.cookie ? { cookie: sess.cookie } : {}),
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`轮询扫码状态失败 HTTP ${res.status}`);
+    const j = await res.json();
+    const innerCode = j?.data && j.data.code !== undefined ? Number(j.data.code) : NaN;
+    const outerCode = j?.code !== undefined ? Number(j.code) : NaN;
+    const code = Number.isFinite(innerCode) ? innerCode : outerCode;
+    if (code === 86101) return { ok: true, state: 'waiting', message: '等待手机 B 站扫码…' };
+    if (code === 86090) return { ok: true, state: 'scanned', message: '已扫码，请在手机上点击确认登录…' };
+    if (code === 86038) {
+      qrSessions.delete(key);
+      return { ok: true, state: 'expired', message: '二维码已过期，请点击刷新二维码' };
+    }
+    if (code !== 0 || outerCode !== 0) {
+      const detail = `outer=${outerCode} inner=${innerCode} msg=${String(j?.data?.message || j?.message || '未知')}`;
+      traceHub?.record({ channel: 'system', stage: 'warn', level: 'warn', summary: `B 站扫码轮询异常：${detail}` });
+      return { ok: false, state: 'error', error: `B 站风控或状态异常（${detail}），请重试或用下方粘贴 Cookie 导入`, message: `异常：${detail}` };
+    }
+
+    const crossUrl = String(j?.data?.url || '');
+    const ck = parseCookiePairs(extractResponseSetCookies(res), crossUrl);
+    if ((!ck.sessdata || !ck.bili_jct) && /^https:\/\//i.test(crossUrl)) {
+      try {
+        const r2 = await fetchImpl(crossUrl, { headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/' }, redirect: 'manual', signal: AbortSignal.timeout(6000) });
+        const ck2 = parseCookiePairs(extractResponseSetCookies(r2), '');
+        for (const [k, v] of Object.entries(ck2)) { if (!ck[k]) ck[k] = v; }
+      } catch {}
+    }
+    if (!ck.sessdata || !ck.bili_jct) {
+      const foundKeys = Object.keys(ck).join(',') || 'none';
+      traceHub?.record({ channel: 'system', stage: 'warn', level: 'warn', summary: `B 站扫码已确认但未提取到完整凭据（keys=${foundKeys}）` });
+      throw new Error(`扫码确认成功但未取到有效凭据（已提取字段：${foundKeys}）`);
+    }
+    let buvid3 = ck.buvid3 || sess.buvid3 || '';
+    if (!buvid3) {
+      buvid3 = (await fetchFreshBuvid()).buvid3;
+    }
+    qrSessions.delete(key);
+    const dir = resolveBiliStorageDir();
+    const credObj = {
+      sessdata: ck.sessdata,
+      bili_jct: ck.bili_jct,
+      buvid3: buvid3 || 'xiaojing-local-buvid3',
+      dedeUserId: String(ck.dedeuserid || ''),
+      savedAt: new Date().toISOString(),
+    };
+    atomicWriteFile(path.join(dir, 'credentials.json'), `${JSON.stringify(credObj, null, 2)}\n`, { mode: 0o600 });
+    const account = saveAccountConfig({ ...(credObj.dedeUserId ? { selfMid: credObj.dedeUserId } : {}) });
+    traceHub?.record({ channel: 'system', stage: 'info', summary: `B 站扫码登录成功（小鲸 UID=${account.selfMid || 'ok'}）` });
+    return { ok: true, state: 'confirmed', message: '登录成功！凭据已自动生效，无需重启服务。', account };
+  }
+
+  async function importCookieString(rawCookie) {
+    const raw = String(rawCookie || '').trim().replace(/^cookie\s*:\s*/i, '');
+    if (!raw) throw new Error('请粘贴浏览器里的 B 站 Cookie 字符串');
+    const ck = parseCookiePairs(raw.split(/;\s*/));
+    if (!ck.sessdata || !ck.bili_jct) {
+      throw new Error('未在粘贴内容中找到 SESSDATA 和 bili_jct（请从已登录小鲸账号的 bilibili.com 复制完整 Cookie）');
+    }
+    const buvid3 = ck.buvid3 || (await fetchFreshBuvid()).buvid3 || 'xiaojing-local-buvid3';
+    let selfMid = String(ck.dedeuserid || '').trim();
+    let selfName = '';
+    try {
+      const navRes = await fetchImpl('https://api.bilibili.com/x/web-interface/nav', {
+        headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/', cookie: `SESSDATA=${ck.sessdata}; bili_jct=${ck.bili_jct}; buvid3=${buvid3}` },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (navRes.ok) {
+        const nav = await navRes.json();
+        if (nav?.code === 0 && nav?.data?.isLogin) {
+          if (nav.data.mid) selfMid = String(nav.data.mid);
+          if (nav.data.uname) selfName = String(nav.data.uname);
+        }
+      }
+    } catch {}
+    const dir = resolveBiliStorageDir();
+    const credObj = {
+      sessdata: ck.sessdata,
+      bili_jct: ck.bili_jct,
+      buvid3,
+      dedeUserId: selfMid,
+      savedAt: new Date().toISOString(),
+    };
+    atomicWriteFile(path.join(dir, 'credentials.json'), `${JSON.stringify(credObj, null, 2)}\n`, { mode: 0o600 });
+    const account = saveAccountConfig({ ...(selfMid ? { selfMid } : {}), ...(selfName ? { selfName } : {}) });
+    traceHub?.record({ channel: 'system', stage: 'info', summary: `已通过 Cookie 导入 B 站登录凭据（UID=${account.selfMid || 'ok'}）` });
+    return { ok: true, account };
+  }
+
+  return {
+    status, fetchPopular, searchVideos, fetchVideoDetail, fetchVideoRichContext, fetchMyDynamics,
+    fetchOwnerDmHistory, sendOwnerDm,
+    getAccountConfig, saveAccountConfig, clearCredentials, startQrLogin, pollQrLogin, importCookieString,
+  };
 }

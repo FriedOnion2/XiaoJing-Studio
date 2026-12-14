@@ -403,6 +403,7 @@ export function createMemoryLifecycle({
         };
       };
 
+      let graphLlmIndexed = 0;
       const releaseLocal8097 = await ensureOnDemandLocal8097();
       try {
         for (const group of byScope.values()) {
@@ -452,6 +453,19 @@ export function createMemoryLifecycle({
           }
           promoted += group.length;
         }
+        // 若配置显式开启 graphLlmUpgrade 且本轮已拉起 8097 记忆整理模型，顺手做小批量 OpenIE 图谱关系升级
+        const allowLlmGraph = Boolean(cfg.memory?.graphLlmUpgrade);
+        if (useLlm && allowLlmGraph && llmEngine && byScope.size > 0 && typeof memoryEngine.backfillGraph === 'function') {
+          try {
+            const llmGraphRes = await memoryEngine.backfillGraph({
+              limit: 6,
+              useLlm: true,
+              llmEngine,
+              rebuildSynonyms: false,
+            });
+            graphLlmIndexed = llmGraphRes?.indexed || 0;
+          } catch {}
+        }
       } finally {
         await releaseLocal8097();
         const latest = loadStaging();
@@ -464,10 +478,18 @@ export function createMemoryLifecycle({
 
       const finalSnapshot = loadStaging();
       const vecRes = await memoryEngine.backfillVectors(backfillLimit).catch(() => ({ ok: false, updated: 0 }));
+      const metaRes = typeof memoryEngine.runMetabolism === 'function'
+        ? (() => { try { return memoryEngine.runMetabolism({ dedupLimit: 20, archiveLimit: 20 }); } catch { return null; } })()
+        : null;
+      const graphRes = typeof memoryEngine.backfillGraph === 'function'
+        ? await memoryEngine.backfillGraph({ limit: 16, useLlm: false, rebuildSynonyms: true, embedLimit: 24 }).catch(() => ({ ok: false, indexed: 0, synonymEdges: 0 }))
+        : { ok: false, indexed: 0, synonymEdges: 0 };
+      const dedupCnt = metaRes?.dedup?.supersededCount || 0;
+      const archCnt = metaRes?.archive?.archivedCount || 0;
       traceHub?.record({
         channel: 'system',
         stage: 'info',
-        summary: `睡眠期记忆整合完成：转正 ${promoted} 条、过期淘汰 ${expired} 条、补算向量 ${vecRes.updated || 0} 条`,
+        summary: `睡眠期记忆整合完成：转正 ${promoted} 条、过期淘汰 ${expired} 条、补算向量 ${vecRes.updated || 0} 条、图谱补建 ${(graphRes.indexed || 0) + graphLlmIndexed} 条（同义边 ${graphRes.synonymEdges || 0}）、去重 ${dedupCnt} / 冷归档 ${archCnt}`,
       });
       return {
         ok: true,
@@ -475,6 +497,10 @@ export function createMemoryLifecycle({
         expired,
         remaining: finalSnapshot.items.length,
         vectorsUpdated: vecRes.updated || 0,
+        graphIndexed: (graphRes.indexed || 0) + graphLlmIndexed,
+        graphSynonymEdges: graphRes.synonymEdges || 0,
+        dedupSuperseded: dedupCnt,
+        autoArchived: archCnt,
         at: finalSnapshot.lastConsolidatedAt,
       };
     };

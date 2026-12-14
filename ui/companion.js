@@ -31,6 +31,22 @@
     if (badge) badge.textContent = inferMoodBadge(e.detail?.text || '');
   });
 
+  // ── 0. 伴侣浮窗 & 一起看状态同步 ──
+  let watchTogetherActive = false;
+  async function syncWatchButton() {
+    const btn = $('btnWatchTogether');
+    if (!btn) return;
+    try {
+      const d = await api('/api/watch-together/status');
+      watchTogetherActive = Boolean(d?.status?.active);
+      btn.textContent = watchTogetherActive ? `⏹ 陪看中(${d.status.modeLabel || '开'})` : '🎬 陪我看';
+      btn.classList.toggle('btn-primary', watchTogetherActive);
+      btn.classList.toggle('btn-ghost', !watchTogetherActive);
+    } catch {}
+  }
+  window.addEventListener('xj:watch-state', () => { void syncWatchButton(); });
+  setTimeout(() => { void syncWatchButton(); }, 500);
+
   // ── 1. 语音输入 + 打断 ──
   let recognition = null;
   let recognizing = false;
@@ -137,6 +153,96 @@
     } catch {}
   }
 
+  // ── 4. B 站账号 UID 配置与扫码登录 ──
+  let biliQrTimer = null;
+  let biliQrEpoch = 0;
+  function stopBiliQrPoll() {
+    biliQrEpoch += 1;
+    if (biliQrTimer) { clearTimeout(biliQrTimer); biliQrTimer = null; }
+  }
+  function renderBiliAccount(acc) {
+    if (!acc) return;
+    const pill = $('biliAccStatusPill');
+    if (pill) {
+      pill.textContent = acc.hasCredentials ? '已登录（可发私信）' : '未登录（需扫码）';
+      pill.className = `pill ${acc.hasCredentials ? 'pill-ok' : 'pill-warn'}`;
+    }
+    if ($('biliOwnerMidInput') && document.activeElement !== $('biliOwnerMidInput')) $('biliOwnerMidInput').value = acc.ownerMid || '';
+    if ($('biliOwnerNameInput') && document.activeElement !== $('biliOwnerNameInput')) $('biliOwnerNameInput').value = acc.ownerName || '';
+    if ($('biliSelfMidInput') && document.activeElement !== $('biliSelfMidInput')) $('biliSelfMidInput').value = acc.selfMid || '';
+    if ($('biliSelfNameInput') && document.activeElement !== $('biliSelfNameInput')) $('biliSelfNameInput').value = acc.selfName || '';
+    if ($('biliAccMeta')) {
+      const t = acc.savedAt ? `上次扫码更新：${new Date(acc.savedAt).toLocaleString('zh-CN', { hour12: false })}` : '尚未扫码登录';
+      $('biliAccMeta').textContent = `${t} · 修改 UID 或重新扫码后立即生效`;
+    }
+  }
+  async function refreshBiliAccount() {
+    if (!$('biliAccStatusPill')) return;
+    try {
+      const d = await api('/api/bili/account');
+      renderBiliAccount(d.account);
+    } catch {}
+  }
+  setTimeout(() => { void refreshBiliAccount(); }, 500);
+  async function startBiliQrFlow() {
+    stopBiliQrPoll();
+    const myEpoch = biliQrEpoch;
+    const statusEl = $('biliQrStatus');
+    const imgEl = $('biliQrImg');
+    const btn = $('btnBiliStartQr');
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = '正在向 B 站申请新二维码…';
+    try {
+      const d = await api('/api/bili/qr/start', { method: 'POST', body: {} });
+      if (myEpoch !== biliQrEpoch) return;
+      if (imgEl && d.qrImageDataUrl) {
+        imgEl.src = d.qrImageDataUrl;
+        imgEl.classList.remove('hidden');
+      }
+      if (statusEl) statusEl.textContent = d.qrImageDataUrl ? '请用手机 B 站扫码登录小鲸账号（3 分钟有效）' : `二维码图片拉取失败，可手动访问：${d.qrUrl}`;
+      const key = d.qrcodeKey;
+      let ticks = 0;
+      const pollOnce = async () => {
+        if (myEpoch !== biliQrEpoch) return;
+        ticks += 1;
+        if (ticks > 95) {
+          stopBiliQrPoll();
+          if (statusEl) statusEl.textContent = '二维码已超时，请点「生成 / 刷新扫码二维码」重刷';
+          return;
+        }
+        try {
+          const p = await api(`/api/bili/qr/poll?key=${encodeURIComponent(key)}`);
+          if (myEpoch !== biliQrEpoch) return;
+          if (statusEl && p.message) statusEl.textContent = p.message;
+          if (p.state === 'confirmed') {
+            stopBiliQrPoll();
+            if (imgEl) imgEl.classList.add('hidden');
+            renderBiliAccount(p.account);
+            toast('B 站扫码登录成功，凭据已即时生效！');
+            return;
+          }
+          if (p.state === 'expired' || p.state === 'error') {
+            stopBiliQrPoll();
+            return;
+          }
+        } catch (err) {
+          if (myEpoch !== biliQrEpoch) return;
+          if (statusEl) statusEl.textContent = `扫码轮询报错：${err.message}（可点上方重新生成二维码）`;
+          toast(`B 站扫码失败：${err.message}`, true);
+          stopBiliQrPoll();
+          return;
+        }
+        biliQrTimer = setTimeout(pollOnce, 2000);
+      };
+      biliQrTimer = setTimeout(pollOnce, 2000);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `生成二维码失败：${err.message}`;
+      toast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   document.addEventListener('change', async (e) => {
     const t = e.target;
     if (t?.id === 'memTimelineTrust') void refreshMemoryTimeline();
@@ -162,14 +268,67 @@
     const t = e.target;
     if (!(t instanceof HTMLElement)) return;
     if (t.id === 'btnVoiceInput') { toggleVoiceInput(); return; }
-    if (t.id === 'btnMiniMode') {
-      const on = document.body.classList.toggle('mini-mode');
-      if (on && $('chkChatScreen')) $('chkChatScreen').checked = false;
-      t.textContent = on ? '🖥️ 退出迷你' : '🧸 迷你模式';
+    if (t.closest('#btnOverlayToggle')) {
+      if (window.chrome?.webview?.postMessage) {
+        window.chrome.webview.postMessage('overlay-toggle');
+      } else {
+        window.open('/overlay.html', 'xiaojing_overlay', 'width=410,height=540,resizable=yes');
+      }
+      return;
+    }
+    if (t.id === 'btnWatchTogether') {
+      try {
+        if (watchTogetherActive) {
+          await api('/api/watch-together/stop', { method: 'POST', body: {} });
+          toast('已关闭「一起看 / 陪玩」陪伴模式');
+        } else {
+          await api('/api/watch-together/start', { method: 'POST', body: { mode: 'watch' } });
+          toast('已开启「一起看」陪伴模式（可点「🪟 伴侣浮窗」置顶半透明陪聊）');
+        }
+        await syncWatchButton();
+      } catch (err) { toast(err.message, true); }
       return;
     }
     if (t.id === 'btnRefreshTimeline' || t.closest('[data-tab="memory"]')) { setTimeout(() => { void refreshMemoryTimeline(); }, 120); }
-    if (t.closest('[data-tab="channels"]')) { setTimeout(() => { void refreshStickers(); void refreshReminders(); }, 120); }
+    if (t.closest('[data-tab="channels"]')) { setTimeout(() => { void refreshStickers(); void refreshReminders(); void refreshBiliAccount(); }, 120); }
+    if (t.id === 'btnBiliSaveAccount') {
+      try {
+        const d = await api('/api/bili/account', {
+          method: 'POST',
+          body: {
+            ownerMid: $('biliOwnerMidInput')?.value?.trim() ?? '',
+            ownerName: $('biliOwnerNameInput')?.value?.trim() ?? '',
+            selfMid: $('biliSelfMidInput')?.value?.trim() ?? '',
+            selfName: $('biliSelfNameInput')?.value?.trim() ?? '',
+          },
+        });
+        renderBiliAccount(d.account);
+        toast('B 站 UID 配置已保存并立即生效');
+      } catch (err) { toast(err.message, true); }
+      return;
+    }
+    if (t.id === 'btnBiliStartQr') { void startBiliQrFlow(); return; }
+    if (t.id === 'btnBiliImportCookie') {
+      const raw = $('biliCookieImportInput')?.value?.trim() || '';
+      if (!raw) { toast('请先粘贴包含 SESSDATA 和 bili_jct 的 Cookie 字符串', true); return; }
+      try {
+        const d = await api('/api/bili/account/cookie', { method: 'POST', body: { cookie: raw } });
+        if ($('biliCookieImportInput')) $('biliCookieImportInput').value = '';
+        renderBiliAccount(d.account);
+        toast('B 站 Cookie 导入成功，已立即生效！');
+      } catch (err) { toast(err.message, true); }
+      return;
+    }
+    if (t.id === 'btnBiliLogout') {
+      try {
+        stopBiliQrPoll();
+        const d = await api('/api/bili/account/logout', { method: 'POST', body: {} });
+        renderBiliAccount(d.account);
+        $('biliQrImg')?.classList.add('hidden');
+        toast('已清除 B 站登录凭据');
+      } catch (err) { toast(err.message, true); }
+      return;
+    }
     if (t.id === 'btnUploadSticker') { $('stickerFileInput')?.click(); return; }
     if (t.id === 'btnAddReminder') {
       const rawText = $('reminderQuickInput')?.value?.trim() || '';

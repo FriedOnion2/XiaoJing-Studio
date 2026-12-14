@@ -13,6 +13,9 @@ import { createPersonaEngine } from '../../src/persona.mjs';
 import { resolveRoleTarget } from '../../src/capability-router.mjs';
 import { resetCapabilityConfig } from '../../src/capability-import.mjs';
 import { createXiaoJingApp } from '../../src/server.mjs';
+import { createWatchTogetherService } from '../../src/watch-together.mjs';
+import { createSystemAudioService } from '../../src/system-audio.mjs';
+import { createBiliExplorer } from '../../src/bili-explore.mjs';
 
 function makeTmp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -142,6 +145,120 @@ export async function registerCompanionAuditTests(test) {
 
       const purgeNoOp = mem.purgeMismatchedVectors({});
       assert.equal(purgeNoOp.ok, true);
+
+      // Watch-Together: 静态帧跳过 + 隐私窗口避让 + 阅后即焚
+      let visionCalls = 0;
+      const tmpShot = path.join(tmp, '_private-screen', 'wt-test.png');
+      fs.mkdirSync(path.dirname(tmpShot), { recursive: true });
+      let frameSeq = 0;
+      const frames = [
+        { windowTitle: 'Bilibili - 番剧', fingerprint: new Array(96).fill(100) },
+        { windowTitle: 'Bilibili - 番剧', fingerprint: new Array(96).fill(102) },
+        { windowTitle: '1Password - 密码库', fingerprint: new Array(96).fill(240) },
+      ];
+      const wt = createWatchTogetherService({
+        configStore: cfg,
+        personaEngine: persona,
+        screenWatcher: {
+          captureFrameWithMeta: async () => {
+            fs.writeFileSync(tmpShot, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+            const cur = frames[frameSeq++] || frames[0];
+            return { filePath: tmpShot, ...cur };
+          },
+        },
+        visionEngine: { describeImages: async () => { visionCalls += 1; return { ok: true, description: '番剧高能打戏' }; } },
+        llmEngine: { chat: async () => ({ text: '哇这段打戏好帅！', model: 'mock' }) },
+      });
+      wt.start({ mode: 'watch', intervalSec: 60, cooldownSec: 45 });
+      const r1 = await wt.runOneTick({ nowMs: 1_000_000 });
+      assert.equal(r1.ok, true);
+      assert.equal(visionCalls, 1);
+      assert.equal(fs.existsSync(tmpShot), false, '陪伴截屏必须阅后即焚');
+      const r2 = await wt.runOneTick({ nowMs: 1_060_000 });
+      assert.equal(r2.skipped, 'static_frame', '无明显变化帧必须跳过识图');
+      const r3 = await wt.runOneTick({ nowMs: 1_120_000 });
+      assert.equal(r3.skipped, 'privacy_or_self', '密码管理器窗口必须自动避让');
+      assert.equal(visionCalls, 1);
+      wt.stop();
+
+      // Watch-Together 2.0: 指定窗口锁定 + 系统音频台词融合 + 表情包提取
+      const sysAud = createSystemAudioService({
+        fetchImpl: async (u) => {
+          const s = String(u);
+          if (s.endsWith('/health')) return new Response(JSON.stringify({ ok: true, ready: true, model: 'SenseVoiceSmall', loopbackAvailable: true }), { status: 200 });
+          if (s.includes('capture-transcribe')) return new Response(JSON.stringify({ ok: true, silent: false, text: '前方高能小心Boss大招', elapsedMs: 120 }), { status: 200 });
+          return new Response('{}', { status: 404 });
+        },
+      });
+      const cap = await sysAud.captureAndTranscribeOnce(4);
+      assert.equal(cap.ok, true);
+      assert.ok(sysAud.getRecentTranscript(60_000).includes('Boss大招'));
+      let seenPrompt = '';
+      const wt2 = createWatchTogetherService({
+        configStore: cfg,
+        personaEngine: persona,
+        systemAudio: sysAud,
+        screenWatcher: {
+          captureFrameWithMeta: async () => {
+            fs.writeFileSync(tmpShot, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+            return { filePath: tmpShot, windowTitle: 'Visual Studio Code', fingerprint: new Array(96).fill(180) };
+          },
+        },
+        visionEngine: { describeImages: async () => ({ ok: true, description: '游戏Boss开大' }) },
+        llmEngine: {
+          chat: async ({ system }) => {
+            seenPrompt = system;
+            return { text: '快闪避呀！ [[STICKER: 震惊]]', model: 'mock' };
+          },
+        },
+      });
+      wt2.start({ mode: 'game', targetWindow: '原神', withAudio: true });
+      const mismatch = await wt2.runOneTick({ nowMs: 2_000_000 });
+      assert.equal(mismatch.skipped, 'target_mismatch', '切到非锁定窗口必须跳过');
+      wt2.start({ mode: 'game', targetWindow: 'Visual Studio', withAudio: true });
+      const matched = await wt2.runOneTick({ nowMs: 2_100_000 });
+      assert.equal(matched.ok, true);
+      assert.equal(matched.hasAudioContext, true);
+      assert.ok(seenPrompt.includes('Boss大招'), '系统音频转写台词必须注入陪伴上下文');
+      assert.ok(!matched.text.includes('[[STICKER'), '表情包指令必须被剥离');
+      wt2.stop();
+      sysAud.shutdown();
+
+      // B站账号 UID 可自由编辑 + 扫码登录轮询落盘 + 不泄露凭据 + 清除凭据
+      const bili = createBiliExplorer(null, {
+        dataDir: tmp,
+        fetchImpl: async (u) => {
+          const s = String(u);
+          if (s.includes('/qrcode/generate')) {
+            return new Response(JSON.stringify({ code: 0, data: { url: 'https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=k1', qrcode_key: 'k1' } }), { status: 200 });
+          }
+          if (s.includes('qrserver.com')) {
+            return new Response(Buffer.alloc(160, 1), { status: 200, headers: { 'content-type': 'image/png' } });
+          }
+          if (s.includes('/qrcode/poll')) {
+            return new Response(JSON.stringify({ code: 0, data: { code: 0, url: 'https://passport.biligame.com/x?SESSDATA=s123&bili_jct=csrf456&DedeUserID=998877' } }), { status: 200 });
+          }
+          if (s.includes('/finger/spi')) {
+            return new Response(JSON.stringify({ code: 0, data: { b_3: 'buvid-test-3' } }), { status: 200 });
+          }
+          return new Response('{}', { status: 200 });
+        },
+      });
+      assert.throws(() => bili.saveAccountConfig({ ownerMid: 'not-a-uid' }), /纯数字 UID/);
+      const savedAcc = bili.saveAccountConfig({ ownerMid: '3747574611709747', ownerName: '老爹' });
+      assert.equal(savedAcc.ownerMid, '3747574611709747');
+      assert.equal(savedAcc.hasCredentials, false);
+      const qr = await bili.startQrLogin();
+      assert.equal(qr.ok, true);
+      assert.ok(qr.qrImageDataUrl.startsWith('data:image/png;base64,'));
+      const polled = await bili.pollQrLogin(qr.qrcodeKey);
+      assert.equal(polled.state, 'confirmed');
+      assert.equal(polled.account.hasCredentials, true);
+      assert.equal(polled.account.selfMid, '998877');
+      assert.equal(polled.account.ownerMid, '3747574611709747');
+      assert.equal(polled.account.sessdata, undefined, '绝不向前端回显 SESSDATA 明文');
+      const cleared = bili.clearCredentials();
+      assert.equal(cleared.hasCredentials, false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

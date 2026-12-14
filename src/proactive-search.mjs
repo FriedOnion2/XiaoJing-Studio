@@ -9,9 +9,9 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
 import { searchPublicImages } from './outbound-image.mjs';
 
-const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
-const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
-const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_IMAGE|STICKER)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
+const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SEND_IMAGE|STICKER)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
 
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
@@ -53,11 +53,17 @@ export function parseProactiveDirectives(text, maxCount = 2) {
   for (const m of src.matchAll(DIRECTIVE_GLOBAL_RE)) {
     const kindRaw = m[1].toUpperCase();
     const rawPayload = String(m[2] || '').trim();
-    const payload = kindRaw === 'MCP' ? rawPayload.slice(0, 600) : rawPayload.slice(0, 140);
+    const payload = kindRaw === 'MCP' ? rawPayload.slice(0, 600) : (kindRaw === 'SEND_QQ_GROUP' ? rawPayload.slice(0, 420) : rawPayload.slice(0, 140));
     if (!payload) continue;
     let item;
     if (kindRaw === 'BILI') item = { kind: 'bili_search', keyword: payload };
-    else if (kindRaw === 'WATCH_BILI') {
+    else if (kindRaw === 'SEND_QQ_GROUP') {
+      const gm = /^(\d{5,15})\s*[|｜:：]\s*([\s\S]+)$/.exec(payload);
+      const groupId = gm ? gm[1].trim() : '';
+      const text = (gm ? gm[2] : payload).trim();
+      if (!text) continue;
+      item = { kind: 'send_qq_group', groupId, text };
+    } else if (kindRaw === 'WATCH_BILI') {
       const bv = /(BV[0-9A-Za-z]{10})/.exec(payload);
       if (!bv) continue;
       item = { kind: 'bili_video', bvid: bv[1] };
@@ -130,6 +136,8 @@ export async function executeProactiveLookup({
   allowArchive = false,
   allowBrowser = false,
   allowMcp = true,
+  allowGroupSend = false,
+  sendGroupMessage = null,
   queryText = '',
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
@@ -175,6 +183,33 @@ export async function executeProactiveLookup({
     if (!allowArchive || !memoryVault || channel === 'qq_group') return { text: '', info: null };
     const { text, count } = await memoryVault.searchArchive({ query: directive.query });
     return { text, info: { engine: 'archive', count } };
+  }
+  if (directive.kind === 'send_qq_group') {
+    if (!allowGroupSend || typeof sendGroupMessage !== 'function' || channel === 'qq_group') {
+      return { text: '', info: null };
+    }
+    try {
+      const res = await sendGroupMessage({
+        groupId: directive.groupId || '',
+        text: directive.text || '',
+        correlationId,
+      });
+      if (res?.ok) {
+        return {
+          text: `【QQ 群主动发言已成功发出（群 ${res.groupId}，共 ${res.chars} 字）】发送内容：「${res.text || directive.text}」。请自然简短地回复老爹已替他在群里发出，本轮不要再重复输出 SEND_QQ_GROUP 指令。`,
+          info: { engine: 'qq_group_send', count: 1 },
+        };
+      }
+      return {
+        text: `【QQ 群主动发言未成功】原因：${res?.error || res?.reason || 'unknown'}。请如实告诉老爹未发出的具体原因，不要编造已发送。`,
+        info: { engine: 'qq_group_send_fail', count: 0 },
+      };
+    } catch (err) {
+      return {
+        text: `【QQ 群主动发言调用失败】${String(err?.message || err).slice(0, 120)}。请如实告诉老爹群通道暂时没连上或发送报错，不要编造已发送。`,
+        info: { engine: 'qq_group_send_err', count: 0 },
+      };
+    }
   }
   if (directive.kind === 'mcp_tool') {
     if (!mcpClient || !allowMcp) return { text: '', info: null };
@@ -282,6 +317,9 @@ function directiveKey(d) {
   if (d.kind === 'find_source') {
     return `${d.kind}:${d.box2d ? d.box2d.join(',') : 'full'}:${String(d.watermark || '').trim().toLowerCase()}`;
   }
+  if (d.kind === 'send_qq_group') {
+    return `${d.kind}:${String(d.groupId || 'default')}:${String(d.text || '').trim()}`;
+  }
   return `${d.kind}:${String(d.query || d.keyword || d.url || '').trim().toLowerCase()}`;
 }
 
@@ -312,6 +350,9 @@ export async function runChatWithProactiveSearch({
   allowArchive = false,
   allowBrowser = false,
   allowMcp = null,
+  allowGroupSend = false,
+  sendGroupMessage = null,
+  allowedGroupIds = [],
   queryText = '',
   traceHub = null,
   channel = 'direct',
@@ -341,7 +382,8 @@ export async function runChatWithProactiveSearch({
   const mcpOwner = !isGroupCtx && (allowMcp == null ? true : Boolean(allowMcp));
   const mcpToolsText = mcpEnabled ? (mcpClient.buildMcpPromptSection?.({ isGroup: isGroupCtx, isOwner: mcpOwner }) || '') : '';
   const findSourceEnabled = Boolean(imageSourceFinder && Array.isArray(latestImages) && latestImages.length > 0);
-  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled || browserEnabled || mcpToolsText || findSourceEnabled));
+  const groupSendEnabled = Boolean(allowGroupSend && typeof sendGroupMessage === 'function' && !isGroupCtx);
+  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled || browserEnabled || mcpToolsText || findSourceEnabled || groupSendEnabled));
   const limits = resolveProactiveSearchLimits({ maxRounds, maxDirectivesPerRound, maxTotalLookups });
   const { maxRounds: roundLimit, maxDirectivesPerRound: perRoundLimit, maxTotalLookups: totalLookupLimit } = limits;
   const evidenceBlocks = [];
@@ -365,6 +407,8 @@ export async function runChatWithProactiveSearch({
       allowArchiveDirective: archiveEnabled,
       allowBrowserDirective: browserEnabled,
       allowFindSourceDirective: findSourceEnabled,
+      allowGroupSendDirective: groupSendEnabled,
+      allowedGroupIds: groupSendEnabled ? allowedGroupIds : [],
       mcpToolsText,
     });
     const canAskMore = canDirectiveProbe && roundsUsed < roundLimit && allDirectives.length < totalLookupLimit;
@@ -391,6 +435,7 @@ export async function runChatWithProactiveSearch({
     if (!browserEnabled) directives = directives.filter((d) => d.kind !== 'browser_browse');
     if (!mcpEnabled) directives = directives.filter((d) => d.kind !== 'mcp_tool');
     if (!findSourceEnabled) directives = directives.filter((d) => d.kind !== 'find_source');
+    if (!groupSendEnabled) directives = directives.filter((d) => d.kind !== 'send_qq_group');
     const remainingLookups = Math.max(0, totalLookupLimit - allDirectives.length);
     const fresh = directives.filter((d) => !seenKeys.has(directiveKey(d))).slice(0, remainingLookups);
     if (!fresh.length) {
@@ -437,6 +482,8 @@ export async function runChatWithProactiveSearch({
       allowArchive: archiveEnabled,
       allowBrowser: browserEnabled,
       allowMcp: mcpEnabled,
+      allowGroupSend: groupSendEnabled,
+      sendGroupMessage,
       queryText: queryText || userText,
       webExplorer,
       biliExplorer,

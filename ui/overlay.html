@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>小鲸伴侣浮窗 2.0</title>
+  <script>window.__XJ_TOKEN__ = "{{XJ_CONSOLE_TOKEN}}";</script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; font-family: "Microsoft YaHei UI", system-ui, sans-serif; background: rgba(11, 19, 32, 0.88); color: #e2e8f0; overflow: hidden; }
+    .wrap { display: flex; flex-direction: column; height: 100%; border: 1px solid rgba(125, 211, 252, 0.28); }
+    .bar { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: rgba(15, 23, 42, 0.94); border-bottom: 1px solid rgba(148, 163, 184, 0.18); }
+    .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .between { justify-content: space-between; }
+    .title { font-size: 13px; font-weight: 600; color: #7dd3fc; display: flex; align-items: center; gap: 6px; }
+    select, button, input[type="text"] { font: inherit; font-size: 12px; border-radius: 6px; border: 1px solid rgba(148, 163, 184, 0.28); background: rgba(30, 41, 59, 0.88); color: #e2e8f0; padding: 4px 7px; }
+    button { cursor: pointer; }
+    button.on { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    .chk { display: flex; align-items: center; gap: 3px; font-size: 11.5px; color: #cbd5e1; white-space: nowrap; cursor: pointer; }
+    .op-box input { width: 52px; accent-color: #38bdf8; }
+    .subbar { font-size: 11px; color: #94a3b8; padding: 4px 10px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid rgba(148, 163, 184, 0.12); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .subbar.ghost { background: rgba(2, 132, 199, 0.32); color: #bae6fd; }
+    .feed { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .msg { max-width: 92%; padding: 7px 10px; border-radius: 10px; font-size: 13px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+    .msg.assistant { align-self: flex-start; background: rgba(30, 41, 59, 0.86); border: 1px solid rgba(125, 211, 252, 0.22); }
+    .msg.watch { align-self: flex-start; background: rgba(14, 116, 144, 0.34); border: 1px solid rgba(56, 189, 248, 0.42); }
+    .msg.user { align-self: flex-end; background: rgba(37, 99, 235, 0.72); }
+    .msg img.stk { display: block; max-width: 116px; max-height: 116px; border-radius: 8px; margin-top: 6px; background: #fff; }
+    .meta { font-size: 10.5px; color: #94a3b8; margin-bottom: 3px; }
+    .composer { display: flex; gap: 6px; padding: 8px 10px; background: rgba(15, 23, 42, 0.94); border-top: 1px solid rgba(148, 163, 184, 0.18); align-items: center; }
+    .composer input[type="text"] { flex: 1; padding: 6px 9px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="bar">
+      <div class="row between">
+        <div class="title">🐋 小鲸陪聊 2.0 <span id="watchState" style="font-size:11px;color:#94a3b8;">未开启</span></div>
+        <div class="row">
+          <button id="btnGhost" type="button" title="Win32 鼠标穿透（游戏防误点，全局快捷键 Alt+X 切回）">👻 穿透</button>
+          <label class="chk op-box" title="窗口透明度">透<input id="rngOpacity" type="range" min="45" max="100" value="86" /></label>
+        </div>
+      </div>
+      <div class="row">
+        <select id="selMode" title="陪伴模式">
+          <option value="watch">一起看视频</option>
+          <option value="game">陪打游戏</option>
+          <option value="code">陪写代码</option>
+        </select>
+        <select id="selWindow" style="max-width:138px;" title="锁定只看指定窗口">
+          <option value="">全部窗口</option>
+        </select>
+        <button id="btnRefWin" type="button" title="刷新桌面窗口列表">↻</button>
+        <button id="btnWatchToggle" type="button">▶ 开启陪看</button>
+        <button id="btnPeek" type="button" title="立刻看一眼并搭句话">👀</button>
+      </div>
+      <div class="row">
+        <label class="chk" title="用本机语音模型听电脑声音（Silero VAD 智能切句）"><input type="checkbox" id="chkAudio" checked />🔊 听声</label>
+        <select id="selAsrEngine" title="本地语音模型">
+          <option value="funasr-nano">Fun-ASR-Nano (CPU 0显存)</option>
+          <option value="whisper-turbo">Whisper-turbo (4070 GPU)</option>
+          <option value="sensevoice">SenseVoice (CPU极速)</option>
+        </select>
+        <select id="selAudioProc" style="max-width:116px;" title="按进程收听（Process Loopback，防回声）">
+          <option value="">全部声音</option>
+        </select>
+        <label class="chk" title="小鲸搭话时自动朗读出来"><input type="checkbox" id="chkSpeak" />🗣️ 播报</label>
+      </div>
+    </div>
+    <div class="subbar" id="subbar">按 Alt+X 随时切换鼠标穿透 · 多帧连环画 + 本地耳麦同步已就绪</div>
+    <div class="feed" id="feed">
+      <div class="msg assistant"><div class="meta">小鲸</div>浮窗 2.0 就绪～选好模式和窗口点「▶ 开启陪看」，打游戏时按 <b>Alt+X</b> 开鼠标穿透就不怕误点啦。</div>
+    </div>
+    <form class="composer" id="formSend">
+      <label class="chk" title="发这条时顺便看一眼屏幕"><input type="checkbox" id="chkScr" />看屏</label>
+      <input id="inpMsg" type="text" placeholder="跟小鲸说点什么…（回车发送）" autocomplete="off" />
+      <button type="submit" id="btnSend" class="on">发送</button>
+    </form>
+  </div>
+  <script>
+    (() => {
+      const TOKEN = window.__XJ_TOKEN__ || '';
+      const $ = (id) => document.getElementById(id);
+      const feed = $('feed');
+      let watchActive = false;
+
+      async function api(url, opts = {}) {
+        const res = await fetch(url, {
+          ...opts,
+          headers: { 'content-type': 'application/json', 'x-xj-token': TOKEN, ...(opts.headers || {}) },
+          body: opts.body && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        return data;
+      }
+
+      function speakText(text, audio) {
+        try {
+          if (audio?.url) { new Audio(`${audio.url}${audio.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`).play().catch(() => {}); return; }
+          if (window.speechSynthesis && text) {
+            window.speechSynthesis.cancel();
+            const u = new SpeechSynthesisUtterance(text);
+            u.lang = 'zh-CN';
+            window.speechSynthesis.speak(u);
+          }
+        } catch {}
+      }
+
+      function pushMsg(role, text, metaText = '', sticker = null) {
+        const div = document.createElement('div');
+        div.className = `msg ${role}`;
+        if (metaText) { const m = document.createElement('div'); m.className = 'meta'; m.textContent = metaText; div.appendChild(m); }
+        const body = document.createElement('div');
+        body.textContent = text;
+        div.appendChild(body);
+        if (sticker?.url) {
+          const img = document.createElement('img');
+          img.className = 'stk';
+          img.src = `${sticker.url}${sticker.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`;
+          img.alt = sticker.name || 'sticker';
+          div.appendChild(img);
+        }
+        feed.appendChild(div);
+        while (feed.children.length > 60) feed.removeChild(feed.firstChild);
+        feed.scrollTop = feed.scrollHeight;
+        return body;
+      }
+
+      function applyWatchStatus(st) {
+        watchActive = Boolean(st?.active);
+        if (st?.mode) $('selMode').value = st.mode;
+        if (st?.asrEngine && $('selAsrEngine')) $('selAsrEngine').value = st.asrEngine;
+        if (typeof st?.withAudio === 'boolean') $('chkAudio').checked = st.withAudio;
+        if (typeof st?.speakOut === 'boolean') $('chkSpeak').checked = st.speakOut;
+        $('watchState').textContent = watchActive ? `● ${st.modeLabel || '陪看中'}${st.withAudio ? '+' + (st.asrEngine || '听声') : ''}` : '未开启';
+        $('watchState').style.color = watchActive ? '#38bdf8' : '#94a3b8';
+        $('btnWatchToggle').textContent = watchActive ? '⏹ 停止' : '▶ 开启陪看';
+        $('btnWatchToggle').classList.toggle('on', watchActive);
+      }
+
+      async function refreshWindows() {
+        try {
+          const cur = $('selWindow').value;
+          const d = await api('/api/watch-together/windows');
+          const wins = Array.isArray(d.windows) ? d.windows : [];
+          $('selWindow').innerHTML = '<option value="">全部窗口</option>' + wins.map((w) => {
+            const safe = String(w.title || '').replace(/[<>&"]/g, '');
+            return `<option value="${safe}">${safe.slice(0, 26)}</option>`;
+          }).join('');
+          if (cur) $('selWindow').value = cur;
+        } catch {}
+        try {
+          const curP = $('selAudioProc')?.value || '';
+          const p = await api('/api/watch-together/audio-processes');
+          const list = Array.isArray(p.processes) ? p.processes : [];
+          if ($('selAudioProc')) {
+            $('selAudioProc').innerHTML = '<option value="">全部声音</option>' + list.map((x) => {
+              const exe = String(x.exe || '').replace(/[<>&"]/g, '');
+              const lbl = String(x.label || exe).replace(/[<>&"]/g, '');
+              return `<option value="${exe}">${x.hasAudio ? '🔊 ' : ''}${lbl}</option>`;
+            }).join('');
+            if (curP) $('selAudioProc').value = curP;
+          }
+        } catch {}
+      }
+
+      async function syncStatus() {
+        try { const d = await api('/api/watch-together/status'); applyWatchStatus(d.status); } catch {}
+      }
+
+      $('btnRefWin').addEventListener('click', () => { void refreshWindows(); });
+      $('btnGhost').addEventListener('click', () => {
+        if (window.chrome?.webview?.postMessage) window.chrome.webview.postMessage('overlay-clickthrough:toggle');
+        else $('subbar').textContent = '鼠标穿透需在原生小鲸桌面端 (XiaoJingStudio.exe) 中使用';
+      });
+      if (window.chrome?.webview) {
+        window.chrome.webview.addEventListener('message', (ev) => {
+          if (ev.data === 'clickthrough:1') {
+            $('btnGhost').classList.add('on');
+            $('subbar').classList.add('ghost');
+            $('subbar').textContent = '👻 鼠标穿透已开启（打游戏不误点）· 按 Alt+X 切回打字';
+          } else if (ev.data === 'clickthrough:0') {
+            $('btnGhost').classList.remove('on');
+            $('subbar').classList.remove('ghost');
+            $('subbar').textContent = '已切回可交互模式 · 按 Alt+X 可随时开启鼠标穿透';
+          }
+        });
+      }
+
+      $('btnWatchToggle').addEventListener('click', async () => {
+        try {
+          const d = watchActive
+            ? await api('/api/watch-together/stop', { method: 'POST', body: {} })
+            : await api('/api/watch-together/start', {
+              method: 'POST',
+              body: {
+                mode: $('selMode').value,
+                targetWindow: $('selWindow').value,
+                withAudio: $('chkAudio').checked,
+                asrEngine: $('selAsrEngine')?.value || 'funasr-nano',
+                audioProcess: $('selAudioProc')?.value || '',
+                speakOut: $('chkSpeak').checked,
+              },
+            });
+          applyWatchStatus(d.status);
+        } catch (err) { pushMsg('assistant', `切换失败：${err.message}`, '系统'); }
+      });
+
+      $('btnPeek').addEventListener('click', async () => {
+        const btn = $('btnPeek');
+        btn.disabled = true;
+        try {
+          const d = await api('/api/watch-together/peek', { method: 'POST', body: {} });
+          if (!d.ok && d.result?.error) pushMsg('assistant', `没看清：${d.result.error}`, '陪看');
+        } catch (err) { pushMsg('assistant', `看一眼失败：${err.message}`, '陪看'); }
+        finally { btn.disabled = false; }
+      });
+
+      $('rngOpacity').addEventListener('input', (e) => {
+        const val = Math.max(45, Math.min(100, Number(e.target.value) || 86)) / 100;
+        if (window.chrome?.webview?.postMessage) window.chrome.webview.postMessage(`overlay-opacity:${val.toFixed(2)}`);
+        else document.body.style.opacity = String(val);
+      });
+
+      $('formSend').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const text = $('inpMsg').value.trim();
+        if (!text) return;
+        const includeScreen = Boolean($('chkScr').checked);
+        $('chkScr').checked = false;
+        $('inpMsg').value = '';
+        pushMsg('user', text, includeScreen ? '老爹 · 含看屏' : '老爹');
+        const bodyEl = pushMsg('assistant', '…', '小鲸');
+        try {
+          const res = await fetch('/api/chat/send', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-xj-token': TOKEN },
+            body: JSON.stringify({ text, includeScreen, remember: true }),
+          });
+          const reader = res.body.getReader();
+          const dec = new TextDecoder('utf-8');
+          let buf = '', ev = 'message', full = '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() || '';
+            for (const line of lines) {
+              if (line.startsWith('event:')) ev = line.slice(6).trim();
+              else if (line.startsWith('data:')) {
+                try {
+                  const p = JSON.parse(line.slice(5).trim());
+                  if (ev === 'delta' && p.delta) { full += p.delta; bodyEl.textContent = full; feed.scrollTop = feed.scrollHeight; }
+                  else if (ev === 'done') { bodyEl.textContent = p.text != null ? p.text : (full || '(空)'); feed.scrollTop = feed.scrollHeight; }
+                  else if (ev === 'error') { bodyEl.textContent = `出错：${p.message || '未知'}`; }
+                } catch {}
+              }
+            }
+          }
+        } catch (err) { bodyEl.textContent = `发送失败：${err.message}`; }
+      });
+
+      const es = new EventSource(`/api/traces/stream?token=${encodeURIComponent(TOKEN)}`);
+      es.onmessage = (evt) => {
+        try {
+          const entry = JSON.parse(evt.data);
+          if (entry?.stage === 'watch_comment' && entry.summary) {
+            const m = entry.meta || {};
+            const tag = `小鲸 · ${m.modeLabel || '陪看'}${m.frameCount > 1 ? `(${m.frameCount}帧)` : ''}${m.hasAudioContext ? '+台词' : ''}`;
+            pushMsg('watch', entry.summary, tag, m.sticker || null);
+            if (m.speakOut || $('chkSpeak').checked) speakText(entry.summary, m.audio);
+          } else if (entry?.stage === 'watch_audio' && entry.summary) {
+            if (!$('subbar').classList.contains('ghost')) $('subbar').textContent = `🔊 ${entry.summary}`;
+          } else if (entry?.stage === 'watch_state') {
+            void syncStatus();
+          } else if (entry?.stage === 'reminder_due' && entry.summary) {
+            pushMsg('watch', entry.summary, '⏰ 定时提醒');
+          }
+        } catch {}
+      };
+      void refreshWindows();
+      void syncStatus();
+    })();
+  </script>
+</body>
+</html>
