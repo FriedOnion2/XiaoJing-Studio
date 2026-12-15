@@ -11,6 +11,53 @@ export function hasExplicitSelfMention(event) {
   return event.message.some((seg) => seg?.type === 'at' && String(seg.data?.qq ?? '') === selfId);
 }
 
+function hasExplicitOtherMention(event) {
+  const selfId = String(event?.self_id ?? '');
+  if (!Array.isArray(event?.message)) return false;
+  return event.message.some((seg) => {
+    if (seg?.type !== 'at') return false;
+    const qq = String(seg.data?.qq ?? '').trim();
+    return Boolean(qq) && qq !== selfId;
+  });
+}
+
+function extractPureTextSegments(message, rawMessage = '') {
+  if (Array.isArray(message)) {
+    return message
+      .filter((seg) => seg && typeof seg === 'object' && seg.type === 'text')
+      .map((seg) => String(seg.data?.text ?? ''))
+      .join('')
+      .trim();
+  }
+  return String(rawMessage ?? '').trim();
+}
+
+function expandSelfMentionAliases(selfNames = []) {
+  const set = new Set();
+  for (const raw of Array.isArray(selfNames) ? selfNames : []) {
+    const exact = String(raw || '').trim();
+    if (exact.length >= 2) set.add(exact);
+    // 去掉首尾 emoji / 符号装饰（如 "🐳小鲸助手🐳" -> "小鲸助手"）
+    const stripped = exact.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').trim();
+    if (stripped.length >= 2) set.add(stripped);
+  }
+  return [...set].sort((a, b) => b.length - a.length);
+}
+
+export function hasPlainTextSelfNameMention(event, selfNames = []) {
+  if (hasExplicitOtherMention(event)) return false;
+  const aliases = expandSelfMentionAliases(selfNames);
+  if (!aliases.length) return false;
+  const textOnly = extractPureTextSegments(event?.message, event?.raw_message);
+  if (!textOnly || !/[@＠]/.test(textOnly)) return false;
+  const boundary = '[\\s,，。！？!?、:：；;()（）\\[\\]【】「」"\']';
+  for (const alias of aliases) {
+    const re = new RegExp(`(?:^|${boundary})[@＠]${escapeRegExp(alias)}(?=$|${boundary})`, 'iu');
+    if (re.test(textOnly)) return true;
+  }
+  return false;
+}
+
 export function extractPlainTextFromOneBotMessage(message, rawMessage = '') {
   if (Array.isArray(message)) {
     const parts = [];
@@ -66,15 +113,18 @@ export function extractImageUrlsFromOneBotMessage(message, rawMessage = '') {
   return extractImageRefsFromOneBotMessage(message, rawMessage).urls;
 }
 
-export function evaluateGroupReadPolicy(event, { requireMention = true } = {}) {
+export function evaluateGroupReadPolicy(event, { requireMention = true, selfNames = [] } = {}) {
   if (!requireMention) {
     return { allow: true, reason: 'mention_not_required', detail: '群聊不要求 @' };
   }
   if (hasExplicitSelfMention(event)) {
     return { allow: true, reason: 'explicit_at_mention', detail: '命中真实 OneBot at 段' };
   }
-  const plain = extractPlainTextFromOneBotMessage(event?.message, event?.raw_message);
-  const looksLikeTextAt = /@小鲸|@\S+/.test(plain);
+  if (Array.isArray(selfNames) && selfNames.length > 0 && hasPlainTextSelfNameMention(event, selfNames)) {
+    return { allow: true, reason: 'plain_text_self_name_mention', detail: '命中纯文本精准 @ 机器人昵称' };
+  }
+  const textOnly = extractPureTextSegments(event?.message, event?.raw_message);
+  const looksLikeTextAt = !hasExplicitOtherMention(event) && /[@＠]\S+/.test(textOnly);
   return {
     allow: false,
     reason: looksLikeTextAt ? 'group_plain_text_at_without_segment' : 'group_missing_real_at_mention',

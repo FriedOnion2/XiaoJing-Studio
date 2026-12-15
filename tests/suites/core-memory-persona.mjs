@@ -52,6 +52,34 @@ await test('guards: QQ 群聊仅放行真实 OneBot at 段，拦截纯文本假 
   assert.equal(r2.allow, true);
 });
 
+await test('guards: QQ 群聊配置 selfNames 时精准放行纯文本 @自己昵称，拒绝 @别人 与普通聊天', () => {
+  const selfNames = ['🐳小鲸助手🐳', '小鲸'];
+  const plainEmojiNick = { self_id: 123456, message: [{ type: 'text', data: { text: '@🐳小鲸助手🐳 禁言解除了，帮忙看看' } }] };
+  const p1 = evaluateGroupReadPolicy(plainEmojiNick, { requireMention: true, selfNames });
+  assert.equal(p1.allow, true);
+  assert.equal(p1.reason, 'plain_text_self_name_mention');
+
+  const plainStrippedNick = { self_id: 123456, message: [{ type: 'text', data: { text: '@小鲸助手，在吗' } }] };
+  assert.equal(evaluateGroupReadPolicy(plainStrippedNick, { requireMention: true, selfNames }).allow, true);
+
+  const plainShort = { self_id: 123456, message: [{ type: 'text', data: { text: '＠小鲸 帮查下天气' } }] };
+  assert.equal(evaluateGroupReadPolicy(plainShort, { requireMention: true, selfNames }).allow, true);
+
+  // 真实 @ 别人时绝不误触发，且不误记为纯文本假 @
+  const atOther = {
+    self_id: 123456,
+    message: [{ type: 'at', data: { qq: '999999' } }, { type: 'text', data: { text: ' @小鲸 你看他' } }],
+  };
+  const pOther = evaluateGroupReadPolicy(atOther, { requireMention: true, selfNames });
+  assert.equal(pOther.allow, false);
+  assert.equal(pOther.reason, 'group_missing_real_at_mention');
+
+  // 普通提及不带 @ / 前缀超集 / @其他群友均拦截
+  assert.equal(evaluateGroupReadPolicy({ self_id: 123456, message: [{ type: 'text', data: { text: '小鲸今天真厉害' } }] }, { requireMention: true, selfNames }).allow, false);
+  assert.equal(evaluateGroupReadPolicy({ self_id: 123456, message: [{ type: 'text', data: { text: '@小鲸鱼 你好' } }] }, { requireMention: true, selfNames }).allow, false);
+  assert.equal(evaluateGroupReadPolicy({ self_id: 123456, message: [{ type: 'text', data: { text: '@路人甲 你好' } }] }, { requireMention: true, selfNames }).allow, false);
+});
+
 await test('guards: 出站隐私闸拦截真名/盘符路径/API密钥，清洗固定回执', () => {
   const sample = '我去找秘密名字，路径在 F:\\鱼\\core\\IDENTITY.md，key 是 sk-1234567890abcdef';
   const privLeaks = findOutboundLeaks(sample, { isPublicOrGroup: false, protectedNames: ['秘密名字'] });

@@ -270,7 +270,15 @@ export function createQqOneBotService({
       }
       if (hasAnyImage) recentImages.set(convKey, { urls: imageRefs.urls, files: imageRefs.files, at: Date.now() });
       const senderNick = event.sender?.card || event.sender?.nickname || senderId;
-      const policy = evaluateGroupReadPolicy(event, { requireMention: qq.groupRequireMention !== false });
+      const selfNames = [
+        selfInfo?.nickname,
+        ...(Array.isArray(qq.groupSelfAliases) ? qq.groupSelfAliases : []),
+        '小鲸',
+      ].filter(Boolean);
+      const policy = evaluateGroupReadPolicy(event, {
+        requireMention: qq.groupRequireMention !== false,
+        selfNames,
+      });
       if (!policy.allow) {
         if (plainText) groupAmbient?.recordAmbientMessage({ groupId, userId: senderId, nickname: senderNick, text: plainText });
         stats.filtered += 1;
