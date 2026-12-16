@@ -40,25 +40,25 @@ npm start
 
 ## 开箱即用核心能力（零本地算力门槛）
 
-| 模块 | 开箱体验（无需任何本地模型） |
+| 模块 | 当前能力（无需任何本地模型） |
 | :--- | :--- |
-| **多模型云端直连** | 原生支持 **OpenAI 兼容**（DeepSeek / Qwen / OpenRouter / 中转）、**Google Gemini 原生**、**Anthropic Claude 原生**；支持按识图 / 思考 / 迭代 / 记忆整理拆配不同模型与 429 自动兜底 |
-| **SQLite 连续记忆** | 基于 `node:sqlite` WAL 的四层记忆与 ACT-R 召回；默认 **关键词检索模式（已就绪）** 零报错运行；可选在控制台一键填入 **SiliconFlow / OpenAI / Gemini** 云端 Embedding 开启语义召回 |
-| **可选立绘与原生语音** | 默认不内置个人立绘资源，右侧立绘舞台完全可选：支持一键隐藏，也支持自由导入任意 **PNG / JPG / WebP / GIF / MP4 / WebM** 作为待机/说话立绘；勾选「语音朗读」即可直接用 **浏览器原生 `speechSynthesis`** 或云端 `/v1/audio/speech` 开口说话 |
-| **先理解后联网** | 确定性 URL/BV 直取 + 模型自主多轮检索（Bing / DuckDuckGo / Wikipedia / arXiv / OpenAlex / GitHub / Bangumi）+ Spill 落盘省 ≥75% 上下文 |
-| **去 AI 味与三层自进化** | `IDENTITY.md` KV-Cache 稳定前缀 + 出站清洗 Markdown/客服腔；支持认知复盘（L1）、沙盒自建技能 `Self-Skills`（L2）与沙盒单测 Self-PR + 回滚（L3） |
-| **全链路可观测与安全** | 仅绑定 `127.0.0.1` + 随机令牌鉴权；`secrets.local.json` (`0600`) 密钥隔离；实时 SSE 追踪账本记录每步状态与完整上游诊断 |
+| **多模型直连与容灾** | 原生支持 **OpenAI 兼容**（DeepSeek / Qwen / OpenRouter / 中转）、**Google Gemini 原生**、**Anthropic Claude 原生**；支持按 **主聊天 / 思考增强 / 视觉识图 / 记忆整理 / 自进化与写技能** 拆分独立模型槽位；主通道遇 `429`/限额自动跨模型家族切备选，冷却后自动回切 |
+| **HippoRAG 2 双层记忆** | 基于 `node:sqlite` WAL 的四层连续记忆与 **ACT-R 召回 + 局部 3-hop PPR 多跳图谱联想**（进程内热缓存、实体规范化、离线 OpenIE 三元组与增量 BGE 同义词边）；内置**记忆代谢**（低信任语义去重、超龄零召回自动归档、高信任免疫）、**记忆演化时间线**与**热图谱→冷档案私域桥接**；默认关键词模式即开即用，可选一键接入云端或本地 Embedding |
+| **桌面浮窗与伴随陪伴** | 支持独立透明置顶浮窗（`Alt+X` 鼠标穿透）与自由导入 **PNG / JPG / WebP / GIF / MP4 / WebM** 待机/说话立绘；内置**语音朗读**（浏览器原生 `speechSynthesis` / 云端 `/v1/audio/speech` / 本地 `voxd`）、**「一起看」**（屏幕视觉 + 系统音频伴随，私有截屏即阅即焚）、**自然语言定时提醒**与**自适应表情包库** |
+| **先理解后联网与以图找源** | 确定性 URL / BV / `b23` 短链直取 + 模型自主多轮检索（Bing / DuckDuckGo / Wikipedia / arXiv / OpenAlex / GitHub / Bangumi）+ Spill 落盘省 ≥75% 上下文；支持**以图找源**（裁剪 + 原图双兜底 + Google Lens）、**主动找图配图**与同图识图缓存复用 |
+| **去 AI 味与三层自进化** | `IDENTITY.md` KV-Cache 稳定前缀 + 出站清洗 Markdown/客服套话；支持夜间认知复盘（L1）、沙盒自建技能 `Self-Skills`（L2，独立模型槽位）与带红线校验、沙盒单测和自动回滚的 Self-PR 代码自进化（L3） |
+| **全链路可观测与安全** | 仅绑定 `127.0.0.1` + Host 回环校验 + 随机令牌鉴权；`secrets.local.json` (`0600`) 密钥隔离；私域与群聊记忆严格隔离；实时 SSE 追踪账本记录每步调用与完整上游诊断 |
 
 ---
 
 ## 进阶与可选扩展（按需启用）
 
-QQ、本地语音、本地向量服务、Ego 浏览器等功能均为**可选扩展**（未启用时控制台自动折叠且不报错）。完整接入指南请参阅 **[进阶与可选扩展指南 (docs/EXTENSIONS.md)](docs/EXTENSIONS.md)**：
+QQ、本地语音、本地向量/整理模型、Ego 浏览器、B 站探索等功能均为**可选扩展**（未启用时控制台自动折叠且不报错）。完整接入指南请参阅 **[进阶与可选扩展指南 (docs/EXTENSIONS.md)](docs/EXTENSIONS.md)**：
 
-- **云端 / 本地语义向量（`memory_embed`）**：SiliconFlow 免费 `BAAI/bge-m3` / OpenAI / Gemini 一键预设、Ollama / 本地 `8098`、换维度安全清理重建向量
+- **云端 / 本地语义向量（`memory_embed`）与整理模型**：支持 SiliconFlow `BAAI/bge-m3` / OpenAI / Gemini 一键预设、Ollama 或本地 `8098` 向量服务，支持换维度安全清理重建；记忆整理可配云端 API 或按需拉起本机 `8097`
 - **语音合成扩展**：浏览器原生朗读 / 云端 `/v1/audio/speech` / 本机 `voxd` (`8765`)
-- **QQ 群聊与私聊接入**：对接 **NapCatQQ / LLOneBot / Lagrange / SnowLuma**（OneBot v11），真实 `@` 校验与群私域隔离
-- **Ego 专属浏览器与 B 站探索**：多步截图识图、Google Lens、人工协助验证中心与 MCP Server 挂载
+- **QQ 群聊与私聊接入**：直连 **NapCatQQ / LLOneBot / Lagrange / SnowLuma**（OneBot v11），支持真实 `at` 段与纯文本精准 `@机器人昵称` 识别（排除 `@他人` 防误触）、群静默滑窗与成员印象卡、引用消息上下文召回、表情包/配图发送，以及主人私聊触发白名单群主动发言（严守群聊出站隐私闸）
+- **Ego 专属浏览器、B 站探索与 MCP**：多步截图识图、Google Lens、B 站弹幕/口播字幕与私信轮询（附 `scripts/bili-qr-login.mjs` 扫码工具）、人工协助验证中心（绝不绕过人机验证）以及标准 Stdio / HTTP MCP Server 挂载
 - **Antigravity CLI (`agy`)**：本机已登录 `agy` 时初始化自动识别保留，不影响既有工作环境
 
 ---
@@ -66,8 +66,9 @@ QQ、本地语音、本地向量服务、Ego 浏览器等功能均为**可选扩
 ## 常用环境变量（可选）
 
 - `XIAOJING_PORT`：服务监听端口（默认 `3210`）
+- `XIAOJING_APP_DIR`：自定义 Windows 启动器加载的应用根目录
 - `XY_HOME`：自定义人格与自主目录（包含 `core/IDENTITY.md` 等）
-- `XY_VAULT`：自定义冷档案记忆库目录
+- `XY_VAULT`：自定义冷档案记忆库目录（`memory.db`）
 - `XIAOJING_API_KEY`：默认 OpenAI 兼容通道密钥（也可直接在控制台安全写入 `data/secrets.local.json`）
 
 ---
@@ -78,9 +79,10 @@ QQ、本地语音、本地向量服务、Ego 浏览器等功能均为**可选扩
 XiaoJing-Studio/
 ├── .github/workflows/release.yml   # Windows Runner 自动测试 + 编译 WebView2 Release
 ├── docs/EXTENSIONS.md              # 可选扩展进阶指南（QQ / voxd / BGE-M3 / Ego / MCP）
-├── launcher/XiaoJingStudio.cs      # Windows WinForms + WebView2 桌面外壳源码
-├── src/                            # 零第三方依赖 ESM 核心源码（服务/记忆/探索/自进化）
-├── ui/                             # 深海暗色控制台前端（原生 HTML/CSS/JS + 立绘资产）
-├── tests/                          # 隔离临时目录离线自动化测试套件（npm test）
+├── launcher/                       # Windows WinForms + WebView2 桌面外壳与打包脚本
+├── scripts/                        # 辅助工具脚本（如 B 站扫码登录 bili-qr-login.mjs）
+├── src/                            # 零第三方依赖 ESM 核心源码（服务/routes/记忆图谱/伴随/探索/自进化）
+├── ui/                             # 深海暗色控制台与透明置顶浮窗前端（原生 HTML/CSS/JS）
+├── tests/                          # 隔离临时目录离线自动化测试套件（74 项，npm test）
 └── package.json
 ```
