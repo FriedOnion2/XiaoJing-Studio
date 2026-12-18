@@ -11,7 +11,7 @@ import { extractStickerDirectives } from './sticker-store.mjs';
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
   memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, dataDir,
+  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, dataDir,
 }) {
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
   let directHistoryEpoch = 0;
@@ -151,6 +151,8 @@ export function createDirectChatService({
         allowGroupSend: Boolean(qqService?.sendGroupMessage && Array.isArray(cfg.qq?.allowedGroups) && cfg.qq.allowedGroups.length > 0),
         sendGroupMessage: qqService?.sendGroupMessage || null,
         allowedGroupIds: (cfg.qq?.allowedGroups || []).map((g) => String(g || '').trim()).filter((g) => /^\d{5,15}$/.test(g)),
+        allowSelfHeal: Boolean(selfEvolution && cfg.evolution?.enabled !== false),
+        selfEvolution,
         webExplorer,
         biliExplorer,
         egoExplorer,

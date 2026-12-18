@@ -9,6 +9,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertAllowedCodeTarget, verifyCodeProposalInSandbox } from './evolution-guard.mjs';
 import { createEvolutionStore } from './evolution-store.mjs';
+import {
+  AUTO_HEAL_ALLOWLIST,
+  AUTO_HEAL_DAILY_LIMIT,
+  evaluateAutoHealEligibility,
+  locateRelevantSourceSnippets,
+  readSelfHealState,
+  recordAutoHealApplied,
+  requestBackendRestart,
+} from './self-heal.mjs';
 import { stripReasoningTags } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
 import { computeReplySimilarity } from './guards.mjs';
@@ -355,20 +364,20 @@ export function createSelfEvolutionEngine({
     if (!edits.length) {
       const cleanGoal = String(goal || '').trim();
       if (cleanGoal.length < 4) throw new Error('请描述希望小鲸升级的功能或修复的问题');
-      const allowedList = (targetFiles && targetFiles.length ? targetFiles : ['src/auto-grounding.mjs', 'src/proactive-search.mjs'])
-        .slice(0, 3)
-        .map((f) => assertAllowedCodeTarget(appRoot, f));
-
-      const fileSnapshots = allowedList.map(({ norm, abs }) => {
-        const content = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
-        return `=== FILE: ${norm} ===\n${content.slice(0, 6000)}`;
-      }).join('\n\n');
       const diag = collectRecentDiagnostics(10);
+      const located = locateRelevantSourceSnippets(appRoot, {
+        goal: cleanGoal,
+        errorLines: diag.errorLines,
+        targetFiles: targetFiles && targetFiles.length ? targetFiles : [],
+        maxFiles: 3,
+        maxCharsPerFile: 6500,
+      });
+      const fileSnapshots = located.map(({ file, snippet }) => `=== FILE: ${file} ===\n${snippet}`).join('\n\n');
 
       const res = await llmEngine.chat({
         channel: 'autonomous',
         role: 'evolution',
-        system: '你是小鲸客户端的自我升级工程师。禁止触碰 guards.mjs/密钥/IDENTITY.md。请只做最小精准修改，严格输出 JSON。',
+        system: '你是小鲸客户端的自我升级工程师。禁止触碰 guards.mjs/evolution-guard.mjs/self-heal.mjs/密钥/IDENTITY.md。请只做最小精准修改，严格输出 JSON。',
         messages: [{
           role: 'user',
           content: `升级目标：${cleanGoal}\n近期告警：\n${diag.errorLines.join('\n') || '无'}\n\n可修改源码：\n${fileSnapshots}\n\n请只输出 JSON：\n{"title":"升级包标题","reason":"改动说明","edits":[{"file":"src/xxx.mjs","target":"文件中精确存在的原代码段","replacement":"替换后的代码段"}]}`,
@@ -403,6 +412,159 @@ export function createSelfEvolutionEngine({
     return { ok: verification.ok, proposal, verification };
   }
 
+  /**
+   * 方案 B 受控自我修复闭环：
+   *   - 低风险纯解析白名单（≤2文件、≤60行、每日≤1次、全量沙盒测试 100% 通过）自动快照合入并触发安全重启；
+   *   - 其余情况自动降级为 pending 提案，发给老爹人工审批。
+   */
+  async function runSelfHeal({
+    goal = '',
+    targetFiles = [],
+    manualEdits = null,
+    autoApply = true,
+    runSandboxTests = true,
+    sandboxTimeoutMs = 90000,
+    trigger = 'manual',
+    onNotifyOwner = null,
+  } = {}) {
+    const cleanGoal = String(goal || '').trim();
+    let title = String(cleanGoal || '自我修复提案').slice(0, 80);
+    let reason = '';
+    let edits = Array.isArray(manualEdits) ? manualEdits : [];
+
+    if (!edits.length) {
+      if (cleanGoal.length < 4) throw new Error('请描述需要自我修复的具体故障或症状');
+      const diag = collectRecentDiagnostics(12);
+      const located = locateRelevantSourceSnippets(appRoot, {
+        goal: cleanGoal,
+        errorLines: diag.errorLines,
+        targetFiles: Array.isArray(targetFiles) ? targetFiles : [],
+        maxFiles: 3,
+        maxCharsPerFile: 6500,
+      });
+      const fileSnapshots = located.map(({ file, snippet }) => `=== FILE: ${file} ===\n${snippet}`).join('\n\n');
+      const res = await llmEngine.chat({
+        channel: 'autonomous',
+        role: 'evolution',
+        system: '你是小鲸客户端的自我修复工程师。严禁触碰 guards.mjs/evolution-guard.mjs/self-heal.mjs/密钥/IDENTITY.md。请只做最小精准的根因修复，严格输出 JSON。',
+        messages: [{
+          role: 'user',
+          content: `待修复问题（触发源：${trigger}）：${cleanGoal}\n近期告警：\n${diag.errorLines.join('\n') || '无'}\n\n相关源码片段：\n${fileSnapshots}\n\n请只输出 JSON：\n{"title":"简短修复标题","reason":"根因与改动说明","edits":[{"file":"src/xxx.mjs","target":"文件中精确存在的原代码段","replacement":"修复后的代码段"}]}`,
+        }],
+        stream: false,
+      });
+      const parsed = extractJsonBlock(res.text);
+      title = String(parsed.title || title).slice(0, 80);
+      reason = String(parsed.reason || '').slice(0, 400);
+      edits = Array.isArray(parsed.edits) ? parsed.edits : [];
+    }
+
+    const allInAllowlist = edits.length > 0 && edits.every((e) => {
+      try { return AUTO_HEAL_ALLOWLIST.has(assertAllowedCodeTarget(appRoot, e.file).norm); } catch { return false; }
+    });
+    const shouldRunTestsNow = Boolean(autoApply && runSandboxTests && allInAllowlist);
+    const verification = await verifyCodeProposalInSandbox({
+      appRoot,
+      edits,
+      runTests: shouldRunTestsNow,
+      timeoutMs: sandboxTimeoutMs,
+    });
+    const healState = readSelfHealState(dataDir);
+    const eligibility = evaluateAutoHealEligibility({
+      appRoot,
+      edits,
+      verification,
+      autoHealCountToday: healState.autoAppliedCount,
+    });
+
+    const proposal = store.addProposal({
+      kind: 'code',
+      title,
+      reason,
+      edits,
+      diffText: verification.diffText || '',
+      verification,
+      selfHeal: { trigger, eligibility },
+      status: verification.ok ? 'pending' : 'failed_verification',
+    });
+
+    let autoApplied = false;
+    let appliedResult = null;
+    let restartSignal = null;
+    if (autoApply && verification.ok && eligibility.eligible) {
+      appliedResult = await store.approveProposal(proposal.id, { runSandboxTests: false });
+      autoApplied = true;
+      recordAutoHealApplied(dataDir, {
+        proposalId: proposal.id,
+        snapshotId: appliedResult.snapshot?.id || '',
+        title,
+        files: eligibility.files,
+      });
+      restartSignal = requestBackendRestart(dataDir, {
+        reason: `auto_heal:${title}`,
+        snapshotId: appliedResult.snapshot?.id || '',
+        proposalId: proposal.id,
+      });
+      traceHub.record({
+        channel: 'system',
+        stage: 'info',
+        summary: `白名单自我修复「${title}」沙盒全测通过并已自动合入（快照 ${appliedResult.snapshot?.id || '--'}，已发重启信号）`,
+      });
+    } else {
+      traceHub.record({
+        channel: 'system',
+        stage: verification.ok ? 'info' : 'filtered',
+        level: verification.ok ? 'info' : 'warn',
+        summary: `自我修复提案「${title}」${verification.ok ? `已转人工审批（${eligibility.reasons[0] || '待老爹确认'}）` : `沙盒验证失败：${verification.error}`}`,
+      });
+    }
+
+    if (typeof onNotifyOwner === 'function') {
+      const msg = autoApplied
+        ? `我刚顺手自修了一个低风险解析小毛病：「${title}」（涉及 ${eligibility.files.join('、')}，共改 ${eligibility.changedLines} 行，沙盒全量测试已通过）。已留快照 ${appliedResult?.snapshot?.id || ''} 并通知启动器自动重启生效；如果不合心意随时说一声就能回滚。`
+        : (verification.ok
+          ? `我针对「${title}」拟好了修复补丁（提案 ID：${proposal.id}），因为 ${eligibility.reasons[0] || '不在自动放行范围'}，没敢直接改，等你看过点一下批准（或在私聊告诉我批准 ${proposal.id}）我再合入。`
+          : '');
+      if (msg) { try { await onNotifyOwner(msg); } catch {} }
+    }
+
+    return {
+      ok: verification.ok,
+      autoApplied,
+      proposal: appliedResult?.proposal || proposal,
+      snapshot: appliedResult?.snapshot || null,
+      restartSignal,
+      eligibility,
+      verification,
+      dailyUsed: readSelfHealState(dataDir).autoAppliedCount,
+      dailyLimit: AUTO_HEAL_DAILY_LIMIT,
+    };
+  }
+
+  async function approveProposalWithRestart(id, opts = {}) {
+    const res = await store.approveProposal(id, opts);
+    if (res?.ok && res?.needsRestart && opts?.autoRestart !== false) {
+      res.restartSignal = requestBackendRestart(dataDir, {
+        reason: `approve:${res.proposal?.title || id}`,
+        snapshotId: res.snapshot?.id || '',
+        proposalId: id,
+      });
+    }
+    return res;
+  }
+
+  function rollbackSnapshotWithRestart(snapId = '', { autoRestart = true } = {}) {
+    const res = store.rollbackSnapshot(snapId);
+    if (res?.ok && res?.needsRestart && autoRestart) {
+      res.restartSignal = requestBackendRestart(dataDir, {
+        reason: `rollback:${res.snapshot?.id || snapId}`,
+        snapshotId: '',
+        proposalId: res.snapshot?.proposalId || '',
+      });
+    }
+    return res;
+  }
+
   function overview() {
     const cfg = configStore.load();
     const resolved = resolveRoleTarget(configStore, 'evolution');
@@ -422,6 +584,9 @@ export function createSelfEvolutionEngine({
         model: skillResolved.provider?.model || '',
       },
       providers: (cfg.llm?.providers || []).map((p) => ({ id: p.id, name: p.name, model: p.model, protocol: p.protocol || p.transport || 'openai-chat' })),
+      selfHealState: readSelfHealState(dataDir),
+      autoHealAllowlist: [...AUTO_HEAL_ALLOWLIST],
+      autoHealDailyLimit: AUTO_HEAL_DAILY_LIMIT,
       proposals: store.listProposals(),
       snapshots: store.listSnapshots(),
       skills: selfSkills.listSkills(),
@@ -435,9 +600,10 @@ export function createSelfEvolutionEngine({
     runCognitiveReflection,
     proposeSkillFromGoal,
     proposeCodeUpgrade,
-    approveProposal: (id, opts) => store.approveProposal(id, opts),
+    runSelfHeal,
+    approveProposal: approveProposalWithRestart,
     rejectProposal: (id, reason) => store.rejectProposal(id, reason),
-    rollbackSnapshot: (snapId) => store.rollbackSnapshot(snapId),
+    rollbackSnapshot: rollbackSnapshotWithRestart,
     readRecentLearnings: (n) => store.readRecentLearnings(n),
   };
 }

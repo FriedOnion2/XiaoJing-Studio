@@ -9,9 +9,9 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
 import { searchPublicImages } from './outbound-image.mjs';
 
-const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
-const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
-const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SEND_IMAGE|STICKER)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
+const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL|SEND_IMAGE|STICKER)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
 
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
@@ -85,6 +85,12 @@ export function parseProactiveDirectives(text, maxCount = 2) {
       item = { kind: 'find_image', query: payload };
     } else if (kindRaw === 'FIND_SOURCE') {
       item = { kind: 'find_source', ...parseFindSourcePayload(rawPayload) };
+    } else if (kindRaw === 'SELF_HEAL') {
+      item = { kind: 'self_heal', goal: rawPayload.slice(0, 320) };
+    } else if (kindRaw === 'APPROVE_HEAL') {
+      item = { kind: 'approve_heal', id: payload };
+    } else if (kindRaw === 'ROLLBACK_HEAL') {
+      item = { kind: 'rollback_heal', snapshotId: payload };
     } else if (kindRaw === 'RECALL_ARCHIVE') item = { kind: 'archive_search', query: payload };
     else if ((kindRaw === 'BROWSE' || kindRaw === 'EGO') && /^https?:\/\//i.test(payload)) item = { kind: 'browser_browse', url: payload };
     else if (kindRaw === 'READ_URL' && /^https?:\/\//i.test(payload)) item = { kind: 'web_url', url: payload };
@@ -138,6 +144,8 @@ export async function executeProactiveLookup({
   allowMcp = true,
   allowGroupSend = false,
   sendGroupMessage = null,
+  allowSelfHeal = false,
+  selfEvolution = null,
   queryText = '',
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
@@ -209,6 +217,56 @@ export async function executeProactiveLookup({
         text: `【QQ 群主动发言调用失败】${String(err?.message || err).slice(0, 120)}。请如实告诉老爹群通道暂时没连上或发送报错，不要编造已发送。`,
         info: { engine: 'qq_group_send_err', count: 0 },
       };
+    }
+  }
+  if (directive.kind === 'self_heal') {
+    if (!allowSelfHeal || !selfEvolution?.runSelfHeal || channel === 'qq_group') return { text: '', info: null };
+    try {
+      const res = await selfEvolution.runSelfHeal({ goal: directive.goal, trigger: channel, autoApply: true, runSandboxTests: true });
+      if (res?.autoApplied) {
+        return {
+          text: `【自我修复已自动合入并通过全量沙盒测试】标题：「${res.proposal?.title || directive.goal}」，修改文件：${(res.eligibility?.files || []).join('、')}（共 ${res.eligibility?.changedLines || 0} 行），快照 ID：${res.snapshot?.id || '--'}，已向启动器发送自动重启信号。请自然向老爹汇报修复要点与快照 ID，并告知随时可回滚，本轮不要重复输出 SELF_HEAL。`,
+          info: { engine: 'self_heal_auto', count: 1 },
+        };
+      }
+      if (res?.ok && res?.proposal) {
+        const diffPreview = String(res.proposal.diffText || '').slice(0, 700);
+        return {
+          text: `【自我修复提案已生成（待老爹批准）】提案 ID：${res.proposal.id}，标题：「${res.proposal.title}」，原因：${res.proposal.reason || '--'}。未自动合入原因：${(res.eligibility?.reasons || []).join('；') || '需人工确认'}。\n精简 Diff：\n${diffPreview}\n请自然向老爹汇报提案 ID 与改动内容，说明需他批准后才落盘。`,
+          info: { engine: 'self_heal_pending', count: 1 },
+        };
+      }
+      return {
+        text: `【自我修复验证未通过】${res?.verification?.error || '沙盒检查失败'}。请如实告知老爹未能通过沙盒检验、未改动任何文件。`,
+        info: { engine: 'self_heal_failed', count: 0 },
+      };
+    } catch (err) {
+      return { text: `【自我修复执行异常】${String(err?.message || err).slice(0, 140)}`, info: { engine: 'self_heal_err', count: 0 } };
+    }
+  }
+  if (directive.kind === 'approve_heal') {
+    if (!allowSelfHeal || !selfEvolution?.approveProposal || channel === 'qq_group') return { text: '', info: null };
+    try {
+      const res = await selfEvolution.approveProposal(directive.id, { runSandboxTests: true, autoRestart: true });
+      return {
+        text: `【修复提案已批准并合入】提案 ${directive.id} 已通过沙盒复检并落盘，快照 ID：${res.snapshot?.id || '--'}，已发送自动重启信号。请自然回复老爹已合入并即将生效。`,
+        info: { engine: 'self_heal_approve', count: 1 },
+      };
+    } catch (err) {
+      return { text: `【批准修复失败】${String(err?.message || err).slice(0, 140)}`, info: { engine: 'self_heal_approve_err', count: 0 } };
+    }
+  }
+  if (directive.kind === 'rollback_heal') {
+    if (!allowSelfHeal || !selfEvolution?.rollbackSnapshot || channel === 'qq_group') return { text: '', info: null };
+    try {
+      const targetSnap = /^(?:latest|last|最近|上一个)$/i.test(directive.snapshotId) ? '' : directive.snapshotId;
+      const res = selfEvolution.rollbackSnapshot(targetSnap, { autoRestart: true });
+      return {
+        text: `【快照已回滚】已将快照 ${res.snapshot?.id || targetSnap || '最新'} 还原并发送自动重启信号。请自然告知老爹已安全回退。`,
+        info: { engine: 'self_heal_rollback', count: 1 },
+      };
+    } catch (err) {
+      return { text: `【回滚快照失败】${String(err?.message || err).slice(0, 140)}`, info: { engine: 'self_heal_rollback_err', count: 0 } };
     }
   }
   if (directive.kind === 'mcp_tool') {
@@ -320,6 +378,15 @@ function directiveKey(d) {
   if (d.kind === 'send_qq_group') {
     return `${d.kind}:${String(d.groupId || 'default')}:${String(d.text || '').trim()}`;
   }
+  if (d.kind === 'self_heal') {
+    return `${d.kind}:${String(d.goal || '').trim().toLowerCase()}`;
+  }
+  if (d.kind === 'approve_heal') {
+    return `${d.kind}:${String(d.id || '').trim()}`;
+  }
+  if (d.kind === 'rollback_heal') {
+    return `${d.kind}:${String(d.snapshotId || 'latest').trim()}`;
+  }
   return `${d.kind}:${String(d.query || d.keyword || d.url || '').trim().toLowerCase()}`;
 }
 
@@ -353,6 +420,8 @@ export async function runChatWithProactiveSearch({
   allowGroupSend = false,
   sendGroupMessage = null,
   allowedGroupIds = [],
+  allowSelfHeal = false,
+  selfEvolution = null,
   queryText = '',
   traceHub = null,
   channel = 'direct',
@@ -383,7 +452,8 @@ export async function runChatWithProactiveSearch({
   const mcpToolsText = mcpEnabled ? (mcpClient.buildMcpPromptSection?.({ isGroup: isGroupCtx, isOwner: mcpOwner }) || '') : '';
   const findSourceEnabled = Boolean(imageSourceFinder && Array.isArray(latestImages) && latestImages.length > 0);
   const groupSendEnabled = Boolean(allowGroupSend && typeof sendGroupMessage === 'function' && !isGroupCtx);
-  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled || browserEnabled || mcpToolsText || findSourceEnabled || groupSendEnabled));
+  const selfHealEnabled = Boolean(allowSelfHeal && selfEvolution && !isGroupCtx);
+  const canDirectiveProbe = Boolean(allowProactive && (webExplorer || biliExplorer || archiveEnabled || browserEnabled || mcpToolsText || findSourceEnabled || groupSendEnabled || selfHealEnabled));
   const limits = resolveProactiveSearchLimits({ maxRounds, maxDirectivesPerRound, maxTotalLookups });
   const { maxRounds: roundLimit, maxDirectivesPerRound: perRoundLimit, maxTotalLookups: totalLookupLimit } = limits;
   const evidenceBlocks = [];
@@ -409,6 +479,7 @@ export async function runChatWithProactiveSearch({
       allowFindSourceDirective: findSourceEnabled,
       allowGroupSendDirective: groupSendEnabled,
       allowedGroupIds: groupSendEnabled ? allowedGroupIds : [],
+      allowSelfHealDirective: selfHealEnabled,
       mcpToolsText,
     });
     const canAskMore = canDirectiveProbe && roundsUsed < roundLimit && allDirectives.length < totalLookupLimit;
@@ -484,6 +555,8 @@ export async function runChatWithProactiveSearch({
       allowMcp: mcpEnabled,
       allowGroupSend: groupSendEnabled,
       sendGroupMessage,
+      allowSelfHeal: selfHealEnabled,
+      selfEvolution,
       queryText: queryText || userText,
       webExplorer,
       biliExplorer,

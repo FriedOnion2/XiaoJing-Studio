@@ -328,6 +328,28 @@ export function createAutonomousLoop({
             });
             curSeen.lastReflectDay = reflectTargetDay;
             writeBiliSeen(curSeen);
+            // 夜间复盘若明确识别出低风险网页/解析/摘要类缺陷，自动尝试一次方案 B 受控自愈（每日限 1 次）
+            if (cfg.evolution?.enabled !== false && selfEvolution.runSelfHeal) {
+              const candNotes = [
+                ...(result.reflection?.learnings || []),
+                ...(result.reflection?.openLoops || []).map((x) => x?.text || x),
+              ].map((s) => String(s || '').trim()).filter(Boolean);
+              const codeBugNote = candNotes.find((s) => /(?:网页|正文|侧边栏|浅色模式|小号字体|摘要|截断|右括号|顺链|维基|抓(?:取|错|成)|URL)/i.test(s));
+              if (codeBugNote) {
+                try {
+                  const notifyOwner = qqService?.sendOwnerMessage
+                    ? (msg) => qqService.sendOwnerMessage(msg, { correlationId: corrId })
+                    : null;
+                  result.selfHeal = await selfEvolution.runSelfHeal({
+                    goal: codeBugNote.slice(0, 260),
+                    trigger: 'nightly_reflection',
+                    autoApply: true,
+                    runSandboxTests: true,
+                    onNotifyOwner: notifyOwner,
+                  });
+                } catch {}
+              }
+            }
           } catch (err) {
             traceHub.record({
               correlationId: corrId,

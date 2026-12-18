@@ -6,6 +6,7 @@ import { registerServerCapabilitiesMcpTests } from './suites/server-capabilities
 import { registerExploreBiliSearchTests } from './suites/explore-bili-search.mjs';
 import { registerAutonomousVisionQqTests } from './suites/autonomous-vision-qq.mjs';
 import { registerMemoryGraphPprTests } from './suites/memory-graph-ppr.mjs';
+import { registerSelfHealTests } from './suites/self-heal.mjs';
 
 const results = [];
 const failed = [];
@@ -22,6 +23,7 @@ try {
   await registerExploreBiliSearchTests(test);
   await registerAutonomousVisionQqTests(test);
   await registerMemoryGraphPprTests(test);
+  await registerSelfHealTests(test);
 } finally {
   cleanupTempDirs();
 }

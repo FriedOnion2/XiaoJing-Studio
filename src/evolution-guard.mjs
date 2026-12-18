@@ -15,6 +15,8 @@ import path from 'node:path';
 const FORBIDDEN_CODE_FILES = new Set([
   'src/guards.mjs',
   'src/evolution-guard.mjs',
+  'src/self-heal.mjs',
+  'src/self-heal-rollback.mjs',
   'data/secrets.local.json',
   'data/console-token',
 ]);

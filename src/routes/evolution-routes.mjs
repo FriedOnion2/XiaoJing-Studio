@@ -22,6 +22,16 @@ export function createEvolutionRoutes({
         runSandboxTests: false,
       }));
     }],
+    ['POST /api/evolution/self-heal', async (req, res) => {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await selfEvolution.runSelfHeal({
+        goal: body.goal || '',
+        targetFiles: Array.isArray(body.targetFiles) ? body.targetFiles : [],
+        autoApply: body.autoApply !== false,
+        runSandboxTests: body.runSandboxTests !== false,
+        trigger: body.trigger || 'api',
+      }));
+    }],
     ['POST /api/evolution/approve', async (req, res) => {
       const body = await readJsonBody(req);
       sendJson(res, 200, await selfEvolution.approveProposal(body.id, { runSandboxTests: body.runSandboxTests !== false }));

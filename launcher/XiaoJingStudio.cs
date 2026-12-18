@@ -60,6 +60,9 @@ namespace XiaoJingStudio
         private bool _overlayClickThrough;
         private double _overlayOpacity = 0.90;
         private bool _exiting;
+        private bool _restartingBackend;
+        private readonly string _restartSignalFile;
+        private System.Windows.Forms.Timer _restartWatchTimer;
 
         private const int HOTKEY_ID_CLICKTHROUGH = 0x584A;
         private const uint MOD_ALT = 0x0001;
@@ -112,6 +115,7 @@ namespace XiaoJingStudio
             string dataDir = Path.Combine(_appDir, "data");
             Directory.CreateDirectory(dataDir);
             _logFile = Path.Combine(dataDir, "launcher.log");
+            _restartSignalFile = Path.Combine(dataDir, "evolution", "restart-request.json");
             _port = ResolveConfiguredPort(dataDir);
             _baseUrl = "http://127.0.0.1:" + _port + "/";
 
@@ -161,6 +165,7 @@ namespace XiaoJingStudio
             FormClosing += (s, e) =>
             {
                 _exiting = true;
+                try { if (_restartWatchTimer != null) { _restartWatchTimer.Stop(); _restartWatchTimer.Dispose(); } } catch { }
                 try { UnregisterHotKey(Handle, HOTKEY_ID_CLICKTHROUGH); } catch { }
                 try { if (_overlayForm != null && !_overlayForm.IsDisposed) _overlayForm.Close(); } catch { }
                 try { _tray.Visible = false; } catch { }
@@ -168,10 +173,14 @@ namespace XiaoJingStudio
                 StopSnowLuma();
             };
 
+            _restartWatchTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+            _restartWatchTimer.Tick += async (s, e) => await CheckRestartSignalAsync();
+
             Shown += async (s, e) =>
             {
                 try { RegisterHotKey(Handle, HOTKEY_ID_CLICKTHROUGH, MOD_ALT, VK_X); } catch { }
                 await BootAsync();
+                try { if (!_exiting) _restartWatchTimer.Start(); } catch { }
             };
             StartShowListener();
         }
@@ -409,14 +418,107 @@ namespace XiaoJingStudio
             }
         }
 
+        private async Task CheckRestartSignalAsync()
+        {
+            if (_exiting || _restartingBackend) return;
+            if (!File.Exists(_restartSignalFile)) return;
+            string raw = "";
+            try
+            {
+                raw = File.ReadAllText(_restartSignalFile, Encoding.UTF8);
+                File.Delete(_restartSignalFile);
+            }
+            catch { return; }
+            var snapMatch = Regex.Match(raw, "\"snapshotId\"\\s*:\\s*\"(snap-[a-f0-9-]+)\"", RegexOptions.IgnoreCase);
+            var reasonMatch = Regex.Match(raw, "\"reason\"\\s*:\\s*\"([^\"]*)\"", RegexOptions.IgnoreCase);
+            string snapshotId = snapMatch.Success ? snapMatch.Groups[1].Value : "";
+            string reason = reasonMatch.Success ? reasonMatch.Groups[1].Value : "self_heal";
+            await RestartBackendWithWatchdogAsync(snapshotId, reason);
+        }
+
+        private bool RunRollbackScript(string snapshotId)
+        {
+            if (string.IsNullOrWhiteSpace(snapshotId)) return false;
+            string node = FindNodeExe();
+            string script = Path.Combine(_appDir, "src", "self-heal-rollback.mjs");
+            if (string.IsNullOrEmpty(node) || !File.Exists(script)) return false;
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = node,
+                    Arguments = "\"" + script + "\" \"" + snapshotId + "\" \"" + Path.Combine(_appDir, "data") + "\"",
+                    WorkingDirectory = _appDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    string stdout = p.StandardOutput.ReadToEnd();
+                    string stderr = p.StandardError.ReadToEnd();
+                    p.WaitForExit(15000);
+                    AppendLog("[SelfHeal.Rollback] exit=" + p.ExitCode + " " + (stdout + " " + stderr).Trim());
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[SelfHeal.Rollback_ERR] " + ex.Message);
+                return false;
+            }
+        }
+
+        private async Task RestartBackendWithWatchdogAsync(string snapshotId, string reason)
+        {
+            if (_restartingBackend) return;
+            _restartingBackend = true;
+            try
+            {
+                AppendLog("[SelfHeal] Auto-restart triggered: reason=" + reason + " snapshotId=" + snapshotId);
+                StopServer();
+                bool ok = await Task.Run(() => EnsureServerRunning(true));
+                if (!ok && !string.IsNullOrWhiteSpace(snapshotId))
+                {
+                    AppendLog("[SelfHeal] New backend failed health check; invoking watchdog rollback for " + snapshotId);
+                    StopServer();
+                    bool rolled = await Task.Run(() => RunRollbackScript(snapshotId));
+                    if (rolled) ok = await Task.Run(() => EnsureServerRunning(true));
+                    AppendLog("[SelfHeal] Watchdog recovery result: rolled=" + rolled + " alive=" + ok);
+                }
+                else
+                {
+                    AppendLog("[SelfHeal] Auto-restart completed: alive=" + ok);
+                }
+                if (ok && _webView.CoreWebView2 != null) _webView.CoreWebView2.Navigate(_baseUrl);
+            }
+            finally
+            {
+                _restartingBackend = false;
+            }
+        }
+
         private async Task RestartBackendAsync()
         {
-            _splash.Text = "正在重启小鲸本地服务…";
-            _splash.Visible = true;
-            _webView.Visible = false;
-            StopServer();
-            bool ok = await Task.Run(() => EnsureServerRunning());
-            if (ok && _webView.CoreWebView2 != null) _webView.CoreWebView2.Navigate(_baseUrl);
+            if (_restartingBackend) return;
+            _restartingBackend = true;
+            try
+            {
+                _splash.Text = "正在重启小鲸本地服务…";
+                _splash.Visible = true;
+                _webView.Visible = false;
+                StopServer();
+                bool ok = await Task.Run(() => EnsureServerRunning(false));
+                if (ok && _webView.CoreWebView2 != null) _webView.CoreWebView2.Navigate(_baseUrl);
+            }
+            finally
+            {
+                _restartingBackend = false;
+            }
         }
 
         private static string FindNodeExe()
@@ -458,13 +560,13 @@ namespace XiaoJingStudio
             catch { return false; }
         }
 
-        private bool EnsureServerRunning()
+        private bool EnsureServerRunning(bool silent = false)
         {
             if (IsServerAlive()) return true;
             string node = FindNodeExe();
             if (string.IsNullOrEmpty(node))
             {
-                MessageBox.Show("未找到 Node.js（≥ 22.13）。请先安装 Node.js 24+ (https://nodejs.org) 并确认 PATH 中包含 node.exe。", "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (!silent) MessageBox.Show("未找到 Node.js（≥ 22.13）。请先安装 Node.js 24+ (https://nodejs.org) 并确认 PATH 中包含 node.exe。", "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
             string entry = Path.Combine(_appDir, "src", "server.mjs");
@@ -495,7 +597,7 @@ namespace XiaoJingStudio
                 if (_serverProc.HasExited) break;
                 Thread.Sleep(200);
             }
-            MessageBox.Show("本地服务启动超时，请查看日志：\n" + _logFile, "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!silent) MessageBox.Show("本地服务启动超时，请查看日志：\n" + _logFile, "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
 

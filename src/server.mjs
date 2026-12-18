@@ -190,14 +190,6 @@ export function createXiaoJingApp({
   const screenWatcher = createScreenWatcher({ dataDir, visionEngine, ...(spawnImpl ? { spawnImpl } : {}) });
   const systemAudio = createSystemAudioService({ configStore, traceHub, fetchImpl, ...(spawnImpl ? { spawnImpl } : {}) });
   const watchTogether = createWatchTogetherService({ configStore, screenWatcher, visionEngine, llmEngine, personaEngine, stickerStore, ttsClient, systemAudio, traceHub });
-  let reminderService = null;
-  const qqService = createQqOneBotService({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
-    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, interestLoop, humanVerify,
-    groupAmbient, stickerStore, getReminderService: () => reminderService,
-    fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
-  });
-  reminderService = createReminderService({ dataDir, qqService, traceHub });
   const selfEvolution = createSelfEvolutionEngine({
     appRoot: APP_ROOT,
     dataDir,
@@ -210,6 +202,14 @@ export function createXiaoJingApp({
     selfSkills,
     traceHub,
   });
+  let reminderService = null;
+  const qqService = createQqOneBotService({
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
+    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, interestLoop, humanVerify,
+    groupAmbient, stickerStore, getReminderService: () => reminderService,
+    fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
+  });
+  reminderService = createReminderService({ dataDir, qqService, traceHub });
   const autonomousLoop = createAutonomousLoop({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, traceHub,
   });
@@ -217,7 +217,7 @@ export function createXiaoJingApp({
   const directChatService = createDirectChatService({
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
     memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, dataDir,
+    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, selfEvolution, dataDir,
   });
   const routes = new Map([
     ...createCoreRoutes({

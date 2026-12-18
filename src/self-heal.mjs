@@ -1,0 +1,173 @@
+/**
+ * 小鲸受控自我修复模块（方案 B：低风险解析白名单限额全自动 + 其余走人工审批）。
+ *
+ * 硬性安全约束（本文件本身亦在 evolution-guard.mjs 禁止修改红线内）：
+ *   1. 仅极窄非安全解析白名单允许自动合入，核心安全/鉴权/外发/记忆模块永远走审批；
+ *   2. 自动合入必须同时满足：≤2 文件、累计改动 ≤60 行、零危险静态扫描、每日最多 1 次、
+ *      且在隔离沙盒中 100% 通过语法与全量离线测试；
+ *   3. 每次落地必留 SHA-256 快照，并通过 restart-request.json 通知启动器带看门狗热重启。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { atomicWriteFile } from './config.mjs';
+import { assertAllowedCodeTarget, buildSimpleDiff, normalizeRelPath, scanCodeSafety } from './evolution-guard.mjs';
+
+export const AUTO_HEAL_ALLOWLIST = new Set([
+  'src/web-explore.mjs',
+  'src/explore-cache.mjs',
+  'src/auto-grounding.mjs',
+  'src/interest-loop.mjs',
+]);
+export const AUTO_HEAL_MAX_CHANGED_LINES = 60;
+export const AUTO_HEAL_MAX_FILES = 2;
+export const AUTO_HEAL_DAILY_LIMIT = 1;
+
+const DOMAIN_HINTS = [
+  { re: /维基|wikipedia|侧边栏|小号字体|浅色模式|壳子|网页正文|抓取|readpage|html|ddg|bing|rss/i, files: ['src/web-explore.mjs', 'src/explore-cache.mjs'] },
+  { re: /摘要|要点|keyfacts|卡片|extractkeyfacts|spill|缓存|模板/i, files: ['src/explore-cache.mjs', 'src/interest-loop.mjs'] },
+  { re: /括号|url|链接|截断|短链|b23|bili2233|直取|auto-grounding|read_url/i, files: ['src/auto-grounding.mjs', 'src/proactive-search.mjs'] },
+  { re: /顺链|探索闭环|兴趣|b站视频|bilibili\.com\/video|自主上网/i, files: ['src/interest-loop.mjs', 'src/web-explore.mjs'] },
+  { re: /识图|视觉|vision|冷却熔断|弹窗|降级/i, files: ['src/vision.mjs', 'src/llm.mjs'] },
+  { re: /早报|定时|唤醒|自主循环|autonomous/i, files: ['src/autonomous.mjs'] },
+];
+
+export function shanghaiDateKey(now = Date.now()) {
+  return new Date(now).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+}
+
+export function readSelfHealState(dataDir) {
+  const file = path.join(dataDir, 'evolution', 'self-heal-state.json');
+  try {
+    if (!fs.existsSync(file)) return { date: shanghaiDateKey(), autoAppliedCount: 0, history: [] };
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const today = shanghaiDateKey();
+    const sameDay = raw?.date === today;
+    return {
+      date: today,
+      autoAppliedCount: sameDay ? Math.max(0, Number(raw?.autoAppliedCount || 0)) : 0,
+      history: Array.isArray(raw?.history) ? raw.history.slice(0, 30) : [],
+    };
+  } catch {
+    return { date: shanghaiDateKey(), autoAppliedCount: 0, history: [] };
+  }
+}
+
+export function recordAutoHealApplied(dataDir, { proposalId = '', snapshotId = '', title = '', files = [] } = {}) {
+  const evoDir = path.join(dataDir, 'evolution');
+  fs.mkdirSync(evoDir, { recursive: true });
+  const state = readSelfHealState(dataDir);
+  state.autoAppliedCount += 1;
+  state.history.unshift({
+    at: new Date().toISOString(),
+    proposalId,
+    snapshotId,
+    title: String(title || '').slice(0, 80),
+    files: [...new Set(files)],
+  });
+  state.history = state.history.slice(0, 30);
+  atomicWriteFile(path.join(evoDir, 'self-heal-state.json'), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o644 });
+  return state;
+}
+
+export function requestBackendRestart(dataDir, { reason = '', snapshotId = '', proposalId = '' } = {}) {
+  const evoDir = path.join(dataDir, 'evolution');
+  fs.mkdirSync(evoDir, { recursive: true });
+  const signalFile = path.join(evoDir, 'restart-request.json');
+  const payload = {
+    requestedAt: new Date().toISOString(),
+    reason: String(reason || 'self_heal').slice(0, 160),
+    snapshotId: String(snapshotId || '').trim(),
+    proposalId: String(proposalId || '').trim(),
+  };
+  atomicWriteFile(signalFile, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o644 });
+  return { ok: true, signalFile, payload };
+}
+
+function extractSearchKeywords(text) {
+  const s = String(text || '').toLowerCase();
+  const out = [];
+  for (const m of s.matchAll(/[a-z_][a-z0-9_.-]{2,32}/g)) {
+    if (!['the', 'and', 'for', 'with', 'error', 'failed', 'http', 'https', 'true', 'false'].includes(m[0])) out.push(m[0]);
+  }
+  for (const m of s.matchAll(/[\u4e00-\u9fff]{2,6}/g)) out.push(m[0]);
+  return [...new Set(out)].slice(0, 16);
+}
+
+/** 围绕命中行号抽取源码片段，避免大文件被死截前 6000 字 */
+export function locateRelevantSourceSnippets(appRoot, { goal = '', errorLines = [], targetFiles = [], maxFiles = 3, maxCharsPerFile = 6500 } = {}) {
+  const combined = `${goal}\n${(errorLines || []).join('\n')}`;
+  const picked = [];
+  const addSafe = (rel) => {
+    try {
+      const { norm, abs } = assertAllowedCodeTarget(appRoot, rel);
+      if (fs.existsSync(abs) && !picked.some((p) => p.norm === norm)) picked.push({ norm, abs });
+    } catch {}
+  };
+
+  for (const f of (targetFiles || [])) addSafe(f);
+  for (const m of combined.matchAll(/\b((?:src|ui)\/[A-Za-z0-9._/-]+\.(?:mjs|js|css|html))\b/gi)) addSafe(m[1]);
+  for (const hint of DOMAIN_HINTS) {
+    if (hint.re.test(combined)) hint.files.forEach(addSafe);
+  }
+  if (!picked.length) ['src/web-explore.mjs', 'src/explore-cache.mjs', 'src/auto-grounding.mjs'].forEach(addSafe);
+
+  const keywords = extractSearchKeywords(combined);
+  return picked.slice(0, maxFiles).map(({ norm, abs }) => {
+    const content = fs.readFileSync(abs, 'utf8');
+    if (content.length <= maxCharsPerFile) return { file: norm, snippet: content };
+    const lines = content.split('\n');
+    const hitLines = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const low = lines[i].toLowerCase();
+      if (keywords.some((k) => low.includes(k))) hitLines.push(i);
+    }
+    if (!hitLines.length) return { file: norm, snippet: content.slice(0, maxCharsPerFile) };
+    const ranges = [];
+    for (const idx of hitLines.slice(0, 8)) {
+      const start = Math.max(0, idx - 18);
+      const end = Math.min(lines.length, idx + 28);
+      const prev = ranges[ranges.length - 1];
+      if (prev && start <= prev[1] + 4) prev[1] = Math.max(prev[1], end);
+      else ranges.push([start, end]);
+    }
+    const parts = [];
+    let total = 0;
+    for (const [s, e] of ranges) {
+      const chunk = `// lines ${s + 1}-${e}\n${lines.slice(s, e).join('\n')}`;
+      if (total + chunk.length > maxCharsPerFile && parts.length) break;
+      parts.push(chunk.slice(0, Math.max(800, maxCharsPerFile - total)));
+      total += chunk.length;
+    }
+    return { file: norm, snippet: parts.join('\n...\n') };
+  });
+}
+
+/** 严格评估提案是否满足方案 B 白名单全自动合入资格 */
+export function evaluateAutoHealEligibility({ appRoot, edits = [], verification = null, autoHealCountToday = 0 } = {}) {
+  const reasons = [];
+  if (!Array.isArray(edits) || !edits.length) return { eligible: false, changedLines: 0, files: [], reasons: ['无有效改动'] };
+  if (autoHealCountToday >= AUTO_HEAL_DAILY_LIMIT) {
+    reasons.push(`今日自动合入已达上限（${AUTO_HEAL_DAILY_LIMIT} 次），已转人工审批`);
+  }
+  const files = [];
+  let changedLines = 0;
+  for (const e of edits) {
+    let norm = '';
+    try { norm = assertAllowedCodeTarget(appRoot, e.file).norm; } catch (err) {
+      reasons.push(String(err?.message || err));
+      continue;
+    }
+    if (!files.includes(norm)) files.push(norm);
+    if (!AUTO_HEAL_ALLOWLIST.has(norm)) reasons.push(`${norm} 不在自动修复白名单内，需老爹人工审批`);
+    const safety = scanCodeSafety(e.replacement);
+    if (!safety.ok) reasons.push(`安全扫描拦截：${safety.issues.join('；')}`);
+    const diff = buildSimpleDiff(String(e.target || ''), String(e.replacement || ''));
+    changedLines += diff.changedLines;
+  }
+  if (files.length > AUTO_HEAL_MAX_FILES) reasons.push(`单次改动文件数(${files.length})超出自动合入上限(${AUTO_HEAL_MAX_FILES})`);
+  if (changedLines > AUTO_HEAL_MAX_CHANGED_LINES) reasons.push(`累计改动行数(${changedLines})超出自动合入上限(${AUTO_HEAL_MAX_CHANGED_LINES})`);
+  if (!verification?.ok || !verification?.testsExecuted || !verification?.testsOk) {
+    reasons.push('尚未通过隔离沙盒全量离线测试');
+  }
+  return { eligible: reasons.length === 0, changedLines, files, reasons: [...new Set(reasons)] };
+}
