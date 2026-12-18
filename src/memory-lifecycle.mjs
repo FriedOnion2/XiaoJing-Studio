@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
+import { formatProvenanceStamp } from './memory-v2.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
 import { resolveMemoryTrust } from './memory.mjs';
 
@@ -210,10 +211,13 @@ export function createMemoryLifecycle({
   function buildOpenLoopsBlock({ maxChars = 320 } = {}) {
     const open = listOpenLoops({ status: 'open' }).slice(0, 5);
     if (!open.length) return '';
-    const lines = ['【未完待续 / 悬念备忘（合适时机可自然接续，完成后别再重复提）】'];
+    const nowMs = Date.now();
+    const lines = ['【未完待续 / 悬念备忘（已标注真实发生日期，切勿把数天前遗留说成“昨晚”；完成后别再重复提）】'];
     let used = lines[0].length;
     for (const it of open) {
-      const line = `- ${it.text}${it.ref ? ` (${it.ref})` : ''}`;
+      const stamp = formatProvenanceStamp(it.createdAt || it.updatedAt, nowMs);
+      const tag = stamp ? `[${stamp}] ` : '';
+      const line = `- ${tag}${it.text}${it.ref ? ` (${it.ref})` : ''}`;
       if (used + line.length + 1 > maxChars) break;
       lines.push(line);
       used += line.length + 1;

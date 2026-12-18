@@ -80,7 +80,7 @@ function mapVideoCard(v) {
   };
 }
 
-export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, home = os.homedir(), dataDir = '', lookupImpl } = {}) {
+export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, home = os.homedir(), dataDir = '', lookupImpl, videoWatcher = null } = {}) {
   const readAcc = () => loadBiliAccountReadOnly(home, dataDir);
   function resolveBiliHeaders(allowAuthenticated = true) {
     if (!allowAuthenticated) {
@@ -256,8 +256,35 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
 
     let visualSummary = '';
     let visionModel = '';
+    let watchMode = 'storyboard';
+    const canDeepDash = Boolean(videoWatcher?.watchBiliDash && v.cid && v.bvid && (!transcriptSnippet || !storyboardUrls.length || allowAuthenticated));
+    if (canDeepDash) {
+      try {
+        const dashRes = await videoWatcher.watchBiliDash({
+          bvid: v.bvid,
+          cid: v.cid,
+          title: v.title,
+          author: v.author,
+          durationSec: Number(v.durationSec || v.duration || 0),
+          headers: reqHeaders,
+          needAudio: !transcriptSnippet,
+          needVideo: Boolean(visionEngine?.describeImages),
+          channel,
+          correlationId,
+        });
+        if (dashRes?.ok) {
+          if (!transcriptSnippet && dashRes.transcript) transcriptSnippet = dashRes.transcript.slice(0, 1400);
+          if (dashRes.visualSummary) {
+            visualSummary = dashRes.visualSummary;
+            visionModel = dashRes.visionModel || '';
+            watchMode = 'dash_ffmpeg';
+          }
+        }
+      } catch {}
+    }
+
     const mediaUrls = [v.pic, ...storyboardUrls].filter(Boolean).slice(0, 3);
-    if (visionEngine?.describeImages && mediaUrls.length) {
+    if (!visualSummary && visionEngine?.describeImages && mediaUrls.length) {
       const vis = await visionEngine.describeImages({
         urls: mediaUrls,
         headers: { referer: 'https://www.bilibili.com/' },
@@ -270,11 +297,35 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
         visionModel = vis.model || '';
       }
     }
+    if (watchMode !== 'dash_ffmpeg' && (transcriptSnippet || visualSummary)) {
+      try {
+        videoWatcher?.saveVideoResource?.({
+          sourceId: v.bvid,
+          title: v.title,
+          author: v.author,
+          durationSec: Number(v.durationSec || v.duration || 0),
+          visualSummary,
+          transcript: transcriptSnippet,
+        });
+      } catch {}
+    }
+
+    const summaryText = [
+      `【B站视频】《${v.title}》（UP：${v.author} · ${v.bvid}）`,
+      v.desc ? `【简介】${String(v.desc).slice(0, 260)}` : '',
+      visualSummary ? `【画面观感（${watchMode === 'dash_ffmpeg' ? '高清分镜' : '雪碧图'}）】${visualSummary}` : '',
+      transcriptSnippet ? `【完整口播/字幕摘录】\n${transcriptSnippet.slice(0, 1200)}` : '',
+      danmakuSample.length ? `【弹幕反应】${danmakuSample.slice(0, 8).join(' / ')}` : '',
+      hotComments.length ? `【高赞热评】${hotComments.slice(0, 4).join(' | ')}` : '',
+    ].filter(Boolean).join('\n');
 
     return {
       ok: true,
+      detail: v,
+      summaryText,
       video: {
         ...v,
+        watchMode,
         storyboardCount: storyboardUrls.length,
         hotComments,
         danmakuSample,

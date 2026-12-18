@@ -9,9 +9,9 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
 import { searchPublicImages } from './outbound-image.mjs';
 
-const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
-const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
-const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL|SEND_IMAGE|STICKER)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
+const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL|SEND_IMAGE|STICKER)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
 
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
@@ -67,6 +67,8 @@ export function parseProactiveDirectives(text, maxCount = 2) {
       const bv = /(BV[0-9A-Za-z]{10})/.exec(payload);
       if (!bv) continue;
       item = { kind: 'bili_video', bvid: bv[1] };
+    } else if (kindRaw === 'WATCH_VIDEO') {
+      item = { kind: 'watch_video', target: rawPayload.slice(0, 320) };
     } else if (kindRaw === 'MCP') {
       const mm = /^([A-Za-z0-9_-]+)[./:]([A-Za-z0-9_.-]+)(?:\s+([\s\S]+))?$/.exec(payload);
       if (!mm) continue;
@@ -146,6 +148,7 @@ export async function executeProactiveLookup({
   sendGroupMessage = null,
   allowSelfHeal = false,
   selfEvolution = null,
+  videoWatcher = null,
   queryText = '',
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
@@ -217,6 +220,26 @@ export async function executeProactiveLookup({
         text: `【QQ 群主动发言调用失败】${String(err?.message || err).slice(0, 120)}。请如实告诉老爹群通道暂时没连上或发送报错，不要编造已发送。`,
         info: { engine: 'qq_group_send_err', count: 0 },
       };
+    }
+  }
+  if (directive.kind === 'watch_video') {
+    if (!allowBrowser || !videoWatcher || channel === 'qq_group') return { text: '', info: null };
+    const bv = /(BV[0-9A-Za-z]{10})/.exec(directive.target || '');
+    if (bv && biliExplorer?.fetchVideoRichContext) {
+      const res = await biliExplorer.fetchVideoRichContext(bv[1], { visionEngine, channel, correlationId, allowAuthenticated: true });
+      return { text: res?.summaryText || `【B站视频】${res?.video?.title || bv[1]}`, info: { engine: `bili_watch:${res?.video?.watchMode || 'rich'}`, count: 1 } };
+    }
+    try {
+      const r = await videoWatcher.watchLocalVideo(directive.target, { channel, correlationId });
+      if (!r?.ok) return { text: '【本地看视频未提取到画面或音轨】请确认本机已装 ffmpeg 或文件格式有效。', info: { engine: 'video_watch_empty', count: 0 } };
+      const body = [
+        `【本地视频完整观影记录】（时长 ${Math.floor((r.durationSec || 0) / 60)}分${(r.durationSec || 0) % 60}秒）`,
+        r.visualSummary ? `画面主线（3×3高清分镜）：${r.visualSummary}` : '',
+        r.transcript ? `完整口播转写（8096 ASR）：\n${r.transcript.slice(0, 1400)}` : '',
+      ].filter(Boolean).join('\n');
+      return { text: body, info: { engine: 'video_watch_local', count: 1 } };
+    } catch (err) {
+      return { text: `【本地看视频失败】${String(err?.message || err).slice(0, 120)}`, info: { engine: 'video_watch_err', count: 0 } };
     }
   }
   if (directive.kind === 'self_heal') {
@@ -372,6 +395,9 @@ function directiveKey(d) {
   if (d.kind === 'bili_video') {
     return `${d.kind}:${String(d.bvid || '').trim()}`;
   }
+  if (d.kind === 'watch_video') {
+    return `${d.kind}:${String(d.target || '').trim().toLowerCase()}`;
+  }
   if (d.kind === 'find_source') {
     return `${d.kind}:${d.box2d ? d.box2d.join(',') : 'full'}:${String(d.watermark || '').trim().toLowerCase()}`;
   }
@@ -422,6 +448,7 @@ export async function runChatWithProactiveSearch({
   allowedGroupIds = [],
   allowSelfHeal = false,
   selfEvolution = null,
+  videoWatcher = null,
   queryText = '',
   traceHub = null,
   channel = 'direct',
@@ -557,6 +584,7 @@ export async function runChatWithProactiveSearch({
       sendGroupMessage,
       allowSelfHeal: selfHealEnabled,
       selfEvolution,
+      videoWatcher,
       queryText: queryText || userText,
       webExplorer,
       biliExplorer,

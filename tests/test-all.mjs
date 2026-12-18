@@ -7,6 +7,7 @@ import { registerExploreBiliSearchTests } from './suites/explore-bili-search.mjs
 import { registerAutonomousVisionQqTests } from './suites/autonomous-vision-qq.mjs';
 import { registerMemoryGraphPprTests } from './suites/memory-graph-ppr.mjs';
 import { registerSelfHealTests } from './suites/self-heal.mjs';
+import { registerVideoWatchAndMemoryV2Tests } from './suites/video-watch-and-memory-v2.mjs';
 
 const results = [];
 const failed = [];
@@ -24,6 +25,7 @@ try {
   await registerAutonomousVisionQqTests(test);
   await registerMemoryGraphPprTests(test);
   await registerSelfHealTests(test);
+  await registerVideoWatchAndMemoryV2Tests(test);
 } finally {
   cleanupTempDirs();
 }

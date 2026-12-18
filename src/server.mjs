@@ -41,6 +41,7 @@ import { createReminderService } from './reminders.mjs';
 import { createScreenWatcher } from './screen-watch.mjs';
 import { createWatchTogetherService } from './watch-together.mjs';
 import { createSystemAudioService } from './system-audio.mjs';
+import { createVideoWatchService } from './video-watch.mjs';
 import { probeLocalEmbeddingOnFirstBoot } from './onboarding.mjs';
 import { sendJson } from './routes/http.mjs';
 import { createCoreRoutes } from './routes/core-routes.mjs';
@@ -137,7 +138,6 @@ export function createXiaoJingApp({
     ...(lookupImpl ? { lookupImpl } : {}),
     ...(renderImpl ? { renderImpl } : {}),
   });
-  const biliExplorer = createBiliExplorer(traceHub, { fetchImpl, dataDir });
   const visionEngine = createVisionEngine({
     configStore,
     traceHub,
@@ -147,6 +147,14 @@ export function createXiaoJingApp({
     ...(spawnImpl ? { spawnImpl } : {}),
     ...(lookupImpl ? { lookupImpl } : {}),
   });
+  const videoWatcher = createVideoWatchService({
+    dataDir,
+    visionEngine,
+    traceHub,
+    fetchImpl,
+    ...(spawnImpl ? { spawnImpl } : {}),
+  });
+  const biliExplorer = createBiliExplorer(traceHub, { fetchImpl, dataDir, videoWatcher });
   const selfSkills = createSelfSkillsStore({ dataDir, traceHub });
   const ttsClient = createTtsClient(configStore, { fetchImpl });
   const exploreCache = createExploreCache(dataDir);
@@ -205,7 +213,7 @@ export function createXiaoJingApp({
   let reminderService = null;
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
-    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, interestLoop, humanVerify,
+    webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
     groupAmbient, stickerStore, getReminderService: () => reminderService,
     fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });
@@ -217,7 +225,7 @@ export function createXiaoJingApp({
   const directChatService = createDirectChatService({
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
     memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, selfEvolution, dataDir,
+    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, selfEvolution, videoWatcher, dataDir,
   });
   const routes = new Map([
     ...createCoreRoutes({

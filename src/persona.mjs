@@ -312,7 +312,7 @@ export function createPersonaEngine(configStore) {
         ? '\n  [[RECALL_ARCHIVE: 关键词]]（翻查你自己的历史日记、研究笔记与旧会话冷档案，仅限私域）'
         : '';
       const browserLine = allowBrowserDirective
-        ? '\n  [[BROWSE: https://...]]（调用你专属的真实浏览器打开动态页面、滚动读取并截图识图，仅限主人私聊）'
+        ? '\n  [[BROWSE: https://...]]（调用你专属的真实浏览器打开动态页面、滚动读取并截图识图，仅限主人私聊）\n  [[WATCH_VIDEO: 本地视频路径或BV号]]（真正看视频：ffmpeg抽3×3高清分镜 + 本机8096语音转写完整口播，仅限主人私聊/独立舱）'
         : '';
       const findSourceLine = allowFindSourceDirective
         ? '\n  [[FIND_SOURCE: {"box_2d":[ymin,xmin,ymax,xmax],"watermark":"水印/作者ID"}]]（对当前/近期图片反查出处、画师或番剧；遇手机截图/多格拼图先用 box_2d 0..1000 框出主体去杂边再搜，整图写 [[FIND_SOURCE: 原图]]）'
