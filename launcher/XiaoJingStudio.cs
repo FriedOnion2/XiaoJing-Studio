@@ -634,28 +634,27 @@ namespace XiaoJingStudio
                 if (string.IsNullOrEmpty(node)) return;
 
                 string logsDir = Path.Combine(_appDir, "data", "logs");
+                string slTmp = Path.Combine(_appDir, "data", "tmp", "snowluma");
                 Directory.CreateDirectory(logsDir);
+                Directory.CreateDirectory(slTmp);
                 string slLog = Path.Combine(logsDir, "snowluma-managed.log");
-                AppendLog("[SnowLuma] Starting integrated SnowLuma: " + node + " " + entry);
+                AppendLog("[SnowLuma] Starting integrated SnowLuma (file-redirected): " + node + " " + entry);
 
+                // 直接由系统句柄重定向到日志文件，避免父进程内存管道在强杀启动器后写满阻塞导致 SnowLuma 假死
                 var psi = new ProcessStartInfo
                 {
-                    FileName = node,
-                    Arguments = "index.mjs",
+                    FileName = "cmd.exe",
+                    Arguments = "/c \"\"" + node + "\" index.mjs >> \"" + slLog + "\" 2>&1\"",
                     WorkingDirectory = slDir,
                     UseShellExecute = false,
                     CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8
+                    RedirectStandardOutput = false,
+                    RedirectStandardError = false
                 };
+                psi.EnvironmentVariables["TEMP"] = slTmp;
+                psi.EnvironmentVariables["TMP"] = slTmp;
                 _snowlumaProc = new Process { StartInfo = psi };
-                _snowlumaProc.OutputDataReceived += (s, e) => { if (e.Data != null) try { File.AppendAllText(slLog, e.Data + Environment.NewLine, Encoding.UTF8); } catch { } };
-                _snowlumaProc.ErrorDataReceived += (s, e) => { if (e.Data != null) try { File.AppendAllText(slLog, "[ERR] " + e.Data + Environment.NewLine, Encoding.UTF8); } catch { } };
                 _snowlumaProc.Start();
-                _snowlumaProc.BeginOutputReadLine();
-                _snowlumaProc.BeginErrorReadLine();
 
                 var sw = Stopwatch.StartNew();
                 while (sw.ElapsedMilliseconds < 8000)
@@ -671,7 +670,26 @@ namespace XiaoJingStudio
 
         private void StopSnowLuma()
         {
-            try { if (_snowlumaProc != null && !_snowlumaProc.HasExited) { _snowlumaProc.Kill(); _snowlumaProc.WaitForExit(3000); } } catch { }
+            try
+            {
+                if (_snowlumaProc != null && !_snowlumaProc.HasExited)
+                {
+                    try
+                    {
+                        var tk = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "taskkill.exe",
+                            Arguments = "/T /F /PID " + _snowlumaProc.Id,
+                            UseShellExecute = false,
+                            CreateNoWindow = true
+                        });
+                        if (tk != null) tk.WaitForExit(3000);
+                    }
+                    catch { }
+                    if (!_snowlumaProc.HasExited) { _snowlumaProc.Kill(); _snowlumaProc.WaitForExit(2000); }
+                }
+            }
+            catch { }
             _snowlumaProc = null;
         }
 
