@@ -46,6 +46,19 @@ function cleanQuery(text) {
     .slice(0, 90);
 }
 
+export function extractFirstUrl(text) {
+  const m = /(https?:\/\/[^\s<>"'`）\]】]+)/i.exec(String(text ?? ''));
+  if (!m) return '';
+  let url = m[1].replace(/[.,;:!?，。；：！？]+$/, '');
+  while (url.endsWith(')')) {
+    const opens = (url.match(/\(/g) || []).length;
+    const closes = (url.match(/\)/g) || []).length;
+    if (closes > opens) url = url.slice(0, -1);
+    else break;
+  }
+  return url;
+}
+
 export function detectOnlineIntent(text, { forceSearch = false, allowBlindWebSearch = false } = {}) {
   const raw = String(text ?? '').trim();
   if (!raw) return null;
@@ -53,8 +66,8 @@ export function detectOnlineIntent(text, { forceSearch = false, allowBlindWebSea
   const bvMatch = /(BV[0-9A-Za-z]{10})/.exec(raw);
   if (bvMatch) return { kind: 'bili_video', bvid: bvMatch[1] };
 
-  const urlMatch = /(https?:\/\/[^\s<>"'`）)】\]]+)/i.exec(raw);
-  if (urlMatch) return { kind: 'web_url', url: urlMatch[1] };
+  const foundUrl = extractFirstUrl(raw);
+  if (foundUrl) return { kind: 'web_url', url: foundUrl };
 
   if (BILI_RE.test(raw)) {
     if (/热门|热榜|排行榜|有什么好看/.test(raw)) return { kind: 'bili_popular' };

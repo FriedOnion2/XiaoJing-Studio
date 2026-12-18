@@ -650,7 +650,7 @@ export function createAutonomousLoop({
 
     const corrId = traceHub.newCorrelationId('brief');
     const shouldUseLlm = useLlm !== null ? Boolean(useLlm) : Boolean(cfg.autonomous?.useLlmOnWake && llmEngine?.chat);
-    const parsedItems = [...String(browseSnippet || '').matchAll(/^\d+\.\s*\[([^\]]+)\]\((https?:\/\/[^)]+)\)/gm)].slice(0, 6);
+    const parsedItems = [...String(browseSnippet || '').matchAll(/^\d+\.\s*\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^()\s]*\))+)\)/gm)].slice(0, 6);
     let briefText = '';
     if (shouldUseLlm && llmEngine?.chat) {
       try {

@@ -1076,6 +1076,20 @@ await test('proactive-search: 模型答不上来主动 [[SEARCH:]] 与盲区兜�
       assert.equal(page.mode, 'wikipedia_api');
       assert.ok(page.text.includes('Japanese singer') && !page.text.includes('light mode'));
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+
+    // 4) detectOnlineIntent 保留带成对括号的维基百科 URL，且剥离外层多余右括号与句尾标点
+    assert.deepEqual(detectOnlineIntent('https://en.wikipedia.org/wiki/Ado_(singer)'), {
+      kind: 'web_url',
+      url: 'https://en.wikipedia.org/wiki/Ado_(singer)',
+    });
+    assert.deepEqual(detectOnlineIntent('看看 (https://en.wikipedia.org/wiki/Ado_(singer))。'), {
+      kind: 'web_url',
+      url: 'https://en.wikipedia.org/wiki/Ado_(singer)',
+    });
+    assert.deepEqual(detectOnlineIntent('参考 (https://example.com/path)'), {
+      kind: 'web_url',
+      url: 'https://example.com/path',
+    });
   });
 
   await test('interest-loop: B站视频页自动走 biliExplorer 富上下文，顺链跳过 Main_Page 且喂清洗正文给模型', async () => {

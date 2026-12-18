@@ -577,7 +577,7 @@ if ($h -ne [IntPtr]::Zero) {
         const date = files[0].slice('DAILY-BROWSE-'.length, -3);
         const md = fs.readFileSync(path.join(autoDir, files[0]), 'utf8');
         const readSec = md.split(/^##\s+看完的内容/m)[1]?.split(/^##\s+/m)[0] || '';
-        const readTitles = [...readSec.matchAll(/^\d+\.\s+\[(.+?)\]\(https?:\/\/[^)]+\)/gm)].map((m) => m[1].trim()).slice(0, 4);
+        const readTitles = [...readSec.matchAll(/^\d+\.\s+\[(.+?)\]\(https?:\/\/(?:[^\s()]|\([^()\s]*\))+\)/gm)].map((m) => m[1].trim()).slice(0, 4);
         if (readTitles.length) lines.push(`- ${date} 夜班已读完：${readTitles.join('；')}`);
       }
     } catch {}
