@@ -24,27 +24,132 @@ function safeSlug(text) {
     .slice(0, 32) || 'page';
 }
 
-/** 从较长正文中提取高信息密度句子作为 3 条关键事实（零模型费用） */
-export function extractKeyFacts(text, maxFacts = 3) {
-  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
-  if (!clean) return [];
-  const rawSents = clean
-    .split(/(?<=[。！？.!?])\s+|\n+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 18 && s.length <= 220);
+const BOILERPLATE_SENT_RE = new RegExp([
+  '^(?:登录|注册|首页|导航|隐私政策|版权所有|cookie|copyright|sign in|subscribe|log in|create account|donate)',
+  'Jump to content',
+  'This page always uses small font size',
+  'The content is as wide as possible for your browser window',
+  'This page is always in light mode',
+  'Personal tools\\s+Donate',
+  'Want to learn how to successfully edit Wikipedia',
+  'A request that this article be renamed',
+  'Please do not move this article until',
+  '\\b\\d+\\s*(?:languages|种语言)\\b[\\s\\S]{0,180}(?:Edit links|编辑链接)',
+  '此条目(?:需要补充更多|可参照|含有|可能包含)',
+  '请协助补充多方面|无法查证的内容可能会|致使用者：请搜索一下条目的标题|请勿直接提交机械翻译',
+  '提示\\s*[:：]\\s*此条目的主题不是|关于其他含有.{0,24}请见',
+  '综合排序\\s+最多播放|分区筛选维护升级|商务合作\\s*[:：]|关注我，看懂别人',
+  '这里记录每周值得分享的科技内容|本周刊开源.*欢迎投稿|《谁在招人》|封面图.*(?:建筑|文化馆|艺术馆)',
+].join('|'), 'i');
 
-  const facts = [];
+export function isBoilerplateSentence(sentence) {
+  const s = String(sentence ?? '').trim();
+  if (!s) return true;
+  if (BOILERPLATE_SENT_RE.test(s)) return true;
+  // 连续 3 个以上视频时长码（如 02:09 ... 01:45 ... 02:02）属于侧边栏/推荐视频列表
+  const timecodes = s.match(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g);
+  if (timecodes && timecodes.length >= 3) return true;
+  // 纯标题合集/语言名罗列（空格占比或短词极多，几乎没有谓语/标点）
+  if (s.length >= 90 && !/[，。！？；：,.!?;:]/.test(s) && s.split(/\s+/).length >= 14) return true;
+  return false;
+}
+
+function extractTitleTokens(title = '') {
+  const clean = String(title ?? '')
+    .replace(/\s*[-–—|｜_]\s*(?:Wikipedia|维基百科.*|哔哩哔哩.*|bilibili.*|GitHub.*)$/i, '')
+    .toLowerCase();
+  const out = [];
+  for (const m of clean.matchAll(/[a-z0-9]{2,}/g)) {
+    if (!['the', 'and', 'for', 'with', 'from', 'singer', 'page', 'wiki'].includes(m[0])) out.push(m[0]);
+  }
+  for (const m of clean.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    const w = m[0];
+    if (w.length <= 4) out.push(w);
+    else {
+      for (let i = 0; i <= w.length - 2 && out.length < 16; i += 2) out.push(w.slice(i, i + 2));
+    }
+  }
+  return [...new Set(out)].slice(0, 12);
+}
+
+/** 从较长正文中过滤页面壳子并提取高信息密度句子作为关键事实（零模型费用） */
+export function extractKeyFacts(text, maxFacts = 3, { title = '' } = {}) {
+  const raw = String(text ?? '').replace(/\r/g, '').trim();
+  if (!raw) return [];
+  // 切掉明显串台的顺链尾注，避免顺链搜索页反客为主
+  const mainBody = raw.split(/\n+---\s*顺链延伸阅读：/)[0] || raw;
+  const rawChunks = mainBody
+    .split(/\n+/)
+    .flatMap((para) => para.trim().split(/(?<=[。！？.!?])\s+/))
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  const candidates = [];
   const seen = new Set();
-  for (const s of rawSents) {
-    if (/^(?:登录|注册|首页|导航|隐私政策|版权所有|cookie|copyright|sign in|subscribe)/i.test(s)) continue;
+  const titleTokens = extractTitleTokens(title);
+  for (let i = 0; i < rawChunks.length; i += 1) {
+    let s = rawChunks[i];
+    if (s.length > 260) {
+      // 超长段落截到首个合理句末或 220 字，不再整段丢弃
+      const cut = s.slice(0, 220);
+      const punc = Math.max(cut.lastIndexOf('。'), cut.lastIndexOf('. '), cut.lastIndexOf('；'), cut.lastIndexOf('，'));
+      s = (punc >= 50 ? cut.slice(0, punc + 1) : cut).trim();
+    }
+    if (s.length < 18 || s.length > 240) continue;
+    if (isBoilerplateSentence(s)) continue;
     const fp = s.slice(0, 24).toLowerCase();
     if (seen.has(fp)) continue;
     seen.add(fp);
-    facts.push(s);
-    if (facts.length >= maxFacts) break;
+
+    const low = s.toLowerCase();
+    let score = 1;
+    // 命中标题关键词加分
+    const hits = titleTokens.filter((t) => low.includes(t)).length;
+    score += Math.min(3, hits) * 1.4;
+    // 含具体事实信号（年份/数字/专名/定义句式）加分
+    if (/\b(?:19|20)\d{2}\b|\d+(?:\.\d+)?[%万亿个次项年岁]/.test(s)) score += 0.8;
+    if (/是指|是一种|主要|因为|通过|发布|推出|出道|发现|提出|is a |was |released |debut|founded /i.test(s)) score += 0.7;
+    // 靠前正文轻微加分（避免丢掉开篇定义句）
+    if (candidates.length < 8) score += 0.45 - candidates.length * 0.04;
+    candidates.push({ idx: i, text: s, score });
   }
-  if (!facts.length && clean) facts.push(clean.slice(0, 180));
-  return facts;
+
+  if (!candidates.length) {
+    const fallback = rawChunks.find((s) => s.length >= 18 && !isBoilerplateSentence(s)) || mainBody.replace(/\s+/g, ' ').slice(0, 180);
+    return fallback ? [fallback.slice(0, 220)] : [];
+  }
+
+  const picked = [...candidates]
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .slice(0, maxFacts)
+    .sort((a, b) => a.idx - b.idx)
+    .map((c) => c.text);
+  return picked;
+}
+
+export function buildCleanExcerpt(text, maxChars = 1500, { title = '' } = {}) {
+  const raw = String(text ?? '').replace(/\r/g, '').trim();
+  if (!raw) return '';
+  const mainBody = raw.split(/\n+---\s*顺链延伸阅读：/)[0] || raw;
+  const imgMatch = raw.match(/【网页关键配图（[^】]+）】[\s\S]*$/);
+  const imgNote = imgMatch ? imgMatch[0].trim().slice(0, 320) : '';
+  const kept = [];
+  let len = 0;
+  for (const para of mainBody.split(/\n+/)) {
+    for (const seg of para.trim().split(/(?<=[。！？.!?])\s+/)) {
+      const s = seg.replace(/\s+/g, ' ').trim();
+      if (s.length < 14 || isBoilerplateSentence(s)) continue;
+      if (len + s.length + 1 > maxChars) {
+        if (!kept.length) kept.push(s.slice(0, maxChars));
+        return [...kept, imgNote].filter(Boolean).join('\n').slice(0, maxChars + 340);
+      }
+      kept.push(s);
+      len += s.length + 1;
+    }
+  }
+  const joined = kept.join('\n');
+  if (!joined) return extractKeyFacts(raw, 4, { title }).join('\n');
+  return [joined, imgNote].filter(Boolean).join('\n');
 }
 
 export function createExploreCache(dataDir) {
@@ -117,8 +222,9 @@ export function createExploreCache(dataDir) {
 
     fs.writeFileSync(cacheFile, fullBody, 'utf8');
 
-    const keyFacts = extractKeyFacts(rawText || snapshotText, 3);
-    const coreSummary = (keyFacts[0] || String(rawText || '').slice(0, 180)).slice(0, 200);
+    const keyFacts = extractKeyFacts(rawText || snapshotText, 3, { title });
+    const cleanExcerpt = buildCleanExcerpt(rawText || snapshotText, 1500, { title });
+    const coreSummary = (keyFacts[0] || cleanExcerpt.slice(0, 180) || String(rawText || '').slice(0, 180)).slice(0, 200);
     const compactText = [
       `【探索卡片】${title}`,
       url ? `来源：${url}` : '',
@@ -139,6 +245,7 @@ export function createExploreCache(dataDir) {
       source,
       coreSummary,
       keyFacts,
+      excerpt: cleanExcerpt,
       topLinks: (links || []).slice(0, 5),
       rawChars,
       digestChars,

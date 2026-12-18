@@ -51,6 +51,7 @@ export function createInterestLoop({
   memoryEngine,
   llmEngine,
   visionEngine = null,
+  biliExplorer = null,
   traceHub,
 }) {
   const graphFile = path.join(configStore.dataDir, 'interest-graph.json');
@@ -349,13 +350,37 @@ export function createInterestLoop({
       return s.length < 900 && /正在验证|验证成功，等待响应|verify you are human|just a moment|attention required|cf-chl|请开启\s*javascript|本月赠阅|免费额度已用完|剩余内容[^。\n]{0,16}订阅|开通会员|登录(?:后)?查看(?:全部|全文)|subscribe to (?:read|continue)|subscribers only|paywall|sign in to read/i.test(s);
     };
 
+    const isLowValueFollowLink = (u) => {
+      const s = String(u || '');
+      if (!/^https?:\/\//i.test(s)) return true;
+      return /(?:^https?:\/\/search\.bilibili\.com\/|\/wiki\/(?:Main_Page|Special:|Wikipedia:|Help:|Talk:|Category:|File:|Portal:|Template:|User:|首页)|\/(?:login|signin|register|signup|passport|search|tag|tags|archive|archives)(?:[/?#]|$))/i.test(s);
+    };
+
     // 2. 精读候选（第 1 条若撞安全验证/正文过短则自动顺延第 2/3 条）并走 Spill-to-Disk 落盘
     let top = filtered[0];
     let digest = null;
     for (let ci = 0; ci < filtered.length; ci += 1) {
       const cand = filtered[ci];
       let candDigest = null;
-      if (useEgo && cand.url) {
+      const biliBvMatch = /bilibili\.com\/video\/(BV[0-9A-Za-z]{8,14})/i.exec(String(cand.url || ''));
+      if (biliBvMatch && biliExplorer?.fetchVideoRichContext) {
+        try {
+          const rich = await biliExplorer.fetchVideoRichContext(biliBvMatch[1], {
+            visionEngine,
+            channel: 'autonomous',
+          });
+          if (rich?.ok && rich.summaryText && rich.summaryText.length >= 80) {
+            candDigest = exploreCache.spillAndSummarize({
+              title: rich.detail?.title || cand.title || chosen.topic,
+              url: cand.url || '',
+              source: `${usedChannel}:bili_rich`,
+              rawText: rich.summaryText,
+              links: [],
+            });
+          }
+        } catch {}
+      }
+      if (!candDigest && useEgo && cand.url) {
         try {
           const egoRes = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 3, followOneLink: true, captureScreenshot: false });
           if (egoRes.ok) candDigest = egoRes.digest;
@@ -371,7 +396,7 @@ export function createInterestLoop({
             rawText = page.text || rawText;
             links = page.links || [];
             pageImages = Array.isArray(page.images) ? page.images : [];
-            const extLink = links.find((l) => l?.url && l.url !== cand.url && !g.lowQualityDenylist.some((d) => String(l.url).toLowerCase().includes(d.toLowerCase())));
+            const extLink = links.find((l) => l?.url && l.url !== cand.url && !isLowValueFollowLink(l.url) && !g.lowQualityDenylist.some((d) => String(l.url).toLowerCase().includes(d.toLowerCase())));
             if (extLink && rawText.length >= 300) {
               try {
                 const subPage = await webExplorer.readPage({ url: extLink.url, renderJs: false, maxChars: 4500, autoEgoFallback: false });
@@ -422,11 +447,14 @@ export function createInterestLoop({
     if (useLlm && llmEngine) {
       try {
         const cfg = configStore.load();
+        const llmInput = digest.excerpt
+          ? `${digest.compactText}\n\n【清洗后正文摘录】\n${digest.excerpt}`
+          : digest.compactText;
         const llmRes = await llmEngine.chat({
           channel: 'autonomous',
           role: cfg.thinking?.applyToInterest !== false ? 'thinking' : 'chat',
-          system: '你是小鲸。请把下面的探索摘要提炼成不超过 180 字的中文知识卡片，说人话、讲清事实、不编造未出现的内容。',
-          messages: [{ role: 'user', content: digest.compactText }],
+          system: '你是小鲸。请把下面的探索摘要与正文摘录提炼成不超过 180 字的中文知识卡片，优先提炼主题本身的核心事实，忽略导航/皮肤设置/推荐列表等页面壳子，说人话、不编造未出现的内容。',
+          messages: [{ role: 'user', content: llmInput }],
           stream: false,
         });
         if (llmRes.text?.trim()) cardText = llmRes.text.trim().slice(0, 200);

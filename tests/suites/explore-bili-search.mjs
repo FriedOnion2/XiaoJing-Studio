@@ -13,10 +13,10 @@ import { createBudgetLedger, createLlmEngine } from "../../src/llm.mjs";
 import { createTraceHub } from "../../src/trace.mjs";
 import { evaluateGroupReadPolicy, extractImageUrlsFromOneBotMessage, findOutboundLeaks, normalizeHumanReply, splitMessageBySentences } from "../../src/guards.mjs";
 import { createXiaoJingApp } from "../../src/server.mjs";
-import { assertSafePublicUrl, createWebExplorer, ensureDomesticNoProxy, findExistingDomainProfile, isSearchBatchRelevant, parseSo360Html } from "../../src/web-explore.mjs";
+import { assertSafePublicUrl, createWebExplorer, ensureDomesticNoProxy, extractReadablePage, findExistingDomainProfile, isSearchBatchRelevant, parseSo360Html } from "../../src/web-explore.mjs";
 import { isAllowedOutboundLocalImage, loadOutboundImage, parseSendImageDirectives, searchPublicImages, stripSendImageDirectives } from "../../src/outbound-image.mjs";
 import { createBiliExplorer } from "../../src/bili-explore.mjs";
-import { createExploreCache } from "../../src/explore-cache.mjs";
+import { buildCleanExcerpt, createExploreCache, extractKeyFacts } from "../../src/explore-cache.mjs";
 import { createAuthorityExplorer } from "../../src/authority-sources.mjs";
 import { createEgoExplorer } from "../../src/ego-explorer.mjs";
 import { createInterestLoop, scoreAndFilterCandidates } from "../../src/interest-loop.mjs";
@@ -1011,6 +1011,147 @@ await test('proactive-search: 模型答不上来主动 [[SEARCH:]] 与盲区兜�
       });
       assert.equal(visCalls, 1, '5分钟内同图追问出处应复用识图缓存，不再重跑识图');
       assert.equal(String(gotBox).replace(/\s+/g, ''), '120,40,820,960');
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('explore-clean: 维基API优先直取且 extractKeyFacts 过滤皮肤设置/维护横幅/侧边栏视频列表', async () => {
+    // 1) 真实复现英文维基 Vector 2022 外观壳子 + 正文
+    const pollutedWiki = [
+      'Ado (singer) - Wikipedia Jump to content Search This page always uses small font size.',
+      'Width The content is as wide as possible for your browser window.',
+      'Color This page is always in light mode.',
+      'Donate Create account Log in Personal tools Donate Create account Log in Want to learn how to successfully edit Wikipedia?',
+      'Ado (singer) 21 languages Deutsch Español Français 日本語 한국어 中文 Edit links From Wikipedia, the free encyclopedia',
+      'Ado (born October 24, 2002) is a Japanese singer who debuted in 2020 with the hit single Usseewa.',
+      'In 2022, her song New Genesis served as the theme song for One Piece Film: Red and topped Apple Music Global Top 100.',
+      'Her 2025 Hibana World Tour drew over 500,000 attendees across 33 cities worldwide.',
+    ].join(' ');
+    const facts = extractKeyFacts(pollutedWiki, 3, { title: 'Ado (singer) - Wikipedia' });
+    assert.ok(facts.length >= 2);
+    const joined = facts.join(' ');
+    assert.ok(!/small font size|light mode|wide as possible/i.test(joined), `不应混入维基皮肤设置，实际：${joined}`);
+    assert.ok(/Japanese singer|Usseewa|New Genesis/i.test(joined), `应提炼出真实歌手正文，实际：${joined}`);
+
+    // 2) 中文维基维护横幅与 B 站推荐视频时间码列表过滤
+    const zhNoise = [
+      '此条目需要补充更多来源。(2019年9月24日) 请协助补充多方面可靠来源以改善这篇条目。',
+      '致使用者：请搜索一下条目的标题以检查网络上是否存在更多可靠来源。',
+      '桌面角色扮演游戏是一种以纸笔、器具和交谈按特定规则当面互动进行的协作叙事游戏。',
+      '01:48 东北单兵口粮是什么梗 02:09 旱厕蜗牛是什么梗 01:26 初音未来监护权杯是什么梗 01:45 野生狗奶是什么梗',
+    ].join('\n');
+    const zhFacts = extractKeyFacts(zhNoise, 3, { title: '桌上角色扮演游戏 - 维基百科' });
+    assert.equal(zhFacts.length, 1);
+    assert.ok(zhFacts[0].includes('协作叙事游戏'));
+    const excerpt = buildCleanExcerpt(zhNoise, 800, { title: '桌上角色扮演游戏' });
+    assert.ok(!excerpt.includes('补充更多来源') && !excerpt.includes('01:48'));
+
+    // 3) readPage 对 wikipedia.org 词条优先走 wikipedia_api 纯正文直取
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-wiki-api-'));
+    try {
+      const store = testConfig(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      let hitApi = false;
+      const web = createWebExplorer(store, trace, {
+        lookupImpl: async () => [{ address: '198.35.26.96', family: 4 }],
+        fetchImpl: async (u) => {
+          if (String(u).includes('/w/api.php') && String(u).includes('prop=extracts')) {
+            hitApi = true;
+            return Response.json({
+              query: {
+                pages: {
+                  '12345': {
+                    title: 'Ado (singer)',
+                    extract: 'Ado (born October 24, 2002) is a Japanese singer. In 2020 she made her debut with Usseewa, topping Billboard Japan Hot 100 and reaching 100 million streams in 17 weeks.',
+                    thumbnail: { source: 'https://upload.wikimedia.org/thumb/ado.jpg' },
+                  },
+                },
+              },
+            });
+          }
+          throw new Error('不应回退抓取带皮肤壳子的 HTML');
+        },
+      });
+      const page = await web.readPage({ url: 'https://en.wikipedia.org/wiki/Ado_(singer)', maxChars: 2000 });
+      assert.equal(hitApi, true);
+      assert.equal(page.mode, 'wikipedia_api');
+      assert.ok(page.text.includes('Japanese singer') && !page.text.includes('light mode'));
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
+  await test('interest-loop: B站视频页自动走 biliExplorer 富上下文，顺链跳过 Main_Page 且喂清洗正文给模型', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-iloop-clean-'));
+    try {
+      const store = testConfig(tmp);
+      const trace = createTraceHub({ dataDir: tmp });
+      const mem = createMemoryEngine(store, { fetchImpl: async () => new Response('', { status: 500 }) });
+      const cache = createExploreCache(tmp);
+      let biliRichCalled = '';
+      let readUrls = [];
+      let llmPromptSeen = '';
+
+      const loopBili = createInterestLoop({
+        configStore: store,
+        webExplorer: {
+          search: async () => ({
+            engine: 'ddg',
+            results: [{ title: '蓝色大肥鱼是什么梗_哔哩哔哩', url: 'https://www.bilibili.com/video/BV1eFs96uE3K/', snippet: '梗指南' }],
+          }),
+          readPage: async ({ url }) => { readUrls.push(url); return { ok: true, title: 'shell', text: 'shell', links: [], images: [] }; },
+        },
+        authorityExplorer: { query: async () => ({ items: [] }) },
+        egoExplorer: null,
+        exploreCache: cache,
+        memoryEngine: mem,
+        llmEngine: { chat: async ({ messages }) => { llmPromptSeen = messages[0].content; return { text: '蓝色大肥鱼源自 Q 版蓝发鲸鱼娘表情包二创。' }; } },
+        biliExplorer: {
+          fetchVideoRichContext: async (bv) => {
+            biliRichCalled = bv;
+            return {
+              ok: true,
+              detail: { title: '蓝色大肥鱼是什么梗【梗指南】' },
+              summaryText: '【B站视频】蓝色大肥鱼是什么梗【梗指南】\n【简介】讲述蓝发Q版鲸鱼娘表情包在社区走红并被称为蓝色大肥鱼的由来。\n【高赞评论】1. 原画是二创同人图，因为圆滚滚的鲸鱼造型被大家爱称大肥鱼。',
+            };
+          },
+        },
+        traceHub: trace,
+      });
+
+      const res1 = await loopBili.runCuriosityCycle({ topic: '蓝色大肥鱼', sourceHint: 'auto', useLlm: true, saveToMemory: false });
+      assert.equal(biliRichCalled, 'BV1eFs96uE3K');
+      assert.equal(readUrls.length, 0, '命中 B 站视频页不应走普通网页抓取');
+      assert.ok(llmPromptSeen.includes('【清洗后正文摘录】') && llmPromptSeen.includes('鲸鱼娘'));
+      assert.ok(res1.cardText.includes('蓝色大肥鱼'));
+
+      // 普通网页顺链过滤 Main_Page 和 search.bilibili.com
+      const followedUrls = [];
+      const loopFollow = createInterestLoop({
+        configStore: store,
+        webExplorer: {
+          search: async () => ({ engine: 'ddg', results: [{ title: 'Test Article', url: 'https://example.org/article', snippet: 'good snippet' }] }),
+          readPage: async ({ url }) => {
+            followedUrls.push(url);
+            return {
+              ok: true,
+              title: 'Test Article',
+              text: 'A'.repeat(50) + '。\n这是一篇关于深海生态系统的详尽科普正文，详细记录了热液喷口与鲸落群落的演替过程。'.repeat(6),
+              links: [
+                { text: 'Main Page', url: 'https://en.wikipedia.org/wiki/Main_Page' },
+                { text: 'Bili Search', url: 'https://search.bilibili.com/all?keyword=test' },
+                { text: 'Good Follow', url: 'https://example.org/deep-sea' },
+              ],
+              images: [],
+            };
+          },
+        },
+        authorityExplorer: { query: async () => ({ items: [] }) },
+        egoExplorer: null,
+        exploreCache: cache,
+        memoryEngine: mem,
+        llmEngine: null,
+        traceHub: trace,
+      });
+      await loopFollow.runCuriosityCycle({ topic: '深海生态', sourceHint: 'auto', useLlm: false, saveToMemory: false });
+      assert.deepEqual(followedUrls, ['https://example.org/article', 'https://example.org/deep-sea']);
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 

@@ -252,15 +252,47 @@ export function parseRssOrAtom(xml, limit = 12) {
   return items;
 }
 
+function cleanExtractedHtmlToText(htmlFragment) {
+  const withBreaks = String(htmlFragment ?? '')
+    .replace(/<(?:script|style|noscript|nav|header|footer|aside|form|svg|template)\b[\s\S]*?<\/(?:script|style|noscript|nav|header|footer|aside|form|svg|template)>/gi, '\n')
+    .replace(/<div\b[^>]*class=["'][^"']*(?:vector-(?:header|main-menu|page-tools|appearance|pinnable|toc|dropdown)|mw-jump-link|mw-editsection|navbox|catlinks|reflist|ambox|hatnote|shortdescription|toc|sidebar|breadcrumb|cookie|banner|recommend|related-list)[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, '\n')
+    .replace(/<table\b[^>]*class=["'][^"']*(?:ambox|navbox|metadata|mbox-small|vertical-navbox)[^"']*["'][^>]*>[\s\S]*?<\/table>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article|dd|dt)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n');
+
+  const lines = withBreaks
+    .split(/\n+/)
+    .map((line) => decodeHtmlText(line))
+    .map((line) => line.replace(/\[\s*(?:edit|编辑)\s*\]/gi, '').replace(/\s+/g, ' ').trim())
+    .filter((line) => {
+      if (!line) return false;
+      if (/^(?:Jump to content|Main menu|Personal tools|Appearance|Toggle the table of contents|Donate|Create account|Log in|Edit links|Tools|Move to sidebar|hide|Actions|General|Print\/export|In other projects)$/i.test(line)) return false;
+      if (/^(?:This page always uses small font size|Width The content is as wide as possible|Color This page is always in light mode|From Wikipedia, the free encyclopedia|维基百科，自由的百科全书|首页|登录|注册|投稿|客服|顶部)/i.test(line) && line.length < 180) return false;
+      if (/^Want to learn how to successfully edit Wikipedia\?/i.test(line)) return false;
+      if (/^(?:\d+\s*(?:languages|种语言)\b|此条目(?:需要补充更多|可参照|介绍的是)|致使用者：请搜索一下条目的标题)/i.test(line) && line.length < 280) return false;
+      return true;
+    });
+  return lines.join('\n').trim();
+}
+
 export function extractReadablePage(html, baseUrl = '', maxChars = 3500) {
   const raw = String(html ?? '');
   const title = decodeHtmlText(/<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(raw)?.[1] || '').slice(0, 180);
   const metaDesc = decodeHtmlText(/<meta\b[^>]*name=["']description["'][^>]*content=["']([^"']*)["']/i.exec(raw)?.[1] || '');
-  const mainMatch = /<(?:article|main)\b[^>]*>([\s\S]*?)<\/(?:article|main)>/i.exec(raw);
-  const bodyHtml = mainMatch ? mainMatch[1] : (/<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(raw)?.[1] || raw);
-  const cleaned = bodyHtml
-    .replace(/<(?:nav|header|footer|aside|form|svg)\b[\s\S]*?<\/(?:nav|header|footer|aside|form|svg)>/gi, ' ');
-  const text = decodeHtmlText(cleaned);
+  const mwIdx = raw.search(/id=["']mw-content-text["']/i);
+  let bodyHtml = '';
+  if (mwIdx >= 0) {
+    const afterMw = raw.slice(mwIdx);
+    const endMarker = afterMw.search(/<div\b[^>]*class=["'][^"']*\b(?:printfooter|catlinks)\b/i);
+    bodyHtml = endMarker > 200 ? afterMw.slice(0, endMarker) : afterMw;
+  } else {
+    const articleMatches = [...raw.matchAll(/<(article|main)\b[^>]*>([\s\S]*?)<\/\1>/gi)];
+    const best = articleMatches.sort((a, b) => b[2].length - a[2].length)[0];
+    bodyHtml = (best && best[2].length >= 240)
+      ? best[2]
+      : (/<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(raw)?.[1] || raw);
+  }
+  const text = cleanExtractedHtmlToText(bodyHtml);
   const looksEmptySpa = text.length < 180 && /<div\s+id=["'](?:app|root|__next)["']/i.test(raw);
   const links = [];
   const seen = new Set();
@@ -561,6 +593,48 @@ export function createWebExplorer(configStore, traceHub, {
           }
         }
       } catch {}
+    }
+    const wikiMatch = /^([a-z-]{2,12})\.wikipedia\.org$/i.exec(safeUrl.hostname)
+      ? /^\/wiki\/([^#?]+)$/i.exec(safeUrl.pathname)
+      : null;
+    if (wikiMatch) {
+      let wikiTitle = wikiMatch[1];
+      try { wikiTitle = decodeURIComponent(wikiTitle); } catch {}
+      const isSpecialWiki = /^(?:Main_Page|Wikipedia:|Special:|Category:|File:|Help:|Talk:|Portal:|Template:|User:|Module:|Draft:|MediaWiki:|首页|Special%3A)/i.test(wikiTitle);
+      if (wikiTitle && !isSpecialWiki) {
+        try {
+          const lang = safeUrl.hostname.split('.')[0].toLowerCase();
+          const apiUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&prop=extracts|pageimages&explaintext=1&exsectionformat=plain&pithumbsize=800&redirects=1&format=json&titles=${encodeURIComponent(wikiTitle)}`;
+          const wRes = await fetchImpl(apiUrl, { headers: { 'user-agent': UA, accept: 'application/json' }, signal: AbortSignal.timeout(9000) });
+          if (wRes.ok) {
+            const wj = await wRes.json().catch(() => null);
+            const pages = wj?.query?.pages ? Object.values(wj.query.pages) : [];
+            const wp = pages.find((p) => p && !p.missing && String(p.extract || '').trim().length >= 120);
+            if (wp) {
+              const cleanExtract = String(wp.extract || '').replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
+              const thumb = wp.thumbnail?.source ? [wp.thumbnail.source] : [];
+              const finalTitle = `${String(wp.title || wikiTitle).replace(/_/g, ' ')} - Wikipedia`;
+              const clipped = cleanExtract.slice(0, maxChars);
+              traceHub?.record({ channel: 'system', stage: 'info', summary: `网页阅读 (wikipedia_api)：${finalTitle.slice(0, 40)}（${clipped.length}字${thumb.length ? ` · ${thumb.length}图` : ''}）` });
+              return {
+                ok: true,
+                url: safeUrl.href,
+                mode: 'wikipedia_api',
+                images: thumb,
+                usedProfile: false,
+                usedEgo: false,
+                title: finalTitle,
+                description: cleanExtract.slice(0, 260),
+                text: clipped,
+                truncated: cleanExtract.length > maxChars,
+                totalChars: cleanExtract.length,
+                looksEmptySpa: false,
+                links: [],
+              };
+            }
+          }
+        } catch {}
+      }
     }
     const cfg = configStore?.load?.() || {};
     const existingProfile = allowAuthenticated

@@ -180,6 +180,7 @@ export function createXiaoJingApp({
     memoryEngine,
     llmEngine,
     visionEngine,
+    biliExplorer,
     traceHub,
   });
   const imageSourceFinder = createImageSourceFinder({ traceHub, webExplorer, fetchImpl });
