@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createPersonaAutonomy, parseIntentDirectives, parseMoodDirectives } from '../../src/persona-autonomy.mjs';
+import { expandCoreferenceRecallQuery } from '../../src/memory.mjs';
 import { isSensitiveWindowTitle } from '../../src/screen-watch.mjs';
 
 import { PAD_BASELINE, applyPadStep, analyzeUserAffect, resolveMoodLabel, moodToTtsProsody } from '../../src/emotion-core.mjs';
@@ -215,6 +216,12 @@ export async function registerPersonaAutonomyTests(test) {
       assert.equal(selfSt.moodTrigger, '老爹当面夸别的AI');
       const afterSilent = auto.observeOwnerMessage({ text: '嗯', channel: 'qq_private', selfDriven: true });
       assert.equal(afterSilent.mood, '有点小酸', 'selfDriven 模式下绝不能用硬规则覆盖小鲸自己的心情');
+
+      // 8. 指代追问自动补全上一轮话题上下文
+      const expanded = expandCoreferenceRecallQuery('咱们之前不是讨论过吗 你忘了？', [
+        { role: 'assistant', content: '刚才翻特摄片百科顺手逛到皮套特摄（suitmation），觉得实景爆破和皮套很有物理味儿。' },
+      ]);
+      assert.ok(expanded.includes('皮套特摄') && expanded.includes('suitmation'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

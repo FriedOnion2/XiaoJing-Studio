@@ -8,6 +8,7 @@ import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 import { parseIntentDirectives, parseMoodDirectives } from './persona-autonomy.mjs';
+import { expandCoreferenceRecallQuery } from './memory.mjs';
 
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
@@ -41,8 +42,10 @@ export function createDirectChatService({
     const cfg = configStore.load();
     const corrId = traceHub.newCorrelationId('direct');
     const ownerPrivateKeys = ['direct', 'pet', ...(cfg.qq?.ownerQQ ? [`private:${cfg.qq.ownerQQ}`] : [])];
+    const earlyDirectHist = memoryLifecycle?.getConversationContext?.('direct', { keepRecent: 4 })?.messages || readDirectHistory().slice(-4);
+    const directRecallQuery = expandCoreferenceRecallQuery(userText, earlyDirectHist);
     const recalled = await memoryEngine.recall({
-      query: userText,
+      query: directRecallQuery,
       viewer: { includeGlobal: true, privateKeys: ownerPrivateKeys },
       maxChars: cfg.memory?.maxCharsPrivate ?? 2200,
       limit: cfg.memory?.recallLimit ?? 8,

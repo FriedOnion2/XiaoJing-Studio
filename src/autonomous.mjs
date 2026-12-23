@@ -468,10 +468,19 @@ export function createAutonomousLoop({
       )).join('\n')}`
       : '';
 
+    const ownerPrivateKeys = ['direct', 'pet', ...(cfg.qq?.ownerQQ ? [`private:${cfg.qq.ownerQQ}`] : [])];
+    const autoRecallQuery = [
+      browseResult?.ok ? browseResult.topic : '',
+      browseResult?.ok ? browseResult.picked?.title : '',
+      ...extraBrowseResults.map((eb) => eb?.topic || ''),
+      biliVideos[0]?.title || '',
+      local.wakeCard.slice(0, 120),
+    ].filter(Boolean).join(' ').slice(0, 320) || '最近在做什么';
+
     const recalled = await memoryEngine.recall({
-      query: biliVideos[0]?.title || local.wakeCard.slice(0, 200) || '最近在做什么',
-      viewer: { includeGlobal: true, privateKeys: ['direct', 'pet'] },
-      maxChars: 1400,
+      query: autoRecallQuery,
+      viewer: { includeGlobal: true, privateKeys: ownerPrivateKeys },
+      maxChars: 2200,
     });
     const openLoopsBlock = memoryLifecycle?.buildOpenLoopsBlock?.({ maxChars: 320 }) || '';
     const isProactiveBiliShare = biliVideos.length > 0 && sharedBvids.length === 0 && newOwnerDmKeys.length === 0;
@@ -525,7 +534,7 @@ export function createAutonomousLoop({
         : (newOwnerDmKeys.length
           ? '老爹刚在 B 站私信回了你消息（见上方最近来往）。顺着他的话自然接茬回他，短句口语化，不用 ** 或套话。'
           : (browseResult?.ok
-            ? `你刚自己上网看了上面那篇资料（主题「${browseResult.topic}」）。像平时跟老爹随口聊天一样，只挑 1 个最让你意外、有启发、想吐槽或联系到咱俩话题的点说 1～3 句真话（可自然带上标题或链接）；别写成百科科普或读书报告，不用 ** 和列表；如果纯粹例行记录没啥想聊的，只回复「无须打扰」。`
+            ? `你刚自己上网看了上面那篇资料（主题「${browseResult.topic}」）。像平时跟老爹随口聊天一样，只挑 1 个最让你意外、有启发、想吐槽或联系到咱俩话题的点说 1～3 句真话（可自然带上标题或链接）；如果高信任记忆里显示咱俩以前聊过这个话题，千万别装作第一次见或把被老爹纠正过的旧观点原样重背，只要这次有新发现、新例子或新想法，就直接自然接着上次聊过的地方往下聊！别写成百科科普或读书报告，不用 ** 和列表；如果纯粹例行记录没啥新东西想聊，只回复「无须打扰」。`
             : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话直接说想法和结论，长短句自然点，不用 **、报告腔或「有空看看」式套话。')));
 
     // 随口 B 站私信分享/接茬优先走日常 chat 通道（活人感更强、不易过度思考成豆瓣影评腔），深度探索/早报/复盘仍走 thinking

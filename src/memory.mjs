@@ -381,6 +381,24 @@ function inferEvidenceLevel(sourceKind, explicit = '') {
   return '';
 }
 
+const COREF_RE = /(?:之前|上次|那次|那个|这个|这事|那件事|讨论过|聊过|说过|提过|忘了|忘掉|记得|接着|继续|后来|刚才|上回|它|它们)/;
+
+/** 当用户发短句或指代追问（如“咱们之前不是讨论过吗 你忘了？”）时，自动拼入最近 1~2 轮对话上下文辅助召回 */
+export function expandCoreferenceRecallQuery(query = '', recentMessages = []) {
+  const q = String(query || '').trim();
+  if (!Array.isArray(recentMessages) || !recentMessages.length) return q;
+  const needsCtx = q.length <= 32 || COREF_RE.test(q);
+  if (!needsCtx) return q;
+  const tail = recentMessages
+    .slice(-3)
+    .map((m) => String(m?.content || '').replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim())
+    .filter((s) => s.length >= 6 && s !== q)
+    .slice(-2)
+    .map((s) => s.slice(0, 120));
+  if (!tail.length) return q;
+  return `${q} ${tail.join(' ')}`.trim().slice(0, 320);
+}
+
 export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch } = {}) {
   const heatFile = path.join(configStore.dataDir, 'recall-heat.json');
   const snapshotCache = createMemorySnapshotCache();
@@ -811,7 +829,11 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       }
     };
 
-    const highActive = scoredActive.filter((e) => e.item.trustLevel === 'high');
+    const highActive = scoredActive.filter((e) => e.item.trustLevel === 'high').sort((a, b) => {
+      const aChat = /^(?:qq_owner_private|direct)$/.test(String(a.item.sourceChannel || '')) ? 0.12 : 0;
+      const bChat = /^(?:qq_owner_private|direct)$/.test(String(b.item.sourceChannel || '')) ? 0.12 : 0;
+      return ((b.score ?? 0) + bChat) - ((a.score ?? 0) + aChat);
+    });
     const lowActive = scoredActive.filter((e) => e.item.trustLevel !== 'high');
     const highArchived = scoredArchived.filter((e) => e.item.trustLevel === 'high');
     const lowArchived = scoredArchived.filter((e) => e.item.trustLevel !== 'high');

@@ -28,6 +28,7 @@ import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
 import { parseIntentDirectives, parseMoodDirectives } from './persona-autonomy.mjs';
+import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 
 function readOneBotAccountFiles(homeDir) {
@@ -369,9 +370,13 @@ export function createQqOneBotService({
       const viewer = isGroup
         ? { includeGlobal: false, groupId }
         : { includeGlobal: true, privateKeys: isOwnerPrivate ? [convKey, 'direct', 'pet'] : [convKey] };
-      const recallQuery = replyQuoteText
+      const baseRecallQuery = replyQuoteText
         ? [plainText, replyQuoteText.slice(0, 140)].filter(Boolean).join(' ')
         : (plainText || '对方发了一张图片');
+      const historyKeyEarly = 'qq:' + convKey;
+      const earlyHist = memoryLifecycle?.getConversationContext?.(historyKeyEarly, { keepRecent: 4 })?.messages
+        ?? (recentHistory.get(convKey) || []).slice(-4);
+      const recallQuery = expandCoreferenceRecallQuery(baseRecallQuery, earlyHist);
 
       const recalled = await memoryEngine.recall({
         query: recallQuery,
