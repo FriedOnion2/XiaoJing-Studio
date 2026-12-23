@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { testConfig } from '../helpers/isolated-env.mjs';
 import { assertAllowedCodeTarget } from '../../src/evolution-guard.mjs';
 import { createMemoryEngine } from '../../src/memory.mjs';
@@ -10,6 +11,7 @@ import { executeProactiveLookup, parseProactiveDirectives } from '../../src/proa
 import { createSelfEvolutionEngine } from '../../src/self-evolution.mjs';
 import {
   AUTO_HEAL_DAILY_LIMIT,
+  AUTO_HEAL_MAX_CHANGED_LINES,
   evaluateAutoHealEligibility,
   locateRelevantSourceSnippets,
 } from '../../src/self-heal.mjs';
@@ -18,7 +20,7 @@ import { createTraceHub } from '../../src/trace.mjs';
 
 export async function registerSelfHealTests(test) {
   await test('self-heal: 硬红线保护自愈模块、白名单资格评估与智能源码窗口定位', () => {
-    const appRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../..');
+    const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
     assert.throws(() => assertAllowedCodeTarget(appRoot, 'src/self-heal.mjs'), /硬安全红线/);
     assert.throws(() => assertAllowedCodeTarget(appRoot, 'src/self-heal-rollback.mjs'), /硬安全红线/);
 
@@ -33,8 +35,9 @@ export async function registerSelfHealTests(test) {
     assert.equal(rNonAllow.eligible, false);
     assert.ok(rNonAllow.reasons.some((r) => r.includes('不在自动修复白名单')));
 
-    const tooLargeEdit = [{ file: 'src/web-explore.mjs', target: 'x', replacement: Array.from({ length: 70 }, (_, i) => `const v${i} = ${i};`).join('\n') }];
+    const tooLargeEdit = [{ file: 'src/web-explore.mjs', target: 'x', replacement: Array.from({ length: AUTO_HEAL_MAX_CHANGED_LINES + 1 }, (_, i) => `const v${i} = ${i};`).join('\n') }];
     const rLarge = evaluateAutoHealEligibility({ appRoot, edits: tooLargeEdit, verification: okVerif, autoHealCountToday: 0 });
+    assert.equal(rLarge.changedLines, AUTO_HEAL_MAX_CHANGED_LINES + 1);
     assert.equal(rLarge.eligible, false);
     assert.ok(rLarge.reasons.some((r) => r.includes('超出自动合入上限')));
 
@@ -82,17 +85,28 @@ export async function registerSelfHealTests(test) {
       assert.equal(JSON.parse(fs.readFileSync(sigFile, 'utf8')).snapshotId, r1.snapshot.id);
       assert.ok(notices[0]?.includes('自动合入') || notices[0]?.includes('自修'));
 
-      // 2) 当日第 2 次白名单自修：触发每日 1 次限额，自动降级为 pending 待审批
+      // 2) 用满当日额度，下一次应降级为待审批
+      let version = 'fixed_v2';
+      for (let i = 1; i < AUTO_HEAL_DAILY_LIMIT; i++) {
+        const next = 'fixed_v' + (i + 2);
+        const step = await evo.runSelfHeal({
+          goal: '微调 ' + next,
+          manualEdits: [{ file: 'src/auto-grounding.mjs', target: version, replacement: next }],
+          autoApply: true, runSandboxTests: true,
+        });
+        assert.equal(step.autoApplied, true);
+        version = next;
+      }
       const r2 = await evo.runSelfHeal({
         goal: '二次微调',
-        manualEdits: [{ file: 'src/auto-grounding.mjs', target: 'return "fixed_v2";', replacement: 'return "fixed_v3";' }],
+        manualEdits: [{ file: 'src/auto-grounding.mjs', target: version, replacement: 'over_limit' }],
         autoApply: true,
         runSandboxTests: true,
       });
       assert.equal(r2.ok, true);
       assert.equal(r2.autoApplied, false);
       assert.equal(r2.proposal.status, 'pending');
-      assert.ok(fs.readFileSync(path.join(tmpRoot, 'src', 'auto-grounding.mjs'), 'utf8').includes('fixed_v2'));
+      assert.ok(fs.readFileSync(path.join(tmpRoot, 'src', 'auto-grounding.mjs'), 'utf8').includes(version));
 
       // 3) 非白名单文件：无论限额如何一律降级为 pending
       const r3 = await evo.runSelfHeal({

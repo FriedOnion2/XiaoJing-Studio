@@ -17,10 +17,17 @@ export const AUTO_HEAL_ALLOWLIST = new Set([
   'src/explore-cache.mjs',
   'src/auto-grounding.mjs',
   'src/interest-loop.mjs',
+  'src/bili-explore.mjs',
+  'src/bili-style-guard.mjs',
+  'src/video-watch.mjs',
+  'src/emotion-core.mjs',
+  'src/persona-autonomy.mjs',
+  'src/screen-watch.mjs',
+  'src/watch-together.mjs',
 ]);
-export const AUTO_HEAL_MAX_CHANGED_LINES = 60;
-export const AUTO_HEAL_MAX_FILES = 2;
-export const AUTO_HEAL_DAILY_LIMIT = 1;
+export const AUTO_HEAL_MAX_CHANGED_LINES = 120;
+export const AUTO_HEAL_MAX_FILES = 4;
+export const AUTO_HEAL_DAILY_LIMIT = 5;
 
 const DOMAIN_HINTS = [
   { re: /维基|wikipedia|侧边栏|小号字体|浅色模式|壳子|网页正文|抓取|readpage|html|ddg|bing|rss/i, files: ['src/web-explore.mjs', 'src/explore-cache.mjs'] },

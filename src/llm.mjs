@@ -150,7 +150,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
   function modelFamilyKey(provider) {
     const m = String(provider?.model || '').toLowerCase();
     if (!isAgyCliProvider(provider)) return `ext:${provider?.id || m}`;
-    if (/^gemini-4-/.test(m)) return 'agy:gemini-4';
+    if (/^gemini-(?:4-|helium-)/.test(m)) return 'agy:gemini-4';
     if (/^claude-/.test(m)) return 'agy:claude';
     return `agy:${m}`;
   }
@@ -160,7 +160,11 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     if (isAgyAuthError(err)) return true;
     if (err.diagnostics?.httpStatus === 429) return true;
     const msg = String(err.message || err);
-    return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection|响应超时|timeout|ETIMEDOUT|aborted/i.test(msg);
+    return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection|响应超时|timeout|ETIMEDOUT|aborted|fetch failed|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up/i.test(msg);
+  }
+
+  function isTransientNetworkError(err) {
+    return /fetch failed|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up/i.test(String(err?.message || err));
   }
 
   function isInCooldown(provider, now = Date.now()) {
@@ -322,6 +326,30 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
           signal,
         });
       } catch (err) {
+        // A brief network hiccup should not silently drop the only configured provider.
+        // Retry once on the same provider before considering a configured fallback.
+        if (!emitted && isTransientNetworkError(err)) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          try {
+            return await executeSingleProvider({
+              provider: target.provider,
+              apiKey: target.apiKey,
+              llmCfg,
+              channel,
+              role,
+              system,
+              messages,
+              temperature,
+              maxTokens,
+              stream,
+              onDelta: trackDelta,
+              correlationId,
+              signal,
+            });
+          } catch (retryErr) {
+            err = retryErr;
+          }
+        }
         lastErr = err;
         markCooldown(target.provider, err);
         const authErr = isAgyAuthError(err);

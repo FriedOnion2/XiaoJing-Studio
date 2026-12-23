@@ -28,7 +28,7 @@
 
   window.addEventListener('xj:assistant-reply', (e) => {
     const badge = $('stageMoodBadge');
-    if (badge) badge.textContent = inferMoodBadge(e.detail?.text || '');
+    if (badge && !$("stageFrame")?.dataset.mood) badge.textContent = inferMoodBadge(e.detail?.text || '');
   });
 
   // ── 0. 伴侣浮窗 & 一起看状态同步 ──

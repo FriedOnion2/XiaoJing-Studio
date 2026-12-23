@@ -8,28 +8,40 @@
   <link rel="stylesheet" href="/styles.css" />
   <script>window.__XJ_TOKEN__ = "{{XJ_CONSOLE_TOKEN}}";</script>
 </head>
-<body>
+<body class="studio">
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-logo" aria-hidden="true"><img src="/xiaojing.png" alt="小鲸" style="width:100%;height:100%;border-radius:10px;display:block;" /></div>
         <div>
           <div class="brand-title">小鲸独立舱</div>
-          <div class="brand-sub">XiaoJing Studio · 零 DSH 运行</div>
+          <div class="brand-sub">XiaoJing Studio</div>
         </div>
       </div>
 
       <nav class="nav" id="navTabs">
-        <button class="nav-item active" data-tab="chat">💬 对话舱</button>
-        <button class="nav-item" data-tab="persona">🧭 人格调校</button>
-        <button class="nav-item" data-tab="memory">🧠 记忆连续性</button>
-        <button class="nav-item" data-tab="models">⚡ 模型与额度</button>
-        <button class="nav-item" data-tab="channels">📡 QQ 与自主通道</button>
-        <button class="nav-item" data-tab="explore">🌐 自由探索与 B 站</button>
-        <button class="nav-item" data-tab="evolution" style="display:flex;align-items:center;gap:6px;"><span>🧬 自我迭代</span><span id="navEvoBadge" class="pill pill-warn" style="display:none;margin-left:auto;font-size:11px;padding:1px 6px;">0</span></button>
-        <button class="nav-item" data-tab="verify" style="display:flex;align-items:center;gap:6px;"><span>🔐 协助验证</span><span id="navVerifyBadge" class="pill pill-warn" style="display:none;margin-left:auto;font-size:11px;padding:1px 6px;">0</span></button>
-        <button class="nav-item" data-tab="diagnostics">🩺 链路诊断 · 去DSH</button>
+        <button class="nav-item active" data-tab="chat"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v13H9l-5 4Z M8 9h8M8 13h4"/></svg> 对话舱</button>
+        <button class="nav-item" data-tab="persona"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1-.01 0 M16 8l-3 5-5 3 3-5Z"/></svg> 人格调校</button>
+        <button class="nav-item" data-tab="memory"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7l9-4 9 4-9 4Z M3 12l9 4 9-4M3 17l9 4 9-4"/></svg> 记忆连续性</button>
+        <button class="nav-item" data-tab="models"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 10-13h-8Z"/></svg> 模型与额度</button>
+        <button class="nav-item" data-tab="channels"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 6h14v10H5z M9 20h6 M12 16v4"/></svg> QQ 与自主通道</button>
+        <button class="nav-item" data-tab="explore"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1-.01 0 M3 12h18M12 3q-8 9 0 18 8-9 0-18"/></svg> 自由探索与 B 站</button>
+        <button class="nav-item" data-tab="evolution" style="display:flex;align-items:center;gap:6px;"><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 1 3 6M4 6v6h6"/></svg> 自我迭代</span><span id="navEvoBadge" class="pill pill-warn" style="display:none;margin-left:auto;font-size:11px;padding:1px 6px;">0</span></button>
+        <button class="nav-item" data-tab="verify" style="display:flex;align-items:center;gap:6px;"><span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3l8 3v6q0 5-8 9-8-4-8-9V6Z M8 12l3 3 5-6"/></svg> 协助验证</span><span id="navVerifyBadge" class="pill pill-warn" style="display:none;margin-left:auto;font-size:11px;padding:1px 6px;">0</span></button>
+        <button class="nav-item" data-tab="diagnostics"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg> 链路诊断 · 去DSH</button>
       </nav>
+
+      <section id="personaVitalCard" aria-label="小鲸生命体征">
+        <div class="row between"><strong>此刻</strong><span id="vitalMood">同步中</span></div>
+        <small class="mood-trigger" hidden></small>
+        <div class="row gap-8">精力 <progress id="vital-energy" aria-label="精力" value="0" max="100"></progress><b id="vitalEnergy">—</b></div>
+        <div class="row gap-8">愉悦 <progress id="vital-pleasure" aria-label="愉悦" value="0" max="100"></progress>
+          好奇 <progress id="vital-curiosity" aria-label="好奇" value="0" max="100"></progress>
+        </div>
+        <div class="row gap-8">社交 <progress id="vital-social" aria-label="社交" value="0" max="100"></progress></div>
+        <span id="vitalPending" hidden></span>
+        <span id="vitalMedia" hidden></span>
+      </section>
 
       <div class="sidebar-footer">
         <div class="status-kv"><span>身份版本</span><code id="sbRev">--</code></div>
@@ -44,6 +56,13 @@
     <main class="main">
       <header class="topbar">
         <h1 id="pageTitle">对话舱</h1>
+          <div class="row studio-tools">
+            <button class="btn btn-ghost btn-sm" id="btnOverlayToggle" type="button" title="打开/关闭独立置顶半透明伴侣聊天框">伴侣浮窗</button>
+            <button class="btn btn-ghost btn-sm" id="btnWatchTogether" type="button" title="显式开关一起看/陪玩陪伴模式">陪我看</button>
+            <button class="btn btn-ghost btn-sm" id="btnToggleStage">隐藏立绘</button>
+            <button class="btn btn-ghost btn-sm" id="btnToggleInspector">透视面板</button>
+            <button class="btn btn-danger-ghost btn-sm" id="btnClearChat">清空对话</button>
+          </div>
         <div class="topbar-right">
           <span class="badge" id="topModelBadge">模型：--</span>
           <span class="badge" id="topBudgetBadge">额度：--</span>
@@ -62,15 +81,9 @@
             <label class="check-label"><input type="checkbox" id="chkChatDeepThink" /> 深度思考</label>
             <label class="check-label"><input type="checkbox" id="chkChatWebSearch" /> 本轮联网检索</label>
             <label class="check-label"><input type="checkbox" id="chkChatVoice" /> 语音朗读</label>
-            <label class="check-label"><input type="checkbox" id="chkChatScreen" /> 👀 本轮看我屏幕</label>
+            <label class="check-label"><input type="checkbox" id="chkChatScreen" /> 本轮看我屏幕</label>
           </div>
-          <div class="row gap-8">
-            <button class="btn btn-ghost btn-sm" id="btnOverlayToggle" type="button" title="打开/关闭独立置顶半透明伴侣聊天框">🪟 伴侣浮窗</button>
-            <button class="btn btn-ghost btn-sm" id="btnWatchTogether" type="button" title="显式开关一起看/陪玩陪伴模式">🎬 陪我看</button>
-            <button class="btn btn-ghost btn-sm" id="btnToggleStage">隐藏立绘</button>
-            <button class="btn btn-ghost btn-sm" id="btnToggleInspector">透视面板</button>
-            <button class="btn btn-danger-ghost btn-sm" id="btnClearChat">清空对话</button>
-          </div>
+
         </div>
 
         <div class="card mb-8" id="onboardingBanner" style="display:none;border:1px solid var(--accent, #38bdf8);">
@@ -105,16 +118,16 @@
         <div class="chat-body">
           <div class="chat-main">
             <div class="chat-messages" id="chatMessages">
-              <div class="empty-hint">这里直接加载 <code>IDENTITY.md</code> 与独立记忆库，直连你配置的模型通道，不经过 DSH。</div>
+              <div class="empty-hint"><strong>今天想聊点什么？</strong><span>可以发一张图，或按下语音和小鲸聊聊。</span></div>
             </div>
             <div class="chat-composer card">
               <div id="chatImagePreview" class="row wrap gap-8" style="display:none;margin-bottom:8px;"></div>
-              <textarea id="chatInput" rows="3" placeholder="和小鲸直接聊聊…（Enter 发送，Shift+Enter 换行，支持 Ctrl+V 直接贴图）"></textarea>
+              <textarea id="chatInput" title="Enter 发送，Shift+Enter 换行，Ctrl+V 贴图" rows="2" placeholder="和小鲸聊聊…"></textarea>
               <div class="composer-actions">
                 <div class="row gap-8" style="align-items:center;">
                   <input id="chatImageFile" type="file" accept="image/*" multiple style="display:none;" />
-                  <button class="btn btn-ghost btn-sm" id="btnAttachImage" type="button">🖼️ 传图</button>
-                  <button class="btn btn-ghost btn-sm" id="btnVoiceInput" type="button" title="说话自动打断播报并转文字">🎤 语音</button>
+                  <button class="btn btn-ghost btn-sm" id="btnAttachImage" type="button">＋ 传图</button>
+                  <button class="btn btn-ghost btn-sm" id="btnVoiceInput" type="button" title="说话自动打断播报并转文字">语音</button>
                   <span class="muted" id="chatHint">就绪 · 本地回环加密通道</span>
                 </div>
                 <button class="btn btn-primary" id="btnSendChat">发送</button>
@@ -124,18 +137,20 @@
 
           <aside class="chat-stage card" id="chatStage">
             <div class="stage-frame" id="stageFrame">
-              <video id="stageIdleVideo" class="stage-portrait hidden" autoplay loop muted playsinline></video>
+              <div class="stage-caption"><span id="stageMoodBadge">同步中</span><small class="mood-trigger" hidden></small></div>
+              <div class="voice-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+              <video id="stageIdleVideo" class="stage-portrait hidden" loop muted playsinline></video>
               <img id="stageIdleImg" class="stage-portrait hidden" alt="待机立绘" />
-              <video id="stageSpeakingVideo" class="stage-portrait hidden" autoplay loop muted playsinline></video>
+              <video id="stageSpeakingVideo" class="stage-portrait hidden" loop muted playsinline></video>
               <img id="stageSpeakingImg" class="stage-portrait hidden" alt="说话立绘" />
               <div id="stageEmptyPlaceholder" class="stage-empty hidden">
-                <div class="stage-empty-orb">🐋</div>
+                <div class="stage-empty-orb"><img src="/xiaojing.png" alt="" /></div>
                 <div class="stage-empty-title">可选立绘舞台</div>
                 <div class="muted stage-empty-sub">支持自由导入 PNG / JPG / WebP / GIF / MP4 / WebM</div>
               </div>
             </div>
+            <ol id="emotionJournal" aria-label="最近心情变化" hidden></ol>
             <div class="stage-controls">
-              <span class="pill pill-muted" id="stageMoodBadge">🐋 陪聊中</span>
               <input id="stageFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm" style="display:none;" />
               <button class="btn btn-ghost btn-sm" id="btnImportIdleStage" type="button">导入待机</button>
               <button class="btn btn-ghost btn-sm" id="btnImportSpeakStage" type="button">导入说话</button>
@@ -143,7 +158,7 @@
             </div>
           </aside>
 
-          <aside class="chat-inspector card" id="chatInspector">
+          <aside class="chat-inspector card hidden" id="chatInspector">
             <h3>本轮透视</h3>
             <div class="inspector-meta" id="inspectorMeta">发送一条消息后，这里显示本轮命中的身份版本、提示词拆解、召回记忆条数与耗时费用。</div>
             <h4 class="mt-12">最近音频</h4>

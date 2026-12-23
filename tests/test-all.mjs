@@ -8,6 +8,8 @@ import { registerAutonomousVisionQqTests } from './suites/autonomous-vision-qq.m
 import { registerMemoryGraphPprTests } from './suites/memory-graph-ppr.mjs';
 import { registerSelfHealTests } from './suites/self-heal.mjs';
 import { registerVideoWatchAndMemoryV2Tests } from './suites/video-watch-and-memory-v2.mjs';
+import { registerBiliStyleGuardTests } from './suites/bili-style-guard.mjs';
+import { registerPersonaAutonomyTests } from './suites/persona-autonomy.mjs';
 
 const results = [];
 const failed = [];
@@ -26,6 +28,8 @@ try {
   await registerMemoryGraphPprTests(test);
   await registerSelfHealTests(test);
   await registerVideoWatchAndMemoryV2Tests(test);
+  await registerBiliStyleGuardTests(test);
+  await registerPersonaAutonomyTests(test);
 } finally {
   cleanupTempDirs();
 }

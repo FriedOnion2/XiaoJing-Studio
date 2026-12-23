@@ -72,6 +72,11 @@ export function buildSimpleDiff(beforeText, afterText, label = '') {
   let i = 0;
   let j = 0;
   let changes = 0;
+  // 仅限制预览长度。自愈资格需要完整的改动行数。
+  function preview(sign, line) {
+    if (lines.length < 120) lines.push(sign + line);
+    else if (lines.length === 120) lines.push('...（Diff 过长已截断）');
+  }
   while (i < a.length || j < b.length) {
     const prevI = i;
     const prevJ = j;
@@ -81,20 +86,16 @@ export function buildSimpleDiff(beforeText, afterText, label = '') {
     }
     changes += 1;
     if (i < a.length && (j >= b.length || a[i] !== b[j])) {
-      lines.push(`- ${a[i]}`);
+      preview('- ', a[i]);
       i += 1;
     }
     if (j < b.length && (i >= a.length || a[i - 1] !== b[j])) {
-      lines.push(`+ ${b[j]}`);
+      preview('+ ', b[j]);
       j += 1;
     }
     if (i === prevI && j === prevJ) {
-      if (i < a.length) { lines.push(`- ${a[i]}`); i += 1; }
-      if (j < b.length) { lines.push(`+ ${b[j]}`); j += 1; }
-    }
-    if (lines.length >= 120) {
-      lines.push('...（Diff 过长已截断）');
-      break;
+      if (i < a.length) { preview('- ', a[i]); i += 1; }
+      if (j < b.length) { preview('+ ', b[j]); j += 1; }
     }
   }
   return { text: lines.join('\n'), changedLines: changes };

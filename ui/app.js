@@ -1,4 +1,4 @@
-﻿(() => {
+(() => {
   'use strict';
 
   const TOKEN = window.__XJ_TOKEN__ || '';
@@ -167,7 +167,7 @@
     if (el.dataset.src !== url) {
       el.dataset.src = url;
       el.src = url;
-      if (el.tagName === 'VIDEO') try { el.load?.(); el.play?.().catch(() => {}); } catch {}
+      if (el.tagName === 'VIDEO') try { el.load?.(); } catch {}
     }
   }
 
@@ -186,6 +186,9 @@
     setStageSpeaking(state.stageSpeaking);
   }
 
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  reducedMotion?.addEventListener?.('change', () => setStageSpeaking(state.stageSpeaking));
+
   function setStageSpeaking(speaking) {
     state.stageSpeaking = Boolean(speaking);
     $('stageFrame')?.classList.toggle('is-speaking', state.stageSpeaking);
@@ -196,13 +199,60 @@
     $('stageIdleImg')?.classList.toggle('hidden', !(active && !useSpeak && active.kind === 'image'));
     $('stageSpeakingVideo')?.classList.toggle('hidden', !(active && useSpeak && active.kind === 'video'));
     $('stageSpeakingImg')?.classList.toggle('hidden', !(active && useSpeak && active.kind === 'image'));
+    for (const id of ['stageIdleVideo', 'stageSpeakingVideo']) {
+      const video = $(id);
+      if (!video?.dataset?.src) continue;
+      if (reducedMotion?.matches || s.enabled === false || video.classList.contains('hidden')) video.pause?.();
+      else video.play?.()?.catch(() => {});
+    }
     $('stageEmptyPlaceholder')?.classList.toggle('hidden', Boolean(active));
+  }
+
+  function renderJournal({ emotionJournal }) {
+    const list = $('emotionJournal');
+    if (!list) return;
+    const entries = Array.isArray(emotionJournal) ? emotionJournal.filter(item => item?.mood).slice(-3) : [];
+    list.hidden = !entries.length;
+    list.replaceChildren(...entries.map(({ mood, trigger, at }) => {
+      const row = document.createElement('li');
+      row.dataset.mood = mood;
+      const label = document.createElement('b');
+      label.textContent = mood;
+      const detail = document.createElement('span');
+      detail.textContent = trigger || '';
+      row.title = [at, mood, trigger].filter(Boolean).join(' · ');
+      row.append(label, detail);
+      return row;
+    }));
+  }
+
+  const refreshPersona = window.XJCommon?.watchPersona?.($('stageFrame'), renderJournal) ?? (() => {});
+  const bindVoice = window.XJCommon?.createVoiceMeter?.($('stageFrame'), setStageSpeaking) ?? (audio => {
+    audio.addEventListener('play', () => setStageSpeaking(true));
+    for (const event of ['ended', 'pause', 'error']) audio.addEventListener(event, () => setStageSpeaking(false));
+  });
+
+  function playVoice(box, id, url) {
+    let audio = $(id);
+    if (!audio) {
+      audio = document.createElement('audio');
+      audio.id = id;
+      audio.controls = true;
+      audio.style.width = '100%';
+      bindVoice(audio);
+      $(box).replaceChildren(audio);
+    }
+    audio.pause();
+    audio.src = authUrl(url);
+    audio.play().catch(() => {}); // 自动播放被拒时可用原生控件重试
   }
 
   function speakInBrowser(text) {
     const clean = String(text || '').replace(/```[\s\S]*?```/g, '').trim();
     if (!clean || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') return false;
     try {
+      $('chatAudioPlayer')?.pause();
+      $('ttsTestPlayer')?.pause();
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(clean.slice(0, 220));
       const voices = window.speechSynthesis.getVoices?.() || [];
@@ -264,7 +314,7 @@
     const box = $('chatMessages');
     box.innerHTML = '';
     if (!data.messages || !data.messages.length) {
-      box.innerHTML = '<div class="empty-hint">这里直接加载 <code>IDENTITY.md</code> 与独立记忆库，直连你配置的模型通道，不经过 DSH。</div>';
+      box.innerHTML = '<div class="empty-hint"><strong>今天想聊点什么？</strong><span>可以发一张图，或按下语音和小鲸聊聊。</span></div>';
       return;
     }
     for (const m of data.messages) {
@@ -392,6 +442,7 @@
               assistantBubble.bodyEl.textContent = fullText;
               $('chatMessages').scrollTop = $('chatMessages').scrollHeight;
             } else if (evName === 'done') {
+              void refreshPersona();
               gotTerminalEvent = true;
               const finalText = payload.text != null ? payload.text : fullText;
               assistantBubble.bodyEl.textContent = finalText || '(空回复)';
@@ -409,14 +460,7 @@
                 $('inspectorMeta').textContent += `\n\n【思考摘要】\n${String(payload.reasoning).slice(0, 800)}`;
               }
               if (payload.audio?.audioUrl) {
-                const src = authUrl(payload.audio.audioUrl);
-                $('chatAudioBox').innerHTML = `<audio id="chatAudioPlayer" controls autoplay src="${esc(src)}" style="width:100%"></audio>`;
-                const ap = $('chatAudioPlayer');
-                if (ap) {
-                  ap.addEventListener('play', () => setStageSpeaking(true));
-                  ap.addEventListener('ended', () => setStageSpeaking(false));
-                  ap.addEventListener('pause', () => setStageSpeaking(false));
-                }
+                playVoice('chatAudioBox', 'chatAudioPlayer', payload.audio.audioUrl);
               } else if (payload.audio?.clientSide || ($('chkChatVoice')?.checked && state.overview?.config?.tts?.mode === 'browser')) {
                 if (speakInBrowser(payload.audio?.text || payload.text || fullText)) {
                   $('chatAudioBox').textContent = '浏览器原生朗读中 (speechSynthesis)';
@@ -1366,13 +1410,7 @@
       showToast(`正在请求 ${mode === 'openai-speech' ? '云端 TTS' : '本地 voxd'} 合成试听…`);
       const res = await api('/api/tts/speak', { method: 'POST', body: { text: sample } });
       if (res.audioUrl) {
-        $('ttsTestAudio').innerHTML = `<audio id="ttsTestPlayer" controls autoplay src="${esc(authUrl(res.audioUrl))}" style="width:100%"></audio>`;
-        const tp = $('ttsTestPlayer');
-        if (tp) {
-          tp.addEventListener('play', () => setStageSpeaking(true));
-          tp.addEventListener('ended', () => setStageSpeaking(false));
-          tp.addEventListener('pause', () => setStageSpeaking(false));
-        }
+        playVoice('ttsTestAudio', 'ttsTestPlayer', res.audioUrl);
         showToast(res.cached ? '命中语音缓存' : '语音合成成功');
       } else if (res.clientSide) {
         speakInBrowser(res.text || sample);

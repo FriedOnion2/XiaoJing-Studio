@@ -27,6 +27,7 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
+import { parseIntentDirectives, parseMoodDirectives } from './persona-autonomy.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 
 function readOneBotAccountFiles(homeDir) {
@@ -91,6 +92,8 @@ export function createQqOneBotService({
   humanVerify = null,
   groupAmbient = null,
   stickerStore = null,
+  personaAutonomy = null,
+  ttsClient = null,
   getReminderService = null,
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
@@ -515,8 +518,9 @@ export function createQqOneBotService({
       const interestSelf = isOwnerPrivate ? (interestLoop?.getInterestSummaryText?.() || '') : '';
       const browseDigest = isOwnerPrivate ? (humanVerify?.buildBrowseAndVerifyDigest?.() || '') : '';
       const openLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
+      const autonomyBlock = isOwnerPrivate ? (personaAutonomy?.buildPromptBlock?.({ queryText: plainText, includePrivate: true }) || '') : '';
       const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
-      const combinedMemoryBlock = [semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+      const combinedMemoryBlock = [autonomyBlock, semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
 
       const allowGroupMcp = Boolean(isGroup && mcpClient?.getServers?.().some((s) => s.allowInGroup));
       const allowThisMcp = isOwnerPrivate || allowGroupMcp;
@@ -583,8 +587,23 @@ export function createQqOneBotService({
       const imgFailNote = (imgOut.targets.length > 0 && !imgOut.images.length && imgOut.errors.length)
         ? `（图片发送失败：${imgOut.errors.map((e) => e.error).join('；').slice(0, 80)}）`
         : '';
+      const rawWithoutVoiceTag = String(imgOut.cleanText || '').replace(/\[\[\s*VOICE\s*\]\]/gi, '').trim();
+      const wantsVoiceByTag = /\[\[\s*VOICE\s*\]\]/i.test(String(imgOut.cleanText || ''));
+      const wantsVoiceByUser = isOwnerPrivate && /(?:发语音|语音回复|发条语音|发个语音|念给我听|读给我听|说给我听|用语音)/.test(plainText);
+      const parsedQqIntents = parseIntentDirectives(rawWithoutVoiceTag);
+      const parsedQqMood = parseMoodDirectives(parsedQqIntents.cleanedText);
+      if (isOwnerPrivate && personaAutonomy) {
+        for (const it of parsedQqIntents.intents) {
+          personaAutonomy.addProspectiveIntent?.({ ...it, source: 'qq_private' });
+        }
+        personaAutonomy.matchTriggeredIntents?.({ queryText: plainText, markFired: true });
+        personaAutonomy.observeOwnerMessage?.({ text: plainText, channel: 'qq_private', selfDriven: true });
+        if (parsedQqMood.moodDirective) {
+          personaAutonomy.applySelfMood?.({ ...parsedQqMood.moodDirective, source: 'qq_private' });
+        }
+      }
       const cleanedReply = normalizeHumanReply(
-        imgFailNote ? `${imgOut.cleanText ? `${imgOut.cleanText}\n` : ''}${imgFailNote}` : imgOut.cleanText,
+        imgFailNote ? `${parsedQqMood.cleanedText ? `${parsedQqMood.cleanedText}\n` : ''}${imgFailNote}` : parsedQqMood.cleanedText,
       );
       const replyText = isGroup
         ? sanitizeGroupHumanReply(cleanedReply, {
@@ -636,17 +655,37 @@ export function createQqOneBotService({
         : [];
 
       let sentAnySegment = false;
-      for (const seg of segments) {
-        if (eventEpoch !== sessionEpoch) {
-          traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'filtered', summary: 'QQ 通道已停止，中止后续分段发送', meta: { convKey } });
-          return;
+      let sentVoiceOk = false;
+      if (isOwnerPrivate && replyText && (wantsVoiceByUser || wantsVoiceByTag) && ttsClient?.synthesize && ttsClient?.readAudioWithMime && cfg.tts?.enabled && cfg.tts?.mode !== 'browser') {
+        try {
+          const prosody = personaAutonomy?.getProsody?.() || {};
+          const syn = await ttsClient.synthesize(replyText, prosody);
+          const audioObj = syn?.key ? ttsClient.readAudioWithMime(syn.key) : null;
+          if (audioObj?.bytes?.length > 44 && audioObj.bytes.length <= 3 * 1024 * 1024) {
+            await callOneBotHttp('send_private_msg', {
+              user_id: Number(senderId),
+              message: [{ type: 'record', data: { file: `base64://${audioObj.bytes.toString('base64')}` } }],
+            });
+            sentAnySegment = true;
+            sentVoiceOk = true;
+          }
+        } catch (err) {
+          traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'info', level: 'warn', summary: `QQ 语音条发送降级为文字：${String(err?.message || err).slice(0, 100)}` });
         }
-        if (isGroup) {
-          await callOneBotHttp('send_group_msg', { group_id: Number(groupId), message: seg });
-        } else {
-          await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: seg });
+      }
+      if (!sentVoiceOk) {
+        for (const seg of segments) {
+          if (eventEpoch !== sessionEpoch) {
+            traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'filtered', summary: 'QQ 通道已停止，中止后续分段发送', meta: { convKey } });
+            return;
+          }
+          if (isGroup) {
+            await callOneBotHttp('send_group_msg', { group_id: Number(groupId), message: seg });
+          } else {
+            await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: seg });
+          }
+          sentAnySegment = true;
         }
-        sentAnySegment = true;
       }
       let sentImagesCount = 0;
       for (const img of imgOut.images) {

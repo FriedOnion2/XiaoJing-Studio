@@ -389,15 +389,23 @@ export async function callEmbeddingAdapter({
 }
 
 export async function callSpeechAdapter({
-  baseURL, apiKey = '', model = 'tts-1', voice = 'alloy', input = '', format = 'mp3', timeoutMs = 45000, fetchImpl = globalThis.fetch,
+  baseURL, apiKey = '', model = 'tts-1', voice = 'alloy', input = '', format = 'mp3',
+  emotion = '', rate = '', pitch = '', timeoutMs = 45000, fetchImpl = globalThis.fetch,
 }) {
   const url = joinEndpoint(baseURL, '/audio/speech', { ensureVersionPrefix: true });
   const headers = { 'content-type': 'application/json' };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(String(baseURL || ''));
+  const payload = { model, input, voice, response_format: format };
+  if (isLocal) {
+    if (emotion) payload.emotion = String(emotion).slice(0, 24);
+    if (rate) payload.rate = String(rate).slice(0, 12);
+    if (pitch) payload.pitch = String(pitch).slice(0, 12);
+  }
   const res = await fetchImpl(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ model, input, voice, response_format: format }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(Math.max(2000, Number(timeoutMs) || 45000)),
   });
   if (!res.ok) {

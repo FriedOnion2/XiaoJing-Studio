@@ -112,5 +112,133 @@
     return html;
   }
 
-  window.XJCommon = { esc, showToast, api, fetchOverview, fetchLiveModels, getLiveModels, syncLiveModelsDatalist, buildProviderOptionsHtml };
+
+  function watchPersona(frame, onState) {
+    const el = id => document.getElementById(id);
+    let timer, request;
+    async function refresh() {
+      if (document.hidden) return;
+      request?.abort();
+      const controller = request = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const res = await fetch('/api/persona/state', {
+          headers: { 'x-xj-token': token }, signal: controller.signal, cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const { ok, state, nowPlaying } = await res.json();
+        if (!ok || !state?.mood || controller.signal.aborted) return;
+        document.body.dataset.mood = frame.dataset.mood = state.mood;
+        const trigger = String(state.moodTrigger || '').trim();
+        for (const hint of document.querySelectorAll('.mood-trigger')) {
+          hint.hidden = !trigger;
+          hint.title = hint.textContent = trigger ? '诱因：' + trigger : '';
+        }
+        onState?.(state);
+        el('vitalMood').textContent = state.mood;
+        const badge = el('stageMoodBadge');
+        if (badge) badge.textContent = state.mood;
+        for (const key of ['energy', 'pleasure', 'curiosity', 'social']) {
+          const bar = el('vital-' + key);
+          if (!bar) continue;
+          const value = key === 'energy' ? state.energy :
+            key === 'pleasure' ? (Number(state.pad?.p ?? 0.22) + 0.85) / 1.85 : state.drives?.[key];
+          const percent = Math.round(Math.max(0, Math.min(1, Number(value) || 0)) * 100);
+          bar.value = percent;
+          bar.title = percent + '%';
+          if (key === 'energy') el('vitalEnergy').textContent = bar.title;
+        }
+        const pending = el('vitalPending');
+        if (pending) {
+          pending.hidden = !(state.pendingIntentsCount > 0);
+          pending.textContent = '待触发意图 · ' + state.pendingIntentsCount;
+        }
+        const media = el('vitalMedia');
+        const title = String(nowPlaying?.title || '').trim();
+        media.hidden = !title;
+        media.title = media.textContent = title ? [title, nowPlaying.artist].filter(Boolean).join(' · ') : '';
+      } catch { /* 暂时离线时保留上次读数 */ }
+      finally { clearTimeout(timeout); }
+    }
+    function sync() {
+      clearInterval(timer);
+      if (document.hidden) return request?.abort();
+      void refresh();
+      timer = setInterval(refresh, 25000);
+    }
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    return refresh;
+  }
+
+  // 每个页面共享一条分析链。音频直连输出，分析支路失败时仍能播放。
+  function createVoiceMeter(frame, speaking) {
+    const sources = new WeakMap();
+    const bound = new WeakSet();
+    let ctx, analyser, samples, active, raf, epoch = 0;
+    function stop() {
+      epoch++;
+      cancelAnimationFrame(raf);
+      frame.style.setProperty('--voice-level', '0');
+      active = null;
+      speaking(false);
+    }
+    async function start(audio) {
+      if (audio.paused) return;
+      if (active && active !== audio) active.pause();
+      stop();
+      active = audio;
+      speaking(true);
+      const run = epoch;
+      try {
+        if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        ctx ??= new (window.AudioContext || window.webkitAudioContext)();
+        if (ctx.state !== 'running') await ctx.resume();
+        if (run !== epoch || ctx.state !== 'running' || audio.paused) return;
+        if (!analyser) {
+          analyser = ctx.createAnalyser();
+          analyser.fftSize = 1024;
+          samples = new Float32Array(analyser.fftSize);
+        }
+        if (!sources.has(audio)) {
+          const source = ctx.createMediaElementSource(audio);
+          sources.set(audio, source);
+          source.connect(ctx.destination);
+          source.connect(analyser);
+        }
+        let last = -Infinity;
+        function tick(time) {
+          if (run !== epoch) return;
+          if (audio.paused || audio.ended) return stop();
+          if (time - last >= 32) {
+            last = time;
+            try {
+              analyser.getFloatTimeDomainData(samples);
+              let sum = 0;
+              for (const sample of samples) sum += sample * sample;
+              const rms = Math.sqrt(sum / samples.length);
+              frame.style.setProperty('--voice-level', Math.min(1, rms * 5).toFixed(3));
+            } catch {
+              frame.style.setProperty('--voice-level', '0');
+              return;
+            }
+          }
+          raf = requestAnimationFrame(tick);
+        }
+        raf = requestAnimationFrame(tick);
+      } catch { /* 无 WebAudio 时保留 is-speaking 动画 */ }
+    }
+    return audio => {
+      if (bound.has(audio)) return;
+      bound.add(audio);
+      audio.addEventListener('play', () => start(audio));
+      for (const event of ['pause', 'ended', 'error', 'emptied']) {
+        audio.addEventListener(event, () => {
+          if (active === audio && (audio.paused || audio.ended || audio.error)) stop();
+        });
+      }
+    };
+  }
+
+  window.XJCommon = { watchPersona, createVoiceMeter, esc, showToast, api, fetchOverview, fetchLiveModels, getLiveModels, syncLiveModelsDatalist, buildProviderOptionsHtml };
 })();

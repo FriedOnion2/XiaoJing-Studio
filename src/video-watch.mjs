@@ -136,29 +136,38 @@ export function createVideoWatchService({
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-asr-'));
     try {
-      const total = durationSec > 0 ? durationSec : 180;
+      const actualDur = await probeDuration(audioPath);
+      const effectiveDur = actualDur > 0
+        ? (durationSec > 0 ? Math.min(durationSec, actualDur) : actualDur)
+        : (durationSec > 0 ? durationSec : 180);
+      const total = Math.max(10, effectiveDur);
       const count = Math.max(1, Math.min(maxSegments, Math.ceil(total / segSec)));
       const stride = total > count * segSec ? Math.floor((total - segSec) / Math.max(1, count - 1)) : segSec;
       const segments = [];
       for (let i = 0; i < count; i += 1) {
         const start = i === 0 ? 0 : Math.min(Math.max(0, total - 10), i * stride);
         const wavPath = path.join(tmpDir, `seg-${i}.wav`);
-        await runBin(ffmpeg, [
-          '-y', '-ss', String(start), '-t', String(segSec), '-i', audioPath,
-          '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wavPath,
-        ], { timeoutMs: 25000, spawnImpl });
-        if (!fs.existsSync(wavPath) || fs.statSync(wavPath).size < 1000) continue;
-        const wavBuf = fs.readFileSync(wavPath);
-        const res = await fetchImpl(`${asrBaseUrl.replace(/\/+$/, '')}/v1/audio/transcriptions`, {
-          method: 'POST',
-          headers: { 'content-type': 'audio/wav' },
-          body: wavBuf,
-          signal: AbortSignal.timeout(35000),
-        });
-        if (!res.ok) continue;
-        const j = await res.json().catch(() => ({}));
-        const txt = String(j?.text || '').replace(/\s+/g, ' ').trim();
-        if (txt) segments.push({ at: formatMmSs(start), startSec: start, text: txt, engine: j.engine || '8096' });
+        try {
+          await runBin(ffmpeg, [
+            '-y', '-ss', String(start), '-t', String(segSec), '-i', audioPath,
+            '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wavPath,
+          ], { timeoutMs: 25000, spawnImpl });
+          if (!fs.existsSync(wavPath) || fs.statSync(wavPath).size < 1000) continue;
+          const wavBuf = fs.readFileSync(wavPath);
+          const res = await fetchImpl(`${asrBaseUrl.replace(/\/+$/, '')}/v1/audio/transcriptions`, {
+            method: 'POST',
+            headers: { 'content-type': 'audio/wav' },
+            body: wavBuf,
+            signal: AbortSignal.timeout(35000),
+          });
+          if (!res.ok) continue;
+          const j = await res.json().catch(() => ({}));
+          const txt = String(j?.text || '').replace(/\s+/g, ' ').trim();
+          if (txt) segments.push({ at: formatMmSs(start), startSec: start, text: txt, engine: j.engine || '8096' });
+        } catch {
+          // 截断流尾部某段抽帧/转写失败时保留前面已转写成功的段落
+          if (segments.length > 0) break;
+        }
       }
       const transcript = segments.map((s) => `[${s.at}] ${s.text}`).join('\n');
       return { ok: segments.length > 0, transcript, segments };
@@ -170,7 +179,11 @@ export function createVideoWatchService({
   async function buildStoryboardGrid(videoPath, outPngPath, { durationSec = 0 } = {}) {
     const ffmpeg = getFfmpeg();
     if (!ffmpeg || !fs.existsSync(videoPath)) return false;
-    const dur = Math.max(9, durationSec || 60);
+    const actualDur = await probeDuration(videoPath);
+    const effectiveDur = actualDur > 0
+      ? (durationSec > 0 ? Math.min(durationSec, actualDur) : actualDur)
+      : (durationSec || 60);
+    const dur = Math.max(9, effectiveDur);
     const fps = (9 / dur).toFixed(5);
     await runBin(ffmpeg, [
       '-y', '-i', videoPath,

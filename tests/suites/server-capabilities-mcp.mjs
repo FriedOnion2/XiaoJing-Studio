@@ -456,6 +456,35 @@ await test('server: 静态资源注入令牌、API 鉴权、SSE 流式对话与�
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 
+  await test('llm-network-retry: 主通道遇到瞬时 fetch failed 时同通道重试一次', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-netretry-'));
+    try {
+      const store = makeIsoStore(tmp, {
+        llm: {
+          activeProviderId: 'net-test',
+          providers: [{ id: 'net-test', name: 'network test', transport: 'openai', baseURL: 'https://net-test.example/v1', model: 'test-model', apiKeyEnv: '' }],
+          maxTokens: 64,
+        },
+      });
+      store.setSecret('provider:net-test', 'test-key');
+      const trace = createTraceHub({ dataDir: tmp });
+      const ledger = createBudgetLedger(store);
+      let calls = 0;
+      const llm = createLlmEngine(store, trace, ledger, {
+        fetchImpl: async () => {
+          calls += 1;
+          if (calls === 1) throw new TypeError('fetch failed');
+          return Response.json({ choices: [{ message: { content: '恢复成功' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } });
+        },
+      });
+      const result = await llm.chat({ channel: 'qq', role: 'chat', messages: [{ role: 'user', content: 'hi' }] });
+      assert.equal(result.text, '恢复成功');
+      assert.equal(calls, 2);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
 
   await test('stage-assets & autonomous-24h: 立绘静态资源可服务且全天时段日志文案正确', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-stage-'));

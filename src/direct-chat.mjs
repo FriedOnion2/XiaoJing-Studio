@@ -7,11 +7,12 @@ import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
+import { parseIntentDirectives, parseMoodDirectives } from './persona-autonomy.mjs';
 
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
   memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, dataDir,
+  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, personaAutonomy = null, dataDir,
 }) {
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
   let directHistoryEpoch = 0;
@@ -116,8 +117,13 @@ export function createDirectChatService({
     const interestSelf = interestLoop.getInterestSummaryText();
     const browseDigest = humanVerify.buildBrowseAndVerifyDigest();
     const openLoopsBlock = memoryLifecycle.buildOpenLoopsBlock();
+    const autonomyBlock = personaAutonomy?.buildPromptBlock?.({ queryText: userText, includePrivate: true }) || '';
+    const nowPlaying = screenWatcher?.peekNowPlayingMediaCached?.() || null;
+    const nowPlayingBlock = nowPlaying?.title
+      ? `【老爹电脑正在播放】${nowPlaying.title}${nowPlaying.artist ? ` - ${nowPlaying.artist}` : ''}${nowPlaying.status ? ` (${nowPlaying.status})` : ''}（仅作自然背景线索，话题相关时可顺口聊，不要刻意复读）`
+      : '';
     const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
-    const combinedMemory = [semanticObs.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+    const combinedMemory = [autonomyBlock, nowPlayingBlock, semanticObs.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'direct',
       memoryBlock: combinedMemory,
@@ -201,7 +207,17 @@ export function createDirectChatService({
       const imgFailNote = (imgOut.targets.length > 0 && !imgOut.images.length && imgOut.errors.length)
         ? `（图片加载失败：${imgOut.errors.map((e) => e.error).join('；').slice(0, 80)}）`
         : '';
-      const baseClean = normalizeHumanReply(imgOut.cleanText) || imgOut.cleanText;
+      const parsedDirectIntents = parseIntentDirectives(imgOut.cleanText);
+      const parsedDirectMood = parseMoodDirectives(parsedDirectIntents.cleanedText);
+      for (const it of parsedDirectIntents.intents) {
+        personaAutonomy?.addProspectiveIntent?.({ ...it, source: 'direct_chat' });
+      }
+      personaAutonomy?.matchTriggeredIntents?.({ queryText: userText, markFired: true });
+      personaAutonomy?.observeOwnerMessage?.({ text: userText, channel: 'direct', selfDriven: true });
+      if (parsedDirectMood.moodDirective) {
+        personaAutonomy?.applySelfMood?.({ ...parsedDirectMood.moodDirective, source: 'direct_chat' });
+      }
+      const baseClean = normalizeHumanReply(parsedDirectMood.cleanedText) || parsedDirectMood.cleanedText;
       const cleanReply = imgFailNote
         ? `${baseClean ? `${baseClean}\n` : ''}${imgFailNote}`
         : (baseClean || (imgOut.images.length ? `[发送了 ${imgOut.images.length} 张图片]` : ''));
@@ -232,7 +248,10 @@ export function createDirectChatService({
 
       let audio = null;
       if (body.withVoice && (cfg.tts?.mode === 'browser' || cfg.tts?.enabled)) {
-        try { audio = await ttsClient.synthesize(cleanReply); } catch {}
+        try {
+          const prosody = personaAutonomy?.getProsody?.() || {};
+          audio = await ttsClient.synthesize(cleanReply, prosody);
+        } catch {}
       }
 
       emit('done', {

@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>小鲸伴侣浮窗 2.0</title>
+  <title>小鲸伴侣浮窗 3.0</title>
   <script>window.__XJ_TOKEN__ = "{{XJ_CONSOLE_TOKEN}}";</script>
+  <link rel="stylesheet" href="/styles.css" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body { height: 100%; font-family: "Microsoft YaHei UI", system-ui, sans-serif; background: rgba(11, 19, 32, 0.88); color: #e2e8f0; overflow: hidden; }
@@ -30,15 +31,86 @@
     .meta { font-size: 10.5px; color: #94a3b8; margin-bottom: 3px; }
     .composer { display: flex; gap: 6px; padding: 8px 10px; background: rgba(15, 23, 42, 0.94); border-top: 1px solid rgba(148, 163, 184, 0.18); align-items: center; }
     .composer input[type="text"] { flex: 1; padding: 6px 9px; }
+
+    html, body { background: transparent; }
+    .wrap {
+      flex-wrap: nowrap; overflow: hidden; border-radius: 18px;
+      background: radial-gradient(ellipse at 15% 0%, #15495899, transparent 53%), #040e20ef;
+      backdrop-filter: blur(18px); border-color: var(--border-glow); box-shadow: var(--depth);
+    }
+    .bar, .composer { background: #0d213477; }
+    .bar { max-height: 44%; overflow-y: auto; flex: none; }
+    .chk { flex-direction: row; }
+    .composer input[type="text"] { min-width: 0; }
+    .bar select { font-size: 12px; padding: 4px 6px; max-width: 100%; }
+    button { border-radius: 10px; background: #1b354e99; }
+    button:hover { border-color: var(--primary); }
+    button.on { background: linear-gradient(105deg, var(--primary), var(--teal)); color: var(--bg); }
+    .feed .msg.user { background: linear-gradient(120deg,#145373,#403780); }
+    .feed .msg.assistant { background: var(--surface-glass); }
+    .msg.user .meta { color: #cce5ff; }
+    .pet-head { display: flex; gap: 12px; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    #petHalo {
+      position: relative; flex: none; width: 38px; height: 38px; border-radius: 50%;
+      border: 1px solid var(--halo); box-shadow: 0 0 14px color-mix(in srgb,var(--halo) 45%,transparent);
+    }
+    #petHalo img { width: 100%; border-radius: inherit; }
+    #petHalo::before {
+      content: ''; position: absolute; inset: -4px; border-radius: inherit;
+      border: 1px solid var(--rim); animation: shimmer 3.5s ease-in-out infinite;
+    }
+    #petHalo.is-speaking::after { width: 100%; top: 50%; }
+    .pet-state { flex: none; min-width: 84px; }
+    .pet-energy { margin-top: 5px; font-size: 10px; }
+    #btnPet { margin-left: auto; white-space: nowrap; }
+    .pet-only .wrap { height: auto; max-height: 100%; }
+    .pet-only :is(.bar,.subbar,.composer,.pet-energy,#vitalMedia,.msg:nth-last-child(n+3)) { display: none; }
+    .pet-only .feed { flex: 0 1 auto; }
+    .pet-only .msg { max-height: 32vh; overflow: auto; }
+
+    .wrap { background: radial-gradient(ellipse at 10% 0%,var(--bloom),transparent 65%),#061123ee; border: 1px solid var(--edge); border-radius: 25px; }
+    .pet-head { background: linear-gradient(115deg,var(--tint),transparent); padding: 16px; }
+    .pet-state { min-width: 0; flex: 0 1 auto; }
+    .pet-state small { margin-top: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #vitalMedia { min-width: 0; max-width: 35%; }
+    .bar select, .wrap button, .composer #inpMsg { border-radius: 99px; background-color: #ffffff09; padding: 6px 10px; border-color: #ffffff20; }
+    .bar select { appearance: none; padding-right: 22px; background-image: linear-gradient(45deg,transparent 50%,var(--halo) 50%),linear-gradient(135deg,var(--halo) 50%,transparent 50%); background-size: 4px 4px; background-repeat: no-repeat; background-position: right 12px center,right 8px center; }
+    .bar option { background: #102239; }
+    .wrap .chk:has(input[type=checkbox]) { padding: 5px 8px; font-size: 11px; }
+    .wrap button:hover, .bar select:hover { border-color: var(--halo); }
+    .wrap button.on { background: linear-gradient(120deg,#bdeaff,var(--halo)); }
+    .wrap .msg { border-radius: 17px; padding: 10px 14px; }
+    .compact .wrap { background: transparent; box-shadow: none; border: none; backdrop-filter: none; padding: 10px; gap: 9px; }
+    .compact .pet-head { position:relative; width: fit-content; max-width: 100%; border-radius: 50px; padding: 10px 14px; border: 1px solid var(--edge); background: linear-gradient(125deg,var(--tint),var(--bloom)),#071329ed; box-shadow: inset 0 1px #ffffff32,0 3px 10px #0003; }
+    .compact #petHalo { width: 54px; height: 54px; padding: 3px; background: linear-gradient(135deg,#fff,var(--halo),var(--rim)); }
+    .compact #petHalo img { display: block; }
+    .compact #btnPet { position:absolute; inset:0 0 0 auto; width:100%; z-index:3; color:transparent; background:transparent; border-color:transparent; opacity: 0; transform: translateX(-6px); transition: opacity .22s, transform .22s; }
+    .compact .wrap:hover #btnPet, .compact #btnPet:focus-visible { opacity: 1; transform: none; color: transparent; }
+    .compact .wrap:hover #btnPet::after, .compact #btnPet:focus-visible::after { content:""; position:absolute; right:18px; top:50%; width:22px; height:22px; transform:translateY(-50%); background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2'%3E%3Cpath d='m8 10 4 4 4-4'/%3E%3C/svg%3E") center/contain; filter:drop-shadow(0 1px 5px #000); }
+    @media (hover: none) { .compact #btnPet { opacity: 1; } }
+    .compact .feed { padding: 0 4px; }
+    .compact .msg { background: linear-gradient(120deg,var(--tint),transparent),#06152aee; border: 1px solid var(--edge); border-radius: 6px 18px 18px; box-shadow: inset 0 1px #ffffff20; }
+    .compact .msg.user { border-radius: 18px 6px 18px 18px; background: linear-gradient(135deg,var(--bloom),transparent),#182545f5; }
+    .compact .meta { color: var(--halo); }
   </style>
 </head>
 <body>
   <div class="wrap">
+    <header class="pet-head">
+      <div id="petHalo" aria-label="小鲸情绪头像" role="img"><img src="/xiaojing.png" alt="小鲸" /></div>
+      <div class="pet-state">
+        <span id="vitalMood">同步中</span>
+        <small class="mood-trigger" hidden></small>
+        <div class="row pet-energy"><progress id="vital-energy" aria-label="精力" value="0" max="100"></progress><b id="vitalEnergy">—</b></div>
+      </div>
+      <span id="vitalMedia" hidden></span>
+      <button type="button" id="btnPet" aria-expanded="true">折叠</button>
+    </header>
     <div class="bar">
       <div class="row between">
-        <div class="title">🐋 小鲸陪聊 2.0 <span id="watchState" style="font-size:11px;color:#94a3b8;">未开启</span></div>
+        <div class="title">小鲸陪聊 <span id="watchState" style="font-size:11px;color:#94a3b8;">未开启</span></div>
         <div class="row">
-          <button id="btnGhost" type="button" title="Win32 鼠标穿透（游戏防误点，全局快捷键 Alt+X 切回）">👻 穿透</button>
+          <button id="btnGhost" type="button" title="Win32 鼠标穿透（游戏防误点，全局快捷键 Alt+X 切回）">穿透</button>
           <label class="chk op-box" title="窗口透明度">透<input id="rngOpacity" type="range" min="45" max="100" value="86" /></label>
         </div>
       </div>
@@ -56,7 +128,7 @@
         <button id="btnPeek" type="button" title="立刻看一眼并搭句话">👀</button>
       </div>
       <div class="row">
-        <label class="chk" title="用本机语音模型听电脑声音（Silero VAD 智能切句）"><input type="checkbox" id="chkAudio" checked />🔊 听声</label>
+        <label class="chk" title="用本机语音模型听电脑声音（Silero VAD 智能切句）"><input type="checkbox" id="chkAudio" checked />听声</label>
         <select id="selAsrEngine" title="本地语音模型">
           <option value="funasr-nano">Fun-ASR-Nano (CPU 0显存)</option>
           <option value="whisper-turbo">Whisper-turbo (4070 GPU)</option>
@@ -65,12 +137,12 @@
         <select id="selAudioProc" style="max-width:116px;" title="按进程收听（Process Loopback，防回声）">
           <option value="">全部声音</option>
         </select>
-        <label class="chk" title="小鲸搭话时自动朗读出来"><input type="checkbox" id="chkSpeak" />🗣️ 播报</label>
+        <label class="chk" title="小鲸搭话时自动朗读出来"><input type="checkbox" id="chkSpeak" />播报</label>
       </div>
     </div>
     <div class="subbar" id="subbar">按 Alt+X 随时切换鼠标穿透 · 多帧连环画 + 本地耳麦同步已就绪</div>
     <div class="feed" id="feed">
-      <div class="msg assistant"><div class="meta">小鲸</div>浮窗 2.0 就绪～选好模式和窗口点「▶ 开启陪看」，打游戏时按 <b>Alt+X</b> 开鼠标穿透就不怕误点啦。</div>
+      <div class="msg assistant"><div class="meta">小鲸</div>浮窗 3.0 就绪～选好模式和窗口点「▶ 开启陪看」，打游戏时按 <b>Alt+X</b> 开鼠标穿透就不怕误点啦。</div>
     </div>
     <form class="composer" id="formSend">
       <label class="chk" title="发这条时顺便看一眼屏幕"><input type="checkbox" id="chkScr" />看屏</label>
@@ -78,6 +150,8 @@
       <button type="submit" id="btnSend" class="on">发送</button>
     </form>
   </div>
+  <audio id="petVoice" hidden></audio>
+  <script src="/common.js"></script>
   <script>
     (() => {
       const TOKEN = window.__XJ_TOKEN__ || '';
@@ -96,13 +170,34 @@
         return data;
       }
 
+      const halo = $('petHalo');
+      const refreshPersona = window.XJCommon.watchPersona(halo);
+      const voice = $('petVoice');
+      const speaking = on => halo.classList.toggle('is-speaking', on);
+      window.XJCommon.createVoiceMeter(halo, speaking)(voice);
+      $('btnPet').addEventListener('click', () => {
+        const mini = document.body.classList.toggle('pet-only');
+        document.body.classList.toggle('compact', mini);
+        $('btnPet').textContent = mini ? '展开' : '折叠';
+        $('btnPet').setAttribute('aria-expanded', String(!mini));
+        feed.scrollTop = feed.scrollHeight;
+      });
+
       function speakText(text, audio) {
         try {
-          if (audio?.url) { new Audio(`${audio.url}${audio.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`).play().catch(() => {}); return; }
+          voice.pause();
+          window.speechSynthesis?.cancel();
+          if (audio?.url) {
+            voice.src = `${audio.url}${audio.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`;
+            voice.play().catch(() => {});
+            return;
+          }
           if (window.speechSynthesis && text) {
-            window.speechSynthesis.cancel();
+            speaking(false);
             const u = new SpeechSynthesisUtterance(text);
             u.lang = 'zh-CN';
+            u.onstart = () => speaking(true);
+            u.onend = u.onerror = () => { if (voice.paused) speaking(false); };
             window.speechSynthesis.speak(u);
           }
         } catch {}
@@ -254,7 +349,7 @@
                 try {
                   const p = JSON.parse(line.slice(5).trim());
                   if (ev === 'delta' && p.delta) { full += p.delta; bodyEl.textContent = full; feed.scrollTop = feed.scrollHeight; }
-                  else if (ev === 'done') { bodyEl.textContent = p.text != null ? p.text : (full || '(空)'); feed.scrollTop = feed.scrollHeight; }
+                  else if (ev === 'done') { void refreshPersona(); bodyEl.textContent = p.text != null ? p.text : (full || '(空)'); feed.scrollTop = feed.scrollHeight; }
                   else if (ev === 'error') { bodyEl.textContent = `出错：${p.message || '未知'}`; }
                 } catch {}
               }

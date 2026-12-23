@@ -42,6 +42,7 @@ import { createScreenWatcher } from './screen-watch.mjs';
 import { createWatchTogetherService } from './watch-together.mjs';
 import { createSystemAudioService } from './system-audio.mjs';
 import { createVideoWatchService } from './video-watch.mjs';
+import { createPersonaAutonomy } from './persona-autonomy.mjs';
 import { probeLocalEmbeddingOnFirstBoot } from './onboarding.mjs';
 import { sendJson } from './routes/http.mjs';
 import { createCoreRoutes } from './routes/core-routes.mjs';
@@ -211,23 +212,29 @@ export function createXiaoJingApp({
     traceHub,
   });
   let reminderService = null;
+  const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
-    groupAmbient, stickerStore, getReminderService: () => reminderService,
+    groupAmbient, stickerStore, personaAutonomy, ttsClient, getReminderService: () => reminderService,
     fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });
   reminderService = createReminderService({ dataDir, qqService, traceHub });
   const autonomousLoop = createAutonomousLoop({
-    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, traceHub,
+    configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, personaAutonomy, traceHub,
   });
 
   const directChatService = createDirectChatService({
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
     memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, selfEvolution, videoWatcher, dataDir,
+    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, selfEvolution, videoWatcher, personaAutonomy, dataDir,
   });
   const routes = new Map([
+    ['GET /api/persona/state', async (_req, res) => {
+      const st = personaAutonomy.load();
+      const nowPlaying = await screenWatcher?.getNowPlayingMediaCached?.({ ttlMs: 20000 }).catch(() => null);
+      sendJson(res, 200, { ok: true, state: st, prosody: personaAutonomy.getProsody(), nowPlaying });
+    }],
     ...createCoreRoutes({
       configStore, traceHub, personaEngine, memoryEngine, budgetLedger, memoryVault, memoryLifecycle,
       webExplorer, biliExplorer, ttsClient, exploreCache, interestLoop, mcpClient, qqService,

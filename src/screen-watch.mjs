@@ -5,6 +5,12 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+export const SENSITIVE_WINDOW_RE = /(?:1password|bitwarden|keepass|lastpass|keychain|密码|登录|sign\s*in|log\s*in|支付宝|微信支付|网银|银行|收银台|付款|无痕|inprivate|incognito|秘钥|api\s*key)/i;
+
+export function isSensitiveWindowTitle(title = '') {
+  return SENSITIVE_WINDOW_RE.test(String(title || '').trim());
+}
+
 export function computeFrameDiff(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || !a.length || a.length !== b.length) return 1;
   let sum = 0;
@@ -70,12 +76,55 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
         if (Array.isArray(parsed?.fp)) fingerprint = parsed.fp.map((n) => Number(n) || 0);
       } catch {}
     }
-    return { filePath: outPath, windowTitle, fingerprint };
+    if (isSensitiveWindowTitle(windowTitle)) {
+      try { fs.rmSync(outPath, { force: true }); } catch {}
+      return { filePath: '', windowTitle, fingerprint: [], blocked: true, reason: 'privacy_window' };
+    }
+    return { filePath: outPath, windowTitle, fingerprint, blocked: false };
   }
 
   async function captureScreenPng() {
-    const { filePath } = await captureFrameWithMeta();
-    return filePath;
+    const res = await captureFrameWithMeta();
+    if (res.blocked) throw new Error(`隐私保护已跳过敏感窗口（${res.windowTitle.slice(0, 32)}）`);
+    return res.filePath;
+  }
+
+  /** 读取 Windows 系统当前正在播放的媒体（网易云/Spotify/浏览器视频标题与歌手，零常驻进程） */
+  async function getNowPlayingMedia() {
+    if (process.platform !== 'win32') return null;
+    const ps = [
+      'Add-Type -AssemblyName System.Runtime.WindowsRuntime;',
+      '$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq "IAsyncOperation`1" })[0];',
+      'function Await($op, $t) { $m = $asTask.MakeGenericMethod($t); $task = $m.Invoke($null, @($op)); $task.Wait(2000) | Out-Null; return $task.Result };',
+      '$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]);',
+      '$s = $mgr.GetCurrentSession(); if (-not $s) { exit 0 };',
+      '$p = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]);',
+      '$pb = $s.GetPlaybackInfo();',
+      'Write-Output ("__XJ_NP__" + (@{ title=$p.Title; artist=$p.Artist; status=[string]$pb.PlaybackStatus; app=$s.SourceAppUserModelId } | ConvertTo-Json -Compress));',
+    ].join(' ');
+    try {
+      const out = await new Promise((resolve, reject) => {
+        let s = '';
+        const child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+        if (!child || !child.stdout || typeof child.stdout.on !== 'function') {
+          return resolve('');
+        }
+        const timer = setTimeout(() => { try { child.kill(); } catch {}; reject(new Error('timeout')); }, 2500);
+        child.stdout?.on('data', (c) => { s += c.toString('utf8'); });
+        child.on('error', (e) => { clearTimeout(timer); reject(e); });
+        child.on('close', () => { clearTimeout(timer); resolve(s); });
+      });
+      const idx = out.lastIndexOf('__XJ_NP__');
+      if (idx < 0) return null;
+      const parsed = JSON.parse(out.slice(idx + '__XJ_NP__'.length).split(/\r?\n/)[0]);
+      if (!parsed?.title) return null;
+      return {
+        title: String(parsed.title || '').trim().slice(0, 120),
+        artist: String(parsed.artist || '').trim().slice(0, 80),
+        status: String(parsed.status || ''),
+        app: String(parsed.app || '').slice(0, 80),
+      };
+    } catch { return null; }
   }
 
   async function describeCurrentScreen({ prompt = '', correlationId = '' } = {}) {
@@ -184,11 +233,57 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
     return outPath;
   }
 
+  let npCache = { at: 0, value: null, ttl: 0 };
+  let npInFlight = null;
+
+  function sanitizeMediaField(s, maxLen = 80) {
+    return String(s || '').replace(/[\r\n\t`\[\]{}<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+  }
+
+  /** 带 15s 单飞缓存与提示注入清洗的正在播放媒体感知（并发不重复拉起 PowerShell） */
+  async function getNowPlayingMediaCached({ ttlMs = 15000, errorTtlMs = 8000 } = {}) {
+    const now = Date.now();
+    if (npCache.at && (now - npCache.at) < npCache.ttl) return npCache.value;
+    if (npInFlight) return npInFlight;
+    npInFlight = (async () => {
+      try {
+        const raw = await getNowPlayingMedia();
+        const cleaned = raw && raw.title ? {
+          title: sanitizeMediaField(raw.title, 100),
+          artist: sanitizeMediaField(raw.artist, 60),
+          status: sanitizeMediaField(raw.status, 24),
+          app: sanitizeMediaField(raw.app, 60),
+        } : null;
+        npCache = { at: Date.now(), value: cleaned, ttl: cleaned ? ttlMs : errorTtlMs };
+        return cleaned;
+      } catch {
+        npCache = { at: Date.now(), value: null, ttl: errorTtlMs };
+        return null;
+      } finally {
+        npInFlight = null;
+      }
+    })();
+    return npInFlight;
+  }
+
+  /** 零延迟非阻塞读取：缓存命中立刻返回，过期时后台静默刷新，绝不拖慢聊天首字延迟 */
+  function peekNowPlayingMediaCached({ ttlMs = 15000, errorTtlMs = 8000 } = {}) {
+    const now = Date.now();
+    if (!npCache.at || (now - npCache.at) >= npCache.ttl) {
+      void getNowPlayingMediaCached({ ttlMs, errorTtlMs }).catch(() => null);
+    }
+    return npCache.value;
+  }
+
   return {
     captureScreenPng,
     captureFrameWithMeta,
     listVisibleWindows,
     composeStoryboardPng,
     describeCurrentScreen,
+    getNowPlayingMedia,
+    getNowPlayingMediaCached,
+    peekNowPlayingMediaCached,
+    isSensitiveWindowTitle,
   };
 }

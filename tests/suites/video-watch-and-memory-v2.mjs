@@ -80,6 +80,50 @@ export async function registerVideoWatchAndMemoryV2Tests(test) {
       assert.ok(res.transcript.includes('[00:00]') && res.transcript.includes('1988年夏威夷鲸落'));
       assert.ok(res.resourceId);
 
+      // 回归：超长截断流按实测文件时长钳制分片，且尾部单段失败不丢弃前段已转写口播
+      const seekStarts = [];
+      let segIdx = 0;
+      const truncatedWatcher = createVideoWatchService({
+        dataDir: tmp,
+        traceHub: trace,
+        ffmpegBin: 'mock-ffmpeg',
+        ffprobeBin: 'mock-ffprobe',
+        spawnImpl: (bin, args = []) => {
+          const child = new EventEmitter();
+          child.stdout = new EventEmitter();
+          child.stderr = new EventEmitter();
+          child.kill = () => {};
+          process.nextTick(() => {
+            if (String(bin).includes('ffprobe')) {
+              child.stdout.emit('data', Buffer.from('120.0\n'));
+              child.emit('close', 0);
+              return;
+            }
+            const ssIdx = args.indexOf('-ss');
+            if (ssIdx >= 0) seekStarts.push(Number(args[ssIdx + 1]));
+            segIdx += 1;
+            const outPath = args[args.length - 1];
+            if (segIdx >= 2) {
+              child.stderr.emit('data', Buffer.from('truncated m4s tail'));
+              child.emit('close', 1);
+              return;
+            }
+            if (outPath?.endsWith('.wav')) fs.writeFileSync(outPath, Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(1600, 1)]));
+            child.emit('close', 0);
+          });
+          return child;
+        },
+        fetchImpl: async (url) => {
+          if (String(url).endsWith('/health')) return Response.json({ ok: true, ready: true });
+          if (String(url).endsWith('/v1/audio/transcriptions')) return Response.json({ ok: true, text: '前段口播保留成功' });
+          return new Response('', { status: 404 });
+        },
+      });
+      const truncAsr = await truncatedWatcher.transcribeAudioVia8096(sampleMp4, { durationSec: 4305 });
+      assert.equal(truncAsr.ok, true);
+      assert.ok(truncAsr.transcript.includes('前段口播保留成功'));
+      assert.ok(seekStarts.every((s) => s <= 120), `不应越过实测120s时长，实际 ${seekStarts}`);
+
       // MIRIX 资源索引检索 + memory.recall 私域可见、群聊硬隔离
       const hits = searchVideoResources(tmp, '鲸落视频里1988年数据咋说的');
       assert.equal(hits.length, 1);

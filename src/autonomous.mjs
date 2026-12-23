@@ -11,6 +11,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { computeReplySimilarity, normalizeHumanReply } from './guards.mjs';
+import { parseIntentDirectives, parseMoodDirectives } from './persona-autonomy.mjs';
+import {
+  attachBiliLinkIfMissing,
+  buildBiliRewritePrompt,
+  detectBiliTemplateDrift,
+  pickBiliShareMode,
+  summarizeRecentStylePatterns,
+} from './bili-style-guard.mjs';
 
 function readHeadOrTail(filePath, maxChars = 6000, tail = true) {
   try {
@@ -69,6 +77,7 @@ export function createAutonomousLoop({
   selfEvolution = null,
   selfSkills = null,
   humanVerify = null,
+  personaAutonomy = null,
   traceHub,
 }) {
   const morningBriefInFlight = new Map();
@@ -91,9 +100,10 @@ export function createAutonomousLoop({
         lastReflectDay: typeof data?.lastReflectDay === 'string' ? data.lastReflectDay : '',
         lastShareKind: typeof data?.lastShareKind === 'string' ? data.lastShareKind : '',
         lastMorningBriefDay: typeof data?.lastMorningBriefDay === 'string' ? data.lastMorningBriefDay : '',
+        recentShareModes: Array.isArray(data?.recentShareModes) ? data.recentShareModes.slice(-8) : [],
       };
     } catch {
-      return { seenBvids: [], pushes: [], seenDmKeys: [], lastReflectDay: '', lastShareKind: '', lastMorningBriefDay: '' };
+      return { seenBvids: [], pushes: [], seenDmKeys: [], lastReflectDay: '', lastShareKind: '', lastMorningBriefDay: '', recentShareModes: [] };
     }
   }
 
@@ -105,6 +115,7 @@ export function createAutonomousLoop({
       lastReflectDay: state.lastReflectDay || '',
       lastShareKind: state.lastShareKind || '',
       lastMorningBriefDay: state.lastMorningBriefDay || '',
+      recentShareModes: (state.recentShareModes || []).slice(-8),
     }, null, 2)}\n`, { mode: 0o600 });
   }
 
@@ -190,6 +201,15 @@ export function createAutonomousLoop({
     const shHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
     const quietNow = fromTimer && !forcePush && withBili === null
       && isWithinQuietHours(shHour, cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
+    const autonomyDecision = personaAutonomy?.decideAutonomousFocus?.({ quietNow }) || null;
+    if (autonomyDecision) {
+      traceHub.record({
+        correlationId: corrId,
+        channel: 'autonomous',
+        stage: 'info',
+        summary: `内在驱力仲裁：${autonomyDecision.focus}（${autonomyDecision.reason} · 心情「${autonomyDecision.state.mood}」）`,
+      });
+    }
 
     traceHub.record({
       correlationId: corrId,
@@ -219,7 +239,6 @@ export function createAutonomousLoop({
         const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 8 });
         if (dmRes?.ok && Array.isArray(dmRes.messages) && dmRes.messages.length) {
           const seenSetDm = new Set(seenSnap.seenDmKeys);
-          biliDmBlock = `【B站私信最近来往】\n${dmRes.messages.slice(-6).map((m) => `${m.fromOwner ? '老爹' : '小鲸'}: ${m.text}`).join('\n')}`;
           for (const m of dmRes.messages) {
             const key = m.msgKey || m.seqno || `${m.timestamp}:${m.text.slice(0, 24)}`;
             if (m.fromOwner && key && !seenSetDm.has(key)) {
@@ -228,6 +247,13 @@ export function createAutonomousLoop({
               const bvidMatch = m.sharedBvid || m.text?.match(/BV[0-9A-Za-z]{10}/)?.[0] || '';
               if (bvidMatch) sharedBvids.push(bvidMatch);
             }
+          }
+          // 斩断自我模仿回声室：有老爹新私信时带完整来往；主动发起分享时只保留老爹说过的话，不回灌小鲸自己过往的单向私信原文
+          const contextMsgs = newOwnerDmKeys.length > 0
+            ? dmRes.messages.slice(-6)
+            : dmRes.messages.filter((m) => m.fromOwner).slice(-3);
+          if (contextMsgs.length) {
+            biliDmBlock = `【${newOwnerDmKeys.length > 0 ? 'B站私信最近来往' : '老爹最近在B站私信提过的事'}】\n${contextMsgs.map((m) => `${m.fromOwner ? '老爹' : '小鲸'}: ${m.text}`).join('\n')}`;
           }
         }
       } catch {}
@@ -366,11 +392,18 @@ export function createAutonomousLoop({
     }
 
     if (quietNow) {
+      if (personaAutonomy?.runSleepTimeCompute) {
+        const sleepNotes = [
+          browseResult?.ok ? `刚看资料《${browseResult.picked?.title || ''}》：${String(browseResult.cardText || '').slice(0, 600)}` : '',
+          local.dailyBrowse ? local.dailyBrowse.slice(0, 900) : '',
+        ].filter(Boolean).join('\n\n');
+        await personaAutonomy.runSleepTimeCompute({ llmEngine, recentNotes: sleepNotes, correlationId: corrId }).catch(() => {});
+      }
       traceHub.record({
         correlationId: corrId,
         channel: 'autonomous',
         stage: 'info',
-        summary: '安静时段（Sleep-time Compute）：仅执行夜间暂存记忆提纯与只读巡检，不主动打扰老爹',
+        summary: '安静时段（Sleep-time Compute）：仅执行夜间暂存记忆提纯、离线认知沉淀与只读巡检，不主动打扰老爹',
       });
       return finishWake({
         at: lastWakeAt,
@@ -441,21 +474,32 @@ export function createAutonomousLoop({
       maxChars: 1400,
     });
     const openLoopsBlock = memoryLifecycle?.buildOpenLoopsBlock?.({ maxChars: 320 }) || '';
-    const recentOutbox = biliVideos.length
+    const isProactiveBiliShare = biliVideos.length > 0 && sharedBvids.length === 0 && newOwnerDmKeys.length === 0;
+    const recentBiliTexts = biliVideos.length
       ? readOutbox()
-        .filter((x) => x?.text && !/^无[须需]打扰/.test(String(x.text).trim()))
-        .slice(-2)
-        .map((x, idx) => `${idx + 1}. ${String(x.text).replace(/BV[0-9A-Za-z]{10}/g, 'BV...').replace(/\s+/g, ' ').slice(0, 120)}`)
+        .filter((x) => x?.text && (x.biliDmPushed || (Array.isArray(x.biliBvids) && x.biliBvids.length > 0)) && !/^无[须需]打扰/.test(String(x.text).trim()))
+        .slice(-6)
+        .map((x) => String(x.text))
       : [];
-    const recentSentBlock = recentOutbox.length
-      ? `【你最近刚发过的私信（严禁沿用相似开头、弹幕+热评流水账结构或相同收尾腔）】\n${recentOutbox.join('\n')}`
-      : '';
+    // 用抽象结构体检替代旧原文回灌，避免模型照着上下文里的旧分享继续复刻句式
+    const recentSentBlock = isProactiveBiliShare ? summarizeRecentStylePatterns(recentBiliTexts) : '';
+    const filteredRecalledText = isProactiveBiliShare && recalled.text
+      ? recalled.text.split('\n').filter((line) => !line.includes('逛 B 站并在 B 站私信分享给老爹')).join('\n').trim()
+      : recalled.text;
+    const hasStrongMemory = Boolean(filteredRecalledText && filteredRecalledText.length >= 120);
+    const shareMode = isProactiveBiliShare
+      ? pickBiliShareMode({ recentModes: seenSnap.recentShareModes, hasStrongMemory })
+      : null;
 
+    const autonomyBlock = personaAutonomy?.buildPromptBlock?.({
+      queryText: [biliVideos[0]?.title, browseResult?.topic, browseResult?.picked?.title].filter(Boolean).join(' '),
+      includePrivate: true,
+    }) || '';
     const skillSeed = [biliVideos[0]?.title, browseResult?.topic, local.wakeCard.slice(0, 200)].filter(Boolean).join(' ');
     const skillCtx = selfSkills?.buildSkillContextForText?.(skillSeed) || { text: '' };
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'autonomous',
-      memoryBlock: [openLoopsBlock, recalled.text, skillCtx.text].filter(Boolean).join('\n\n'),
+      memoryBlock: [autonomyBlock, openLoopsBlock, filteredRecalledText, skillCtx.text].filter(Boolean).join('\n\n'),
       extraContext: [
         biliDmBlock,
         biliBlock,
@@ -469,13 +513,14 @@ export function createAutonomousLoop({
 
     const wakeUserMsg = (sharedBvids.length && biliVideos.length)
       ? '老爹刚在 B 站私信给你发了上面那个视频（见下方已看详情与来往私信）。顺着他发这视频的意思自然回 1～3 句真想法或吐槽，不要报菜名，也不用 ** 或套话。'
-      : (biliVideos.length
+      : (isProactiveBiliShare
         ? [
-          '你刚看完上面那个视频。只发 1～3 句跟老爹随口吐槽或聊你真正动脑子想到的那 1 个点，绝不写视频总结或流水账：',
-          '1. 禁止起手用“看《xxx》/刚才看《xxx》/刚顺手点开/刷到……”报菜名式开头；直接聊事情本身或你的想法，片名或 BV 号自然带一句在句子中间/末尾括号即可；',
-          '2. 禁止“视频讲了A → 弹幕都在刷B → 热评吐槽C → 一句感叹收尾”的三段流水账！弹幕和热评只帮你了解背景，除非某句正好惹你想反驳或笑出声，否则提都别提弹幕/评论区；',
-          '3. 写法对照——别写「看那个《xxx》(BV...)挺乐的，UP讲了…弹幕全在…评论区…比正片还乐」，要像「今天碰到个吹插件的视频(BV...)，其实新版早自带那功能了，好多UP光抄旧清单不自己实测一遍，跟风装反倒白折腾」或「真遇上那种操纵狂(BV...)，普通人哪绷得住全靠冷暴力，真要管用还是得把难题直接踢回去」这样直说判断、质疑或联想；',
-          '4. 禁止结尾套一句感叹升华（如“确实是真本事/纯属白折腾/图啥呢/拉满了/有意思多了”）；不出现 ** 或报告腔，若只能复述别人说过的话而没自己的念头，只回复「无须打扰」四个字。',
+          `你刚刷完上面那个视频，想在 B 站私信随口跟老爹聊一句。本轮切入方式【${shareMode.label}】：${shareMode.instruction}`,
+          '基本底线：',
+          '1. 像私信跟老爹面对面说话，不要写成对着空气发的豆瓣短评、微博锐评或两句对称总结；',
+          '2. 不要把“(BV...)”硬塞在句子中间或第一句末尾括号里——只自然说话即可，视频链接会由系统自动另起一行附在末尾；',
+          '3. 禁止“视频讲了A→弹幕B→热评C”的流水账，也禁止“现在……都爱 / 说到底还是 / 工具一普及”这类居高临下的感叹收尾；',
+          '4. 不出现 ** 或清单格式；如果这视频实在没啥真想跟老爹聊的，只回复「无须打扰」四个字。',
         ].join('\n')
         : (newOwnerDmKeys.length
           ? '老爹刚在 B 站私信回了你消息（见上方最近来往）。顺着他的话自然接茬回他，短句口语化，不用 ** 或套话。'
@@ -483,18 +528,65 @@ export function createAutonomousLoop({
             ? `你刚自己上网看了上面那篇资料（主题「${browseResult.topic}」）。像平时跟老爹随口聊天一样，只挑 1 个最让你意外、有启发、想吐槽或联系到咱俩话题的点说 1～3 句真话（可自然带上标题或链接）；别写成百科科普或读书报告，不用 ** 和列表；如果纯粹例行记录没啥想聊的，只回复「无须打扰」。`
             : '这是一次独立自主唤醒。按 IDENTITY.md 判据判断：此刻有没有真正值得向老爹分享的新发现或需要他拍板的事？没有就只回复「无须打扰」；有的话直接说想法和结论，长短句自然点，不用 **、报告腔或「有空看看」式套话。')));
 
+    // 随口 B 站私信分享/接茬优先走日常 chat 通道（活人感更强、不易过度思考成豆瓣影评腔），深度探索/早报/复盘仍走 thinking
+    const isBiliCasual = Boolean(biliVideos.length > 0 || newOwnerDmKeys.length > 0);
     const llmRes = await llmEngine.chat({
       channel: 'autonomous',
-      role: cfg.thinking?.applyToAutonomous !== false ? 'thinking' : 'chat',
+      role: (!isBiliCasual && cfg.thinking?.applyToAutonomous !== false) ? 'thinking' : 'chat',
       system: promptPack.prompt,
       messages: [{ role: 'user', content: wakeUserMsg }],
       stream: false,
       correlationId: corrId,
     });
 
-    const replyText = normalizeHumanReply(llmRes.text || '');
+    const parsedIntents = parseIntentDirectives(llmRes.text || '');
+    const parsedMood = parseMoodDirectives(parsedIntents.cleanedText || '');
+    for (const it of parsedIntents.intents) {
+      personaAutonomy?.addProspectiveIntent?.({ ...it, source: 'autonomous_self' });
+    }
+    if (parsedMood.moodDirective) {
+      personaAutonomy?.applySelfMood?.({ ...parsedMood.moodDirective, source: 'autonomous_self' });
+    }
+    let replyText = normalizeHumanReply(parsedMood.cleanedText || '');
+    let templateDriftBlocked = '';
+    if (isProactiveBiliShare && replyText && !/^无[须需]打扰/.test(replyText)) {
+      const drift = detectBiliTemplateDrift(replyText, { recentTexts: recentBiliTexts, modeId: shareMode.id });
+      if (drift.shouldRewrite) {
+        traceHub.record({
+          correlationId: corrId,
+          channel: 'autonomous',
+          stage: 'filtered',
+          summary: `B 站私信触发防模板重写（${drift.score}分 · ${shareMode.label}：${drift.reasons.join('、')}）`,
+        });
+        try {
+          const rw = await llmEngine.chat({
+            channel: 'autonomous',
+            role: 'chat',
+            system: promptPack.prompt,
+            messages: [{
+              role: 'user',
+              content: buildBiliRewritePrompt({ draftText: replyText, reasons: drift.reasons, mode: shareMode, video: biliVideos[0] }),
+            }],
+            stream: false,
+            correlationId: corrId,
+          });
+          const rewritten = normalizeHumanReply(rw?.text || '');
+          if (rewritten) {
+            const drift2 = detectBiliTemplateDrift(rewritten, { recentTexts: recentBiliTexts, modeId: shareMode.id });
+            if (!drift2.severe || drift2.score < drift.score) {
+              replyText = rewritten;
+            } else {
+              templateDriftBlocked = `模板化防漂移拦截（重写后仍命中：${drift2.reasons.join('、')}）`;
+            }
+          }
+        } catch {}
+      }
+      if (!templateDriftBlocked && replyText && !/^无[须需]打扰/.test(replyText)) {
+        replyText = attachBiliLinkIfMissing(replyText, biliVideos[0]);
+      }
+    }
     const explicitSilence = /^无[须需]打扰/.test(replyText);
-    const wantsSilence = !replyText || explicitSilence;
+    const wantsSilence = !replyText || explicitSilence || Boolean(templateDriftBlocked);
 
     // 记录已看过的 B 站 BV 号（私信 key 仅在实际送达或模型明确判断无需回复时才记为已处理，失败时留待下轮重发）
     const seenState = readBiliSeen();
@@ -507,7 +599,7 @@ export function createAutonomousLoop({
     // 分流发送：逛 B 站看的视频走「B 站专属私信」，其余非 B 站发现才按配置走 QQ 私信（均带每日上限与冷却防刷屏）
     let biliDmPushed = false;
     let qqPushed = false;
-    let pushSkipReason = '';
+    let pushSkipReason = templateDriftBlocked || '';
     const isBiliShare = biliVideos.length > 0
       || newOwnerDmKeys.length > 0
       || /(?:bilibili\.com|b23\.tv|bili2233\.cn|BV[0-9A-Za-z]{10})/i.test(`${browseResult?.picked?.url || ''}\n${replyText}`);
@@ -543,7 +635,11 @@ export function createAutonomousLoop({
           });
           if (sent?.ok) {
             biliDmPushed = true;
-            seenState.pushes.push({ at: lastWakeAt, day: todayKey, channel: 'bilibili_dm', bvid: biliVideos[0]?.bvid || '' });
+            seenState.pushes.push({ at: lastWakeAt, day: todayKey, channel: 'bilibili_dm', bvid: biliVideos[0]?.bvid || '', mode: shareMode?.id || '' });
+            if (shareMode?.id) {
+              if (!Array.isArray(seenState.recentShareModes)) seenState.recentShareModes = [];
+              seenState.recentShareModes.push(shareMode.id);
+            }
             const qqConvKey = cfg.qq?.ownerQQ ? `qq:private:${String(cfg.qq.ownerQQ)}` : '';
             memoryLifecycle?.appendConversationTurn?.('direct', { assistantContent: `（我在B站私信主动对老爹说）${replyText}`, keepRecent: 16 });
             if (qqConvKey) memoryLifecycle?.appendConversationTurn?.(qqConvKey, { assistantContent: `（我在B站私信主动对老爹说）${replyText}`, keepRecent: 12 });
@@ -610,6 +706,11 @@ export function createAutonomousLoop({
     }
     writeBiliSeen(seenState);
 
+    if (browseResult?.ok) personaAutonomy?.stepDrives?.({ event: 'browsed' });
+    if (biliDmPushed || qqPushed) {
+      personaAutonomy?.stepDrives?.({ event: 'pushed' });
+      personaAutonomy?.matchTriggeredIntents?.({ queryText: replyText, markFired: true });
+    }
     const entry = {
       id: corrId,
       at: lastWakeAt,

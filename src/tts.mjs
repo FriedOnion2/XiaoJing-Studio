@@ -51,7 +51,7 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
   }
 
   const inFlight = new Map();
-  async function synthesize(text) {
+  async function synthesize(text, { emotion = '', rate = '', pitch = '' } = {}) {
     const cfg = configStore.load();
     const tts = cfg.tts || {};
     const mode = String(tts.mode || 'voxd').trim();
@@ -66,8 +66,11 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
       const base = String(tts.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
       const model = String(tts.model || 'tts-1').trim();
       const voice = String(tts.voice || 'alloy').trim();
+      const emo = String(emotion || '').trim().slice(0, 24);
+      const r = String(rate || '').trim().slice(0, 12);
+      const p = String(pitch || '').trim().slice(0, 12);
       const apiKey = configStore.getSecret?.('tts:apiKey', tts.apiKeyEnv || '') || '';
-      const key = crypto.createHash('sha1').update(`openai-speech|${base}|${model}|${voice}|${spoken}`).digest('hex');
+      const key = crypto.createHash('sha1').update(`openai-speech|${base}|${model}|${voice}|${emo}|${r}|${p}|${spoken}`).digest('hex');
       for (const ext of ['.mp3', '.wav']) {
         const f = path.join(voiceDir, `${key}${ext}`);
         if (fs.existsSync(f) && fs.statSync(f).size > 44) {
@@ -83,6 +86,9 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
           voice,
           input: spoken,
           format: 'mp3',
+          emotion: emo,
+          rate: r,
+          pitch: p,
           timeoutMs: Number(tts.timeoutMs) || 45000,
           fetchImpl,
         });

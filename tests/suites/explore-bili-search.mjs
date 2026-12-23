@@ -597,7 +597,7 @@ await test('proactive-search: 模型答不上来主动 [[SEARCH:]] 与盲区兜�
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-daily-'));
     try {
       const store = makeIsoStore(tmp);
-      store.save({ qq: { enabled: true, ownerQQ: '99887766' }, autonomous: { autoBrowseOnWake: true, autoBiliOnWake: true, minPushIntervalMinutes: 10 } });
+      store.save({ qq: { enabled: true, ownerQQ: '99887766' }, autonomous: { autoBrowseOnWake: true, autoBiliOnWake: true, minPushIntervalMinutes: 10, quietHoursStart: 0, quietHoursEnd: 0 } });
       const trace = createTraceHub({ dataDir: tmp });
       const mem = createMemoryEngine(store, trace);
       const persona = createPersonaEngine(store);
