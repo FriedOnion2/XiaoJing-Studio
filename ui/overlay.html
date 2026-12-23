@@ -50,6 +50,9 @@
     .feed .msg.assistant { background: var(--surface-glass); }
     .msg.user .meta { color: #cce5ff; }
     .pet-head { display: flex; gap: 12px; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    #agentWatchPill { margin: 0; padding: 4px 8px; border-radius: 999px; background: #082f495c; color: #bae6fd; font-size: 10px; white-space: nowrap; }
+    #agentWatchPill.is-active { animation: agent-breathe 2.4s ease-in-out infinite; }
+    @keyframes agent-breathe { 50% { box-shadow: 0 0 12px #38bdf844; } }
     #petHalo {
       position: relative; flex: none; width: 38px; height: 38px; border-radius: 50%;
       border: 1px solid var(--halo); box-shadow: 0 0 14px color-mix(in srgb,var(--halo) 45%,transparent);
@@ -104,6 +107,7 @@
         <div class="row pet-energy"><progress id="vital-energy" aria-label="精力" value="0" max="100"></progress><b id="vitalEnergy">—</b></div>
       </div>
       <span id="vitalMedia" hidden></span>
+      <div id="agentWatchPill" hidden aria-live="polite"></div>
       <button type="button" id="btnPet" aria-expanded="true">折叠</button>
     </header>
     <div class="bar">
@@ -158,6 +162,8 @@
       const $ = (id) => document.getElementById(id);
       const feed = $('feed');
       let watchActive = false;
+      const agentFinishedSeen = new Set();
+      let agentPrimed = false;
 
       async function api(url, opts = {}) {
         const res = await fetch(url, {
@@ -263,6 +269,24 @@
 
       async function syncStatus() {
         try { const d = await api('/api/watch-together/status'); applyWatchStatus(d.status); } catch {}
+      }
+
+      async function syncAgentStatus() {
+        if (document.hidden) return;
+        try {
+          const d = await api('/api/agents/status');
+          const pill = $('agentWatchPill'); const a = d.active?.[0];
+          pill.hidden = !a; pill.classList.toggle('is-active', Boolean(a));
+          if (a) { const s = Number(a.elapsedSec) || 0; pill.textContent = `🤖 ${a.label || a.id} 干活中 ${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`; }
+          for (const done of d.recentFinished || []) {
+            const key = `${done.id}:${done.finishedAt}`;
+            if (!agentFinishedSeen.has(key)) {
+              if (agentPrimed) { $('subbar').textContent = `✅ ${done.label || done.id} 刚完工（历时 ${done.elapsedSec}s），老爹快去验收吧！`; $('subbar').classList.add('ghost'); }
+              agentFinishedSeen.add(key);
+            }
+          }
+          agentPrimed = true;
+        } catch {}
       }
 
       $('btnRefWin').addEventListener('click', () => { void refreshWindows(); });
@@ -378,6 +402,9 @@
       };
       void refreshWindows();
       void syncStatus();
+      void syncAgentStatus();
+      setInterval(() => { if (!document.hidden) void syncAgentStatus(); }, 20000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) void syncAgentStatus(); });
     })();
   </script>
 </body>

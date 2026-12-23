@@ -28,6 +28,11 @@
     stage: null,
     stageSpeaking: false,
     stageImportSlot: 'idle',
+    voiceCall: false,
+    recognition: null,
+    lastAgentFinished: new Set(),
+    agentPrimed: false,
+    agentPoll: null,
   };
 
   function esc(str) {
@@ -270,6 +275,150 @@
     }
   }
 
+  function scheduleVoiceListen() {
+    if (!state.voiceCall || state.chatSending || !state.recognition) return;
+    const player = $('chatAudioPlayer');
+    if (player && !player.paused && !player.ended) {
+      if (!player.dataset.voiceResumeBound) {
+        player.dataset.voiceResumeBound = '1';
+        player.addEventListener('ended', () => { delete player.dataset.voiceResumeBound; scheduleVoiceListen(); }, { once: true });
+      }
+      return;
+    }
+    try { state.recognition.start(); } catch {}
+  }
+
+  function toggleVoiceCall() {
+    const button = $('btnVoiceCall');
+    if (state.voiceCall) {
+      state.voiceCall = false;
+      try { state.recognition?.stop(); } catch {}
+      state.recognition = null;
+      $('chatAudioPlayer')?.pause();
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      button?.classList.remove('on'); button?.setAttribute('aria-pressed', 'false');
+      return;
+    }
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) { showToast('当前浏览器不支持实时语音识别，请使用支持 SpeechRecognition 的浏览器。', true); return; }
+    try {
+      const rec = new Recognition();
+      rec.lang = 'zh-CN'; rec.continuous = true; rec.interimResults = true;
+      rec.onresult = (event) => {
+        let phrase = '';
+        for (let i = event.resultIndex || 0; i < event.results.length; i++) {
+          if (!event.results[i].isFinal && event.results[i][0]?.transcript?.trim()) {
+            $('chatAudioPlayer')?.pause();
+            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+          }
+          if (event.results[i].isFinal) phrase += event.results[i][0]?.transcript || '';
+        }
+        phrase = phrase.trim();
+        if (!phrase || state.chatSending) return;
+        $('chatAudioPlayer')?.pause();
+        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+        $('chatInput').value = phrase;
+        void sendChatMessage();
+      };
+      rec.onerror = (event) => { if (state.voiceCall && event.error !== 'no-speech' && event.error !== 'aborted') showToast(`语音识别暂不可用：${event.error}`, true); };
+      rec.onend = () => { if (state.voiceCall) setTimeout(scheduleVoiceListen, 250); };
+      state.recognition = rec; state.voiceCall = true;
+      $('chkChatVoice').checked = true;
+      button?.classList.add('on'); button?.setAttribute('aria-pressed', 'true');
+      scheduleVoiceListen();
+    } catch (error) { state.voiceCall = false; state.recognition = null; showToast(`无法启动语音通话：${error.message}`, true); }
+  }
+
+  function agentPillText(agent) {
+    const seconds = Math.max(0, Number(agent.elapsedSec) || 0);
+    const duration = seconds >= 3600 ? `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds % 3600 / 60)).padStart(2, '0')}m` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s`;
+    return `🤖 ${agent.label || agent.id} 干活中 ${duration}`;
+  }
+
+  async function pollAgentStatus() {
+    if (document.hidden) return;
+    try {
+      const data = await api('/api/agents/status');
+      const active = Array.isArray(data.active) ? data.active : [];
+      document.querySelectorAll('#agentWatchPill').forEach((pill) => {
+        const agent = active[0];
+        pill.hidden = !agent;
+        pill.textContent = agent ? agentPillText(agent) : '';
+        pill.classList.toggle('is-active', Boolean(agent));
+      });
+      for (const item of (data.recentFinished || [])) {
+        const key = `${item.id}:${item.finishedAt}`;
+        if (!state.lastAgentFinished.has(key)) {
+          if (state.agentPrimed) showToast(`✅ ${item.label || item.id} 刚完工（历时 ${item.elapsedSec}s），老爹快去验收吧！`);
+          state.lastAgentFinished.add(key);
+        }
+      }
+      state.agentPrimed = true;
+      while (state.lastAgentFinished.size > 40) state.lastAgentFinished.delete(state.lastAgentFinished.values().next().value);
+    } catch {}
+  }
+
+  function bindStageParallax() {
+    const frame = $('stageFrame');
+    const hint = $('live2dCompatHint');
+    if (!frame) return;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const liveUrl = state.overview?.config?.live2d?.url || state.overview?.config?.live2dUrl || state.overview?.config?.stage?.live2dUrl;
+    if (hint && liveUrl) {
+      hint.hidden = false;
+      hint.textContent = '已检测到 Live2D 模型地址，正在检查运行时…';
+      void mountLive2dModel(String(liveUrl), frame, hint);
+    } else if (hint) {
+      hint.hidden = false;
+      hint.textContent = '可配置 .model3.json 地址启用 Live2D；当前使用兼容立绘模式。';
+    }
+    if (reduced) return;
+    frame.addEventListener('pointermove', (event) => {
+      const rect = frame.getBoundingClientRect();
+      const x = (event.clientX - rect.left) / rect.width - .5;
+      const y = (event.clientY - rect.top) / rect.height - .5;
+      frame.style.setProperty('--look-x', `${x * 5}px`);
+      frame.style.setProperty('--look-y', `${y * 4}px`);
+      frame.style.setProperty('--tilt', `${x * 1.5}deg`);
+    });
+    frame.addEventListener('pointerleave', () => { frame.style.removeProperty('--look-x'); frame.style.removeProperty('--look-y'); frame.style.removeProperty('--tilt'); });
+  }
+
+  async function mountLive2dModel(url, frame, hint) {
+    const PIXI = window.PIXI;
+    const Live2DModel = window.Live2DModel || PIXI?.live2d?.Live2DModel;
+    if (!PIXI?.Application || !Live2DModel?.from || frame.dataset.live2dMounted) {
+      hint.textContent = '当前未检测到 Cubism / PIXI Live2D 运行时，已保留现有活体立绘。';
+      return;
+    }
+    let app;
+    try {
+      app = new PIXI.Application({ width: frame.clientWidth, height: frame.clientHeight, backgroundAlpha: 0, antialias: true, autoDensity: true, resolution: window.devicePixelRatio || 1 });
+      if (typeof app.init === 'function') await app.init({ width: frame.clientWidth, height: frame.clientHeight, backgroundAlpha: 0, antialias: true, autoDensity: true, resolution: window.devicePixelRatio || 1 });
+      const canvas = app.canvas || app.view;
+      if (!canvas) throw new Error('PIXI canvas unavailable');
+      canvas.dataset.live2dCanvas = 'true';
+      Object.assign(canvas.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', zIndex: '0', pointerEvents: 'none' });
+      const model = await Live2DModel.from(url);
+      const scale = Math.min(frame.clientWidth / Math.max(model.width || 1, 1), frame.clientHeight / Math.max(model.height || 1, 1)) * .92;
+      model.scale?.set?.(scale);
+      model.anchor?.set?.(.5, .5);
+      model.x = frame.clientWidth / 2; model.y = frame.clientHeight / 2;
+      app.stage.addChild(model);
+      frame.prepend(canvas);
+      frame.dataset.live2dMounted = 'true';
+      for (const id of ['stageIdleVideo', 'stageIdleImg', 'stageSpeakingVideo', 'stageSpeakingImg', 'stageEmptyPlaceholder']) $(id)?.classList.add('hidden');
+      hint.textContent = 'Live2D 模型已挂载。';
+      window.addEventListener('resize', () => {
+        const width = frame.clientWidth; const height = frame.clientHeight;
+        try { app.renderer?.resize?.(width, height); model.x = width / 2; model.y = height / 2; } catch {}
+      }, { passive: true });
+    } catch {
+      try { app?.destroy?.(true, { children: true, texture: true, baseTexture: true }); } catch {}
+      hint.textContent = 'Live2D 加载失败，已保留现有活体立绘作为兼容模式。';
+    }
+  }
+
   // ── Tab 1: 对话舱 ──
   function renderBubbleImages(container, images = []) {
     if (!Array.isArray(images) || !images.length) return;
@@ -401,7 +550,7 @@
           deepThinking: Boolean($('chkChatDeepThink')?.checked),
           remember: $('chkChatRemember').checked,
           withWebSearch: Boolean($('chkChatWebSearch')?.checked),
-          withVoice: $('chkChatVoice').checked,
+          withVoice: state.voiceCall || $('chkChatVoice').checked,
           includeScreen,
         }),
       });
@@ -492,6 +641,7 @@
       state.chatSending = false;
       $('btnSendChat').disabled = false;
       input.focus();
+      if (state.voiceCall && !state.chatSending) scheduleVoiceListen();
     }
   }
 
@@ -1100,6 +1250,30 @@
 
   function bindPersonaAndMemoryEvents() {
     // Persona
+    on('btnExportCharPack', 'click', async () => {
+      try {
+        const data = await api('/api/character-pack/export');
+        const pack = data.pack || data;
+        const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        const name = String(pack.meta?.roleName || pack.personaConfig?.roleName || 'xiaojing').replace(/[\\/:*?"<>|]/g, '_');
+        link.download = `xiaojing-${name}.xjpack.json`;
+        link.click(); URL.revokeObjectURL(url); showToast('角色包已导出');
+      } catch (error) { showToast(`导出失败：${error.message}`, true); }
+    });
+    on('btnImportCharPack', 'click', () => $('inpCharPackFile')?.click());
+    on('inpCharPackFile', 'change', async (event) => {
+      const file = event.target.files?.[0]; if (!file) return;
+      try {
+        const pack = JSON.parse(await file.text());
+        const result = await api('/api/character-pack/import', { method: 'POST', body: { pack } });
+        showToast(`角色包导入成功：${result.roleName || '角色'}${result.identityUpdated ? '，IDENTITY 已更新并备份' : ''}`);
+        await loadOverview({ force: true }); await loadPersonaInspect();
+      } catch (error) { showToast(`导入失败：${error.message}`, true); }
+      finally { event.target.value = ''; }
+    });
     on('personaChannel', 'change', () => loadPersonaInspect());
     on('btnInspectPersona', 'click', () => loadPersonaInspect());
     on('btnSavePersonaCfg', 'click', async () => {
@@ -1140,6 +1314,7 @@
       const res = await api('/api/persona/raw', { method: 'POST', body: { content } });
       showToast(`已保存 (rev:${res.saved?.revision})，体检 ${res.audit?.passed}/${res.audit?.total}`);
       await loadOverview();
+      bindStageParallax();
       await loadPersonaInspect();
     });
 
@@ -1737,6 +1912,10 @@
     bindPersonaAndMemoryEvents();
     bindModelsAndChannelsEvents();
     bindExploreAndMcpEvents();
+    on('btnVoiceCall', 'click', toggleVoiceCall);
+    void pollAgentStatus();
+    state.agentPoll = setInterval(() => { if (!document.hidden) void pollAgentStatus(); }, 20000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) void pollAgentStatus(); });
     if (typeof window.addEventListener === 'function') {
       window.addEventListener('xj:live-models', () => {
         if (state.overview) renderModelsAndBudget(state.overview);

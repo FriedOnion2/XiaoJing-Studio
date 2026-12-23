@@ -377,6 +377,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); }
   border-color: var(--primary);
   box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
 }
+.agent-watch-pill { margin-top: 10px; width: fit-content; max-width: 100%; padding: 5px 10px; border: 1px solid rgba(56,189,248,.35); border-radius: 999px; color: #bae6fd; background: rgba(8,47,73,.48); font-size: 11px; }
+.agent-watch-pill.is-active { animation: agent-breathe 2.4s ease-in-out infinite; }
+@keyframes agent-breathe { 50% { box-shadow: 0 0 13px rgba(56,189,248,.22); border-color: rgba(56,189,248,.68); } }
+.stage-frame .stage-portrait { transform: translate(var(--look-x, 0), var(--look-y, 0)) rotate(var(--tilt, 0)); transition: transform .22s ease-out; }
+.live2d-compat-hint { position: absolute; z-index: 3; bottom: 8px; left: 8px; right: 8px; padding: 4px 7px; border-radius: 8px; background: #071426bd; color: #cbd5e1; font-size: 10px; }
 .stage-empty {
   width: 100%;
   height: 100%;

@@ -85,6 +85,23 @@ export function parseIntentDirectives(text) {
   return { intents, cleanedText };
 }
 
+export function parseMemoDirectives(text) {
+  const src = String(text || '');
+  const memos = [];
+  const re = /\[\[\s*MEMO\s*[:：]\s*([^\]]+?)\s*\]\]/gi;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const raw = String(m[1] || '').trim();
+    if (!raw) continue;
+    const parts = raw.split(/\s*\|\s*/);
+    const title = (parts.length >= 2 ? parts[0] : '自主记住的共识').trim().slice(0, 48);
+    const content = (parts.length >= 2 ? parts.slice(1).join(' | ') : parts[0]).trim().slice(0, 260);
+    if (content.length >= 4) memos.push({ title, text: content });
+  }
+  const cleanedText = src.replace(re, '').replace(/\n{3,}/g, '\n\n').trim();
+  return { memos, cleanedText };
+}
+
 export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub = null } = {}) {
   const stateFile = path.join(dataDir, 'persona-state.json');
 
@@ -176,6 +193,24 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     }
     if (markFired && matched.length > 0) save(st);
     return matched;
+  }
+
+  function pinSelfMemo({ title = '自主记住的共识', text = '', source = 'self_memo' } = {}) {
+    const cleanText = String(text || '').trim().slice(0, 280);
+    if (cleanText.length < 4 || !memoryEngine?.addMemory) return null;
+    try {
+      return memoryEngine.addMemory({
+        title: String(title || '自主记住的共识').trim().slice(0, 48),
+        text: cleanText,
+        visibility: 'private',
+        platform: 'direct',
+        scopeKey: 'direct',
+        importance: 82,
+        sourceKind: 'self_memo',
+        sourceChannel: 'direct',
+        tags: ['self_memo', source],
+      });
+    } catch { return null; }
   }
 
   function recordStanceEvolution({ topic, oldView = '', newView = '', reason = '' } = {}) {
@@ -374,7 +409,8 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     const trigNote = st.moodTrigger ? `（诱因：${st.moodTrigger}）` : '';
     const lines = [
       `当前内在状态：心情「${st.mood}」${trigNote}${toneHint}· 精力 ${Math.round(st.energy * 100)}%（好奇 ${Math.round(st.drives.curiosity * 100)}% / 社交 ${Math.round(st.drives.social * 100)}%）`,
-      '【情绪主权归你自己】系统绝不替你硬判心情。若你觉得此刻真实情绪变了（开心/得意/好奇/害羞/轻松/专注/犯困，或生闷气/炸毛烦躁/沮丧低落/吃醋酸溜溜/心疼委屈，或任意你想用的2~6字心情词），可在回复最末尾附 `[[MOOD: 心情 | 一句话简短原因]]`（会自动剥离不给老爹看，并同步到你的界面光环、声线韵律和情绪日记）；心情没变就不用写。',
+      '【情绪主权归你自己】系统绝不替你硬判心情。若此刻真实情绪变了，可在回复末尾附 `[[MOOD: 心情 | 简短原因]]`（自动剥离同步到光环/声线/情绪日记）；没变就不写。',
+      '【自主记忆与生活跟进】1) 觉得以前聊过但手头记忆没带出来时，直接写 `[[RECALL: 关键词]]` 自己主动翻长期记忆库；2) 达成重要共识或老爹纠正了你某观点时，可写 `[[MEMO: 标题 | 要记住的结论]]` 钉进高信任记忆；3) 老爹提到近期大事/身体/项目进展时，可顺手埋 `[[INTENT: 24h | 问问老爹XXX后来咋样了]]` 方便过阵子主动关心。',
     ];
     const matched = matchTriggeredIntents({ queryText, markFired: false }).slice(0, 3);
     if (matched.length) {
@@ -450,6 +486,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     save,
     addProspectiveIntent,
     matchTriggeredIntents,
+    pinSelfMemo,
     recordStanceEvolution,
     applySelfMood,
     observeOwnerMessage,

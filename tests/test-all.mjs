@@ -1,4 +1,4 @@
-﻿import { cleanupTempDirs } from './helpers/isolated-env.mjs';
+import { cleanupTempDirs } from './helpers/isolated-env.mjs';
 import { registerAuditFixTests } from './suites/audit-regressions.mjs';
 import { registerCompanionAuditTests } from './suites/companion-audit-fixes.mjs';
 import { registerCoreMemoryPersonaTests } from './suites/core-memory-persona.mjs';
@@ -10,6 +10,7 @@ import { registerSelfHealTests } from './suites/self-heal.mjs';
 import { registerVideoWatchAndMemoryV2Tests } from './suites/video-watch-and-memory-v2.mjs';
 import { registerBiliStyleGuardTests } from './suites/bili-style-guard.mjs';
 import { registerPersonaAutonomyTests } from './suites/persona-autonomy.mjs';
+import { registerCompanionV2FeatureTests } from './suites/companion-v2-features.mjs';
 
 const results = [];
 const failed = [];
@@ -30,6 +31,7 @@ try {
   await registerVideoWatchAndMemoryV2Tests(test);
   await registerBiliStyleGuardTests(test);
   await registerPersonaAutonomyTests(test);
+  await registerCompanionV2FeatureTests(test);
 } finally {
   cleanupTempDirs();
 }

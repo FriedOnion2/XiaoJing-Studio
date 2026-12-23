@@ -27,7 +27,7 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
-import { parseIntentDirectives, parseMoodDirectives } from './persona-autonomy.mjs';
+import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from './persona-autonomy.mjs';
 import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 
@@ -556,6 +556,8 @@ export function createQqOneBotService({
           allowSelfHeal: Boolean(selfEvolution && cfg.evolution?.enabled !== false),
           selfEvolution,
           videoWatcher,
+          memoryEngine,
+          memoryViewer: viewer,
         } : {}),
         memoryBlock: combinedMemoryBlock,
         initialOnline: initialOnlineMerged,
@@ -596,10 +598,14 @@ export function createQqOneBotService({
       const wantsVoiceByTag = /\[\[\s*VOICE\s*\]\]/i.test(String(imgOut.cleanText || ''));
       const wantsVoiceByUser = isOwnerPrivate && /(?:发语音|语音回复|发条语音|发个语音|念给我听|读给我听|说给我听|用语音)/.test(plainText);
       const parsedQqIntents = parseIntentDirectives(rawWithoutVoiceTag);
-      const parsedQqMood = parseMoodDirectives(parsedQqIntents.cleanedText);
+      const parsedQqMemos = parseMemoDirectives(parsedQqIntents.cleanedText);
+      const parsedQqMood = parseMoodDirectives(parsedQqMemos.cleanedText);
       if (isOwnerPrivate && personaAutonomy) {
         for (const it of parsedQqIntents.intents) {
           personaAutonomy.addProspectiveIntent?.({ ...it, source: 'qq_private' });
+        }
+        for (const mm of parsedQqMemos.memos) {
+          personaAutonomy.pinSelfMemo?.({ ...mm, source: 'qq_private' });
         }
         personaAutonomy.matchTriggeredIntents?.({ queryText: plainText, markFired: true });
         personaAutonomy.observeOwnerMessage?.({ text: plainText, channel: 'qq_private', selfDriven: true });

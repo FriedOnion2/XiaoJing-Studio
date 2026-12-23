@@ -43,8 +43,10 @@ import { createWatchTogetherService } from './watch-together.mjs';
 import { createSystemAudioService } from './system-audio.mjs';
 import { createVideoWatchService } from './video-watch.mjs';
 import { createPersonaAutonomy } from './persona-autonomy.mjs';
+import { createAgentWatcher } from './agent-watcher.mjs';
+import { exportCharacterPack, importCharacterPack } from './character-pack.mjs';
 import { probeLocalEmbeddingOnFirstBoot } from './onboarding.mjs';
-import { sendJson } from './routes/http.mjs';
+import { sendJson, readJsonBody } from './routes/http.mjs';
 import { createCoreRoutes } from './routes/core-routes.mjs';
 import { createMemoryRoutes } from './routes/memory-routes.mjs';
 import { createCapabilityRoutes } from './routes/capability-routes.mjs';
@@ -213,6 +215,7 @@ export function createXiaoJingApp({
   });
   let reminderService = null;
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
+  const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
@@ -234,6 +237,19 @@ export function createXiaoJingApp({
       const st = personaAutonomy.load();
       const nowPlaying = await screenWatcher?.getNowPlayingMediaCached?.({ ttlMs: 20000 }).catch(() => null);
       sendJson(res, 200, { ok: true, state: st, prosody: personaAutonomy.getProsody(), nowPlaying });
+    }],
+    ['GET /api/agents/status', async (_req, res) => {
+      sendJson(res, 200, agentWatcher.getStatus());
+    }],
+    ['GET /api/character-pack/export', async (_req, res) => {
+      const pack = exportCharacterPack({ configStore, personaEngine, personaAutonomy, stickerStore });
+      sendJson(res, 200, { ok: true, pack });
+    }],
+    ['POST /api/character-pack/import', async (req, res) => {
+      const body = await readJsonBody(req, 512 * 1024);
+      const pack = body?.pack || body;
+      const result = importCharacterPack(pack, { configStore, dataDir });
+      sendJson(res, 200, result);
     }],
     ...createCoreRoutes({
       configStore, traceHub, personaEngine, memoryEngine, budgetLedger, memoryVault, memoryLifecycle,
@@ -438,6 +454,7 @@ export function createXiaoJingApp({
           autonomousLoop.start();
         }
         reminderService.start();
+        if (addr.port !== 0) agentWatcher.start();
         resolve({ host, port: addr.port, url: `http://${host}:${addr.port}`, token: configStore.consoleToken });
       });
     });
@@ -446,6 +463,7 @@ export function createXiaoJingApp({
   function close() {
     qqService.stop();
     autonomousLoop.stop();
+    agentWatcher.stop();
     reminderService.stop();
     watchTogether.stop();
     systemAudio.shutdown();

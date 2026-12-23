@@ -9,9 +9,9 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
 import { searchPublicImages } from './outbound-image.mjs';
 
-const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
-const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
-const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL|SEND_IMAGE|STICKER)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
+const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL|SEND_IMAGE|STICKER|MOOD|INTENT|MEMO|VOICE)\s*[:：]?(?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
 
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
@@ -83,6 +83,8 @@ export function parseProactiveDirectives(text, maxCount = 2) {
         }
       }
       item = { kind: 'mcp_tool', serverId: mm[1], toolName: mm[2], args };
+    } else if (kindRaw === 'RECALL') {
+      item = { kind: 'recall_memory', query: payload };
     } else if (kindRaw === 'FIND_IMAGE') {
       item = { kind: 'find_image', query: payload };
     } else if (kindRaw === 'FIND_SOURCE') {
@@ -149,6 +151,8 @@ export async function executeProactiveLookup({
   allowSelfHeal = false,
   selfEvolution = null,
   videoWatcher = null,
+  memoryEngine = null,
+  memoryViewer = null,
   queryText = '',
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
@@ -157,6 +161,19 @@ export async function executeProactiveLookup({
   correlationId = '',
 }) {
   if (!directive) return { text: '', info: null };
+  if (directive.kind === 'recall_memory') {
+    if (!memoryEngine?.recall || channel === 'qq_group') return { text: '', info: null };
+    try {
+      const viewer = memoryViewer || { includeGlobal: true, privateKeys: ['direct', 'pet'] };
+      const rec = await memoryEngine.recall({ query: directive.query, viewer, maxChars: 2400, limit: 10, reconsolidate: false });
+      const body = rec?.text
+        ? `【你刚主动翻查长期记忆库「${directive.query}」的结果（命中 ${rec.items?.length || 0} 条）】\n${rec.text}`
+        : `【你刚主动翻查长期记忆库「${directive.query}」】未找到直接匹配记录。`;
+      return { text: body, info: { engine: 'self_recall_memory', count: rec?.items?.length || 0 } };
+    } catch (err) {
+      return { text: `【自主翻查记忆库失败】${String(err?.message || err).slice(0, 100)}`, info: { engine: 'self_recall_err', count: 0 } };
+    }
+  }
   if (directive.kind === 'find_image') {
     const res = await searchPublicImages(directive.query, { webExplorer, biliExplorer, fetchImpl, lookupImpl });
     traceHub?.record({
@@ -449,6 +466,8 @@ export async function runChatWithProactiveSearch({
   allowSelfHeal = false,
   selfEvolution = null,
   videoWatcher = null,
+  memoryEngine = null,
+  memoryViewer = null,
   queryText = '',
   traceHub = null,
   channel = 'direct',
@@ -585,6 +604,8 @@ export async function runChatWithProactiveSearch({
       allowSelfHeal: selfHealEnabled,
       selfEvolution,
       videoWatcher,
+      memoryEngine,
+      memoryViewer,
       queryText: queryText || userText,
       webExplorer,
       biliExplorer,

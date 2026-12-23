@@ -7,7 +7,7 @@ import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
-import { parseIntentDirectives, parseMoodDirectives } from './persona-autonomy.mjs';
+import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from './persona-autonomy.mjs';
 import { expandCoreferenceRecallQuery } from './memory.mjs';
 
 export function createDirectChatService({
@@ -163,6 +163,8 @@ export function createDirectChatService({
         allowSelfHeal: Boolean(selfEvolution && cfg.evolution?.enabled !== false),
         selfEvolution,
         videoWatcher,
+        memoryEngine,
+        memoryViewer: { includeGlobal: true, privateKeys: ownerPrivateKeys },
         webExplorer,
         biliExplorer,
         egoExplorer,
@@ -211,9 +213,13 @@ export function createDirectChatService({
         ? `（图片加载失败：${imgOut.errors.map((e) => e.error).join('；').slice(0, 80)}）`
         : '';
       const parsedDirectIntents = parseIntentDirectives(imgOut.cleanText);
-      const parsedDirectMood = parseMoodDirectives(parsedDirectIntents.cleanedText);
+      const parsedDirectMemos = parseMemoDirectives(parsedDirectIntents.cleanedText);
+      const parsedDirectMood = parseMoodDirectives(parsedDirectMemos.cleanedText);
       for (const it of parsedDirectIntents.intents) {
         personaAutonomy?.addProspectiveIntent?.({ ...it, source: 'direct_chat' });
+      }
+      for (const mm of parsedDirectMemos.memos) {
+        personaAutonomy?.pinSelfMemo?.({ ...mm, source: 'direct_chat' });
       }
       personaAutonomy?.matchTriggeredIntents?.({ queryText: userText, markFired: true });
       personaAutonomy?.observeOwnerMessage?.({ text: userText, channel: 'direct', selfDriven: true });

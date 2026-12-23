@@ -41,6 +41,7 @@
         <div class="row gap-8">社交 <progress id="vital-social" aria-label="社交" value="0" max="100"></progress></div>
         <span id="vitalPending" hidden></span>
         <span id="vitalMedia" hidden></span>
+        <div id="agentWatchPill" class="agent-watch-pill" hidden aria-live="polite"></div>
       </section>
 
       <div class="sidebar-footer">
@@ -128,6 +129,7 @@
                   <input id="chatImageFile" type="file" accept="image/*" multiple style="display:none;" />
                   <button class="btn btn-ghost btn-sm" id="btnAttachImage" type="button">＋ 传图</button>
                   <button class="btn btn-ghost btn-sm" id="btnVoiceInput" type="button" title="说话自动打断播报并转文字">语音</button>
+                  <button class="btn btn-ghost btn-sm" id="btnVoiceCall" type="button" aria-pressed="false">📞 免提连麦</button>
                   <span class="muted" id="chatHint">就绪 · 本地回环加密通道</span>
                 </div>
                 <button class="btn btn-primary" id="btnSendChat">发送</button>
@@ -143,6 +145,7 @@
               <img id="stageIdleImg" class="stage-portrait hidden" alt="待机立绘" />
               <video id="stageSpeakingVideo" class="stage-portrait hidden" loop muted playsinline></video>
               <img id="stageSpeakingImg" class="stage-portrait hidden" alt="说话立绘" />
+              <div id="live2dCompatHint" class="live2d-compat-hint" hidden></div>
               <div id="stageEmptyPlaceholder" class="stage-empty hidden">
                 <div class="stage-empty-orb"><img src="/xiaojing.png" alt="" /></div>
                 <div class="stage-empty-title">可选立绘舞台</div>
@@ -197,6 +200,9 @@
             <div class="row gap-8 mt-12">
               <button class="btn btn-primary" id="btnSavePersonaCfg">保存调校参数</button>
               <button class="btn btn-ghost" id="btnInspectPersona">刷新拼装预览</button>
+              <button class="btn btn-ghost" id="btnExportCharPack" type="button">📦 导出角色包 .xjpack</button>
+              <button class="btn btn-ghost" id="btnImportCharPack" type="button">📥 导入角色包</button>
+              <input type="file" id="inpCharPackFile" accept=".json,.xjpack" hidden />
             </div>
           </div>
 
