@@ -339,10 +339,42 @@ export function createInterestLoop({
       usedChannel = `web:${res.engine}`;
     }
 
-    const filtered = scoreAndFilterCandidates(rawHits, {
+    let filtered = scoreAndFilterCandidates(rawHits, {
       allowlist: g.qualityAllowlist,
       denylist: g.lowQualityDenylist,
     }).slice(0, 6);
+
+    if (!filtered.length && webExplorer?.search) {
+      const rawTopic = String(chosen.topic || '').trim();
+      const slashParts = rawTopic.split(/[\/／]+/).map((s) => s.trim()).filter(Boolean);
+      let broadQuery = '';
+      if (/[\/／]/.test(rawTopic) && slashParts.length >= 1) {
+        broadQuery = slashParts.find((p) => p.length >= 2) || slashParts[0];
+      } else {
+        const spaceParts = rawTopic.split(/\s+/).filter(Boolean);
+        if (spaceParts.length > 1) {
+          broadQuery = spaceParts.slice(0, Math.min(2, spaceParts.length - 1)).join(' ');
+        }
+      }
+      if (broadQuery && broadQuery !== rawTopic) {
+        try {
+          const retryRes = await webExplorer.search({ query: broadQuery, maxResults: 10 });
+          const retryFiltered = scoreAndFilterCandidates(retryRes.results || [], {
+            allowlist: g.qualityAllowlist,
+            denylist: g.lowQualityDenylist,
+          }).slice(0, 6);
+          if (retryFiltered.length) {
+            filtered = retryFiltered;
+            usedChannel = `web:${retryRes.engine}`;
+            traceHub?.record({
+              channel: 'autonomous',
+              stage: 'info',
+              summary: `主题「${chosen.topic}」初次检索无结果，已放宽为「${broadQuery}」重试命中 ${retryFiltered.length} 条`,
+            });
+          }
+        } catch {}
+      }
+    }
 
     if (!filtered.length) {
       if (chosen.id) {

@@ -22,6 +22,9 @@ export const AUTO_HEAL_ALLOWLIST = new Set([
   'src/video-watch.mjs',
   'src/emotion-core.mjs',
   'src/persona-autonomy.mjs',
+  'src/companion-cognition.mjs',
+  'src/autonomous.mjs',
+  'src/self-evolution.mjs',
   'src/screen-watch.mjs',
   'src/watch-together.mjs',
 ]);
@@ -36,6 +39,7 @@ const DOMAIN_HINTS = [
   { re: /顺链|探索闭环|兴趣|b站视频|bilibili\.com\/video|自主上网/i, files: ['src/interest-loop.mjs', 'src/web-explore.mjs'] },
   { re: /识图|视觉|vision|冷却熔断|弹窗|降级/i, files: ['src/vision.mjs', 'src/llm.mjs'] },
   { re: /早报|定时|唤醒|自主循环|autonomous/i, files: ['src/autonomous.mjs'] },
+  { re: /复盘|重复落库|同源|摘要窗口|去重|collectrecentdiagnostics/i, files: ['src/self-evolution.mjs', 'src/autonomous.mjs'] },
 ];
 
 export function shanghaiDateKey(now = Date.now()) {
@@ -100,8 +104,8 @@ function extractSearchKeywords(text) {
   return [...new Set(out)].slice(0, 16);
 }
 
-/** 围绕命中行号抽取源码片段，避免大文件被死截前 6000 字 */
-export function locateRelevantSourceSnippets(appRoot, { goal = '', errorLines = [], targetFiles = [], maxFiles = 3, maxCharsPerFile = 6500 } = {}) {
+/** 围绕命中行号抽取源码片段，按关键词命中密度排序，避免大文件只取前几行 */
+export function locateRelevantSourceSnippets(appRoot, { goal = '', errorLines = [], targetFiles = [], maxFiles = 3, maxCharsPerFile = 9500 } = {}) {
   const combined = `${goal}\n${(errorLines || []).join('\n')}`;
   const picked = [];
   const addSafe = (rel) => {
@@ -123,29 +127,35 @@ export function locateRelevantSourceSnippets(appRoot, { goal = '', errorLines = 
     const content = fs.readFileSync(abs, 'utf8');
     if (content.length <= maxCharsPerFile) return { file: norm, snippet: content };
     const lines = content.split('\n');
-    const hitLines = [];
+    const scored = [];
     for (let i = 0; i < lines.length; i += 1) {
       const low = lines[i].toLowerCase();
-      if (keywords.some((k) => low.includes(k))) hitLines.push(i);
+      let hits = 0;
+      for (const k of keywords) {
+        if (low.includes(k)) hits += (k.length >= 6 ? 2 : 1);
+      }
+      if (hits > 0) scored.push({ idx: i, hits });
     }
-    if (!hitLines.length) return { file: norm, snippet: content.slice(0, maxCharsPerFile) };
+    if (!scored.length) return { file: norm, snippet: content.slice(0, maxCharsPerFile) };
+    scored.sort((a, b) => b.hits - a.hits || a.idx - b.idx);
     const ranges = [];
-    for (const idx of hitLines.slice(0, 8)) {
+    for (const { idx } of scored.slice(0, 10)) {
       const start = Math.max(0, idx - 18);
       const end = Math.min(lines.length, idx + 28);
-      const prev = ranges[ranges.length - 1];
-      if (prev && start <= prev[1] + 4) prev[1] = Math.max(prev[1], end);
+      const overlap = ranges.find((r) => start <= r[1] + 4 && end >= r[0] - 4);
+      if (overlap) { overlap[0] = Math.min(overlap[0], start); overlap[1] = Math.max(overlap[1], end); }
       else ranges.push([start, end]);
     }
-    const parts = [];
+    const chosen = [];
     let total = 0;
     for (const [s, e] of ranges) {
       const chunk = `// lines ${s + 1}-${e}\n${lines.slice(s, e).join('\n')}`;
-      if (total + chunk.length > maxCharsPerFile && parts.length) break;
-      parts.push(chunk.slice(0, Math.max(800, maxCharsPerFile - total)));
+      if (total + chunk.length > maxCharsPerFile && chosen.length) continue;
+      chosen.push({ s, text: chunk.slice(0, Math.max(800, maxCharsPerFile - total)) });
       total += chunk.length;
     }
-    return { file: norm, snippet: parts.join('\n...\n') };
+    chosen.sort((a, b) => a.s - b.s);
+    return { file: norm, snippet: chosen.map((c) => c.text).join('\n...\n') };
   });
 }
 

@@ -141,9 +141,30 @@ export function createSelfEvolutionEngine({
         }
       }
     } catch {}
+    const seenOutgoing = new Set();
+    const dedupedChats = [];
+    for (const line of recentChats) {
+      const stripped = String(line)
+        .replace(/^\[(?:桌面(?:\/私域)?|主人QQ私聊|跨端|主动浏览·低信任外源只读)\]\s*/, '');
+      if (/^老爹[:：]/.test(stripped)) {
+        dedupedChats.push(line);
+        continue;
+      }
+      const fp = stripped
+        .replace(/^小鲸[:：]\s*/, '')
+        .replace(/^[（(]我在(?:B站|QQ)私信主动对老爹说[）)][:：\s]*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 32);
+      if (fp) {
+        if (seenOutgoing.has(fp)) continue;
+        seenOutgoing.add(fp);
+      }
+      dedupedChats.push(line);
+    }
     return {
       errorLines: errors.map((e) => `[${e.channel}/${e.stage}] ${e.summary}`),
-      recentChats: recentChats.slice(-18),
+      recentChats: dedupedChats.slice(-18),
       styleAudit: auditRecentStyleSlop(outboxTexts),
     };
   }
@@ -397,7 +418,7 @@ export function createSelfEvolutionEngine({
         errorLines: diag.errorLines,
         targetFiles: targetFiles && targetFiles.length ? targetFiles : [],
         maxFiles: 3,
-        maxCharsPerFile: 6500,
+        maxCharsPerFile: 9500,
       });
       const fileSnapshots = located.map(({ file, snippet }) => `=== FILE: ${file} ===\n${snippet}`).join('\n\n');
 
@@ -467,7 +488,7 @@ export function createSelfEvolutionEngine({
         errorLines: diag.errorLines,
         targetFiles: Array.isArray(targetFiles) ? targetFiles : [],
         maxFiles: 3,
-        maxCharsPerFile: 6500,
+        maxCharsPerFile: 9500,
       });
       const fileSnapshots = located.map(({ file, snippet }) => `=== FILE: ${file} ===\n${snippet}`).join('\n\n');
       const res = await llmEngine.chat({
