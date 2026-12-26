@@ -30,6 +30,7 @@ import { prepareOutboundImages } from './outbound-image.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from './persona-autonomy.mjs';
 import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
+import { reconsiderMemoryContext } from './companion-cognition.mjs';
 
 function readOneBotAccountFiles(homeDir) {
   const candidates = [];
@@ -522,10 +523,14 @@ export function createQqOneBotService({
       const crossDigest = isOwnerPrivate ? memoryLifecycle?.buildCrossChannelDigest({ excludeChannel: 'qq_private' }) : '';
       const interestSelf = isOwnerPrivate ? (interestLoop?.getInterestSummaryText?.() || '') : '';
       const browseDigest = isOwnerPrivate ? (humanVerify?.buildBrowseAndVerifyDigest?.() || '') : '';
-      const openLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
+      const rawOpenLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
+      const curMood = isOwnerPrivate ? (personaAutonomy?.load?.()?.mood || '') : '';
+      const gatedMem = isOwnerPrivate
+        ? reconsiderMemoryContext({ queryText: plainText, mood: curMood, recalledText: recalled.text, openLoopsBlock: rawOpenLoopsBlock, channel: 'qq_private' })
+        : { openLoopsBlock: '', recalledText: recalled.text };
       const autonomyBlock = isOwnerPrivate ? (personaAutonomy?.buildPromptBlock?.({ queryText: plainText, includePrivate: true }) || '') : '';
       const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
-      const combinedMemoryBlock = [autonomyBlock, semanticObs?.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+      const combinedMemoryBlock = [autonomyBlock, semanticObs?.text, interestSelf, browseDigest, gatedMem.openLoopsBlock, crossDigest, gatedMem.recalledText, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
 
       const allowGroupMcp = Boolean(isGroup && mcpClient?.getServers?.().some((s) => s.allowInGroup));
       const allowThisMcp = isOwnerPrivate || allowGroupMcp;

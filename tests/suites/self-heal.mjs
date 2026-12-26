@@ -155,4 +155,33 @@ export async function registerSelfHealTests(test) {
     }
     assert.deepEqual(calls, ['heal:维基链接截断', 'approve:evo-123', 'rollback:latest']);
   });
+
+  await test('self-check: 主人私域放行只读自检并阻止密钥泄漏，群聊与访客严禁越权', async () => {
+    const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const parsed = parseProactiveDirectives('[[SELF_CHECK: 零结果 冷却 退避]]', 2);
+    assert.deepEqual(parsed, [{ kind: 'self_check', query: '零结果 冷却 退避' }]);
+
+    const mockEvo = {
+      runSelfCheck: ({ query }) => ({ ok: true, report: `【本机只读自检报告 · ${query}】未实现`, codeHits: ['src/autonomous.mjs:1'], logHits: [] }),
+    };
+    const grp = await executeProactiveLookup({ directive: parsed[0], channel: 'qq_group', allowSelfHeal: true, selfEvolution: mockEvo });
+    assert.equal(grp.text, '');
+    const guest = await executeProactiveLookup({ directive: parsed[0], channel: 'qq', allowSelfHeal: false, selfEvolution: mockEvo });
+    assert.equal(guest.text, '');
+    const owner = await executeProactiveLookup({ directive: parsed[0], channel: 'qq', allowSelfHeal: true, selfEvolution: mockEvo });
+    assert.ok(owner.text.includes('只读真实核查结果'));
+
+    const { runSelfCheck } = await import('../../src/self-check.mjs');
+    const real = runSelfCheck({
+      appRoot,
+      dataDir: path.join(os.tmpdir(), 'xj-selfcheck-empty'),
+      configStore: { load: () => ({ autonomous: { enabled: true, maxDailyQqPush: 15, minPushIntervalMinutes: 80 } }) },
+      traceHub: { list: () => [{ level: 'warn', channel: 'llm', stage: 'err', summary: 'bad key=sk-secretvalue1234567890' }] },
+      query: 'src/autonomous.mjs 退避',
+    });
+    assert.equal(real.ok, true);
+    assert.ok(real.report.includes('主动外发未回复退避'));
+    assert.ok(!real.report.includes('sk-secretvalue1234567890'));
+    assert.ok(real.report.includes('[REDACTED]'));
+  });
 }

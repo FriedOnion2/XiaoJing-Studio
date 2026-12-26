@@ -277,10 +277,12 @@ export function createInterestLoop({
     return added;
   }
 
+  const isTopicCoolingDown = (t, now = Date.now()) => Boolean(t?.cooldownUntil && Date.parse(t.cooldownUntil) > now);
+
   async function runCuriosityCycle(options = {}) {
     const requested = String(options.topic || '').trim();
     const graph = loadGraph();
-    const selected = requested ? null : graph.topics.filter((t) => t.status === 'queued').sort((a, b) => (b.priority || 0) - (a.priority || 0))[0];
+    const selected = requested ? null : graph.topics.filter((t) => t.status === 'queued' && !isTopicCoolingDown(t)).sort((a, b) => (b.priority || 0) - (a.priority || 0))[0];
     const key = requested ? `topic:${requested.toLowerCase()}` : selected ? `id:${selected.id}` : 'queue:empty';
     if (curiosityInFlight.has(key)) throw new Error(`正在探索主题：${requested || selected?.topic || '队列'}，请勿重复并发触发`);
     curiosityInFlight.add(key);
@@ -300,12 +302,12 @@ export function createInterestLoop({
     if (topic.trim()) {
       chosen = { id: '', topic: topic.trim(), sourceHint: sourceHint || 'auto' };
     } else {
-      let queued = g.topics.filter((t) => t.status === 'queued').sort((a, b) => (b.priority || 0) - (a.priority || 0));
+      let queued = g.topics.filter((t) => t.status === 'queued' && !isTopicCoolingDown(t)).sort((a, b) => (b.priority || 0) - (a.priority || 0));
       chosen = queued[0];
       if (!chosen && autoReplenish) {
         await replenishCuriosityQueue({ useLlm });
         g = loadGraph();
-        queued = g.topics.filter((t) => t.status === 'queued').sort((a, b) => (b.priority || 0) - (a.priority || 0));
+        queued = g.topics.filter((t) => t.status === 'queued' && !isTopicCoolingDown(t)).sort((a, b) => (b.priority || 0) - (a.priority || 0));
         chosen = queued[0];
       }
       if (!chosen) throw new Error('兴趣探索队列已空，且未能自动续添新主题');
@@ -342,7 +344,27 @@ export function createInterestLoop({
       denylist: g.lowQualityDenylist,
     }).slice(0, 6);
 
-    if (!filtered.length) throw new Error(`主题「${chosen.topic}」未找到通过质量筛选的结果`);
+    if (!filtered.length) {
+      if (chosen.id) {
+        const latest = loadGraph();
+        const target = latest.topics.find((t) => t.id === chosen.id);
+        if (target) {
+          target.emptyStreak = Math.max(0, Number(target.emptyStreak) || 0) + 1;
+          target.lastEmptyAt = new Date().toISOString();
+          if (target.emptyStreak >= 2) {
+            const cooldownHours = Math.min(72, 6 * (2 ** (target.emptyStreak - 2)));
+            target.cooldownUntil = new Date(Date.now() + cooldownHours * 3_600_000).toISOString();
+            traceHub?.record({
+              channel: 'autonomous',
+              stage: 'info',
+              summary: `主题「${chosen.topic}」连续 ${target.emptyStreak} 次零结果，已自动冷却 ${cooldownHours} 小时防空转`,
+            });
+          }
+          saveGraph(latest);
+        }
+      }
+      throw new Error(`主题「${chosen.topic}」未找到通过质量筛选的结果`);
+    }
 
     const looksBlockedOrThin = (txt) => {
       const s = String(txt || '').trim();
@@ -508,6 +530,8 @@ export function createInterestLoop({
         target.status = 'done';
         target.lastExploredAt = new Date().toISOString();
         target.cardSummary = cardText;
+        target.emptyStreak = 0;
+        delete target.cooldownUntil;
         saveGraph(latest);
       }
     }

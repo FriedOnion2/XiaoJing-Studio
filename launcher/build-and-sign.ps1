@@ -12,17 +12,22 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe  = Join-Path $root 'XiaoJingStudio.exe'
 $cs   = Join-Path $PSScriptRoot 'XiaoJingStudio.cs'
+$ico  = Join-Path $root 'ui\xiaojing.ico'
 $csc  = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 if (-not $SignOnly) {
   if (Get-Process -Name 'XiaoJingStudio' -ErrorAction SilentlyContinue) {
     throw 'XiaoJingStudio.exe 正在运行，请先退出后再重新编译（或传 -SignOnly 仅对已有 exe 签名）'
   }
-  & $csc /nologo /target:winexe /out:$exe `
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Net.Http.dll `
-    /r:"$root\Microsoft.Web.WebView2.Core.dll" `
-    /r:"$root\Microsoft.Web.WebView2.WinForms.dll" `
-    $cs
+  $cscArgs = @(
+    '/nologo', '/target:winexe', "/out:$exe",
+    '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Net.Http.dll',
+    "/r:$root\Microsoft.Web.WebView2.Core.dll",
+    "/r:$root\Microsoft.Web.WebView2.WinForms.dll"
+  )
+  if (Test-Path $ico) { $cscArgs += "/win32icon:$ico" }
+  $cscArgs += $cs
+  & $csc @cscArgs
   if ($LASTEXITCODE -ne 0) { throw "csc 编译失败 (exit=$LASTEXITCODE)" }
 }
 

@@ -23,6 +23,7 @@ import {
   parseMoodDirectives,
   inferPadForSelfMood,
 } from './emotion-core.mjs';
+import { attachPersonaInsight } from './companion-cognition.mjs';
 
 export { parseMoodDirectives };
 
@@ -95,11 +96,31 @@ export function parseMemoDirectives(text) {
     if (!raw) continue;
     const parts = raw.split(/\s*\|\s*/);
     const title = (parts.length >= 2 ? parts[0] : '自主记住的共识').trim().slice(0, 48);
-    const content = (parts.length >= 2 ? parts.slice(1).join(' | ') : parts[0]).trim().slice(0, 260);
-    if (content.length >= 4) memos.push({ title, text: content });
+    const content = (parts.length >= 3 ? parts[1] : (parts.length === 2 ? parts[1] : parts[0])).trim().slice(0, 260);
+    const insight = parts.length >= 3 ? parts.slice(2).join(' | ').trim().slice(0, 140) : '';
+    if (content.length >= 4) memos.push({ title, text: content, insight });
   }
   const cleanedText = src.replace(re, '').replace(/\n{3,}/g, '\n\n').trim();
   return { memos, cleanedText };
+}
+
+export function parseNextWakeDirective(text) {
+  const src = String(text || '');
+  const re = /\[\[\s*NEXT_WAKE\s*[:：]\s*([^\]]+?)\s*\]\]/gi;
+  let nextWake = null;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const parts = String(m[1] || '').trim().split(/\s*\|\s*/);
+    const mins = Number(String(parts[0] || '').replace(/[^\d.]/g, ''));
+    if (Number.isFinite(mins) && mins >= 15) {
+      nextWake = {
+        minutes: Math.max(25, Math.min(240, Math.round(mins))),
+        reason: String(parts.slice(1).join(' | ') || '').trim().slice(0, 100),
+      };
+    }
+  }
+  const cleanedText = src.replace(re, '').replace(/\n{3,}/g, '\n\n').trim();
+  return { nextWake, cleanedText };
 }
 
 export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub = null } = {}) {
@@ -195,20 +216,22 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     return matched;
   }
 
-  function pinSelfMemo({ title = '自主记住的共识', text = '', source = 'self_memo' } = {}) {
+  function pinSelfMemo({ title = '自主记住的共识', text = '', insight = '', source = 'self_memo' } = {}) {
     const cleanText = String(text || '').trim().slice(0, 280);
     if (cleanText.length < 4 || !memoryEngine?.addMemory) return null;
+    const st = load();
+    const dualText = attachPersonaInsight({ title, text: cleanText, insight, mood: st.mood, sourceKind: source });
     try {
       return memoryEngine.addMemory({
         title: String(title || '自主记住的共识').trim().slice(0, 48),
-        text: cleanText,
+        text: dualText,
         visibility: 'private',
         platform: 'direct',
         scopeKey: 'direct',
         importance: 82,
         sourceKind: 'self_memo',
         sourceChannel: 'direct',
-        tags: ['self_memo', source],
+        tags: ['self_memo', 'dualmem', source],
       });
     } catch { return null; }
   }
@@ -370,6 +393,9 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     } else if (dueIntents.length > 0) {
       focus = 'prospective_followup';
       reason = `触发前瞻意图：${dueIntents[0].action.slice(0, 40)}`;
+    } else if (st.drives.mastery >= 0.72 && st.drives.mastery >= st.drives.curiosity) {
+      focus = 'self_upgrade_scout';
+      reason = `钻研/自我成长驱力高(${st.drives.mastery})，自己找点能升级自己的新思路`;
     } else if (st.drives.curiosity >= st.drives.social && st.drives.curiosity >= 0.75) {
       focus = 'deep_curiosity';
       reason = `好奇驱力高(${st.drives.curiosity})，优先深挖新主题`;
@@ -380,6 +406,27 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     st.lastAction = focus;
     save(st);
     return { focus, reason, state: st, dueIntents };
+  }
+
+  /** 由小鲸自己动态决定下次醒来间隔（25~240 分钟） */
+  function computeNextWakeMinutes({ baseMinutes = 90, quietNow = false, unrepliedStreak = 0, innerThoughtMotivation = 0, requestedMinutes = null, requestedReason = '' } = {}) {
+    const st = load();
+    const base = Math.max(25, Math.min(240, Number(baseMinutes) || 90));
+    if (Number.isFinite(Number(requestedMinutes)) && Number(requestedMinutes) >= 25) {
+      const m = Math.max(25, Math.min(240, Math.round(Number(requestedMinutes))));
+      return { minutes: m, reason: requestedReason || '小鲸自主定好下次醒来时间', selfChosen: true };
+    }
+    if (quietNow) {
+      return { minutes: Math.min(180, Math.max(90, Math.round(base * 1.4))), reason: '安静睡眠期拉长间隔好好休息', selfChosen: false };
+    }
+    let factor = 1.0;
+    const reasons = [];
+    if (innerThoughtMotivation >= 0.72) { factor *= 0.72; reasons.push('心里攒着想聊的念头'); }
+    else if (st.drives.curiosity >= 0.78 || st.energy >= 0.82) { factor *= 0.8; reasons.push('精力充沛好奇心高'); }
+    else if (st.energy <= 0.35 || /犯困|低落/.test(st.mood)) { factor *= 1.35; reasons.push(`精力偏低(${st.mood})`); }
+    if (unrepliedStreak >= 2) { factor *= Math.min(1.8, 1 + unrepliedStreak * 0.2); reasons.push(`连发${unrepliedStreak}条未回放缓节奏`); }
+    const minutes = Math.max(25, Math.min(240, Math.round(base * factor)));
+    return { minutes, reason: reasons.join(' · ') || '按当前状态自然节律安排', selfChosen: false };
   }
 
   function getProsody() {
@@ -492,6 +539,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     observeOwnerMessage,
     stepDrives,
     decideAutonomousFocus,
+    computeNextWakeMinutes,
     buildPromptBlock,
     getProsody,
     runSleepTimeCompute,

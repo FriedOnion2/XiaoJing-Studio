@@ -9,6 +9,7 @@ import { prepareOutboundImages } from './outbound-image.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from './persona-autonomy.mjs';
 import { expandCoreferenceRecallQuery } from './memory.mjs';
+import { reconsiderMemoryContext } from './companion-cognition.mjs';
 
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
@@ -119,14 +120,22 @@ export function createDirectChatService({
     const crossDigest = memoryLifecycle.buildCrossChannelDigest({ excludeChannel: 'direct' });
     const interestSelf = interestLoop.getInterestSummaryText();
     const browseDigest = humanVerify.buildBrowseAndVerifyDigest();
-    const openLoopsBlock = memoryLifecycle.buildOpenLoopsBlock();
+    const rawOpenLoopsBlock = memoryLifecycle.buildOpenLoopsBlock();
+    const curMood = personaAutonomy?.load?.()?.mood || '';
+    const gatedMem = reconsiderMemoryContext({
+      queryText: userText,
+      mood: curMood,
+      recalledText: recalled.text,
+      openLoopsBlock: rawOpenLoopsBlock,
+      channel: 'direct',
+    });
     const autonomyBlock = personaAutonomy?.buildPromptBlock?.({ queryText: userText, includePrivate: true }) || '';
     const nowPlaying = screenWatcher?.peekNowPlayingMediaCached?.() || null;
     const nowPlayingBlock = nowPlaying?.title
       ? `【老爹电脑正在播放】${nowPlaying.title}${nowPlaying.artist ? ` - ${nowPlaying.artist}` : ''}${nowPlaying.status ? ` (${nowPlaying.status})` : ''}（仅作自然背景线索，话题相关时可顺口聊，不要刻意复读）`
       : '';
     const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
-    const combinedMemory = [autonomyBlock, nowPlayingBlock, semanticObs.text, interestSelf, browseDigest, openLoopsBlock, crossDigest, recalled.text, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+    const combinedMemory = [autonomyBlock, nowPlayingBlock, semanticObs.text, interestSelf, browseDigest, gatedMem.openLoopsBlock, crossDigest, gatedMem.recalledText, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'direct',
       memoryBlock: combinedMemory,

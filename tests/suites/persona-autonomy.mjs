@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createPersonaAutonomy, parseIntentDirectives, parseMoodDirectives } from '../../src/persona-autonomy.mjs';
+import { createPersonaAutonomy, parseIntentDirectives, parseMoodDirectives, parseMemoDirectives, parseNextWakeDirective } from '../../src/persona-autonomy.mjs';
+import { attachPersonaInsight, createInnerThoughtsPool, reconsiderMemoryContext } from '../../src/companion-cognition.mjs';
 import { expandCoreferenceRecallQuery } from '../../src/memory.mjs';
 import { isSensitiveWindowTitle } from '../../src/screen-watch.mjs';
 
@@ -226,4 +227,39 @@ export async function registerPersonaAutonomyTests(test) {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  await test('2026前沿认知: Reconsider门控、DualMem双轨记忆、内心念头池与动态自主排程', () => isolated(dataDir => {
+    const gated = reconsiderMemoryContext({
+      queryText: '早安呀',
+      mood: '雀跃开心',
+      recalledText: '上次电脑死机强制重启很烦躁',
+      openLoopsBlock: '【未完待续】\n- 核查主动外发未回复退避机制是否生效\n- 问问老爹圣诞节吃啥',
+      channel: 'direct',
+    });
+    assert.equal(gated.deferredLoopsCount, 1);
+    assert.ok(!gated.openLoopsBlock.includes('退避机制'));
+    assert.ok(gated.openLoopsBlock.includes('圣诞节吃啥'));
+    assert.equal(gated.memoryUsageHint, 'background_only');
+    assert.ok(gated.recalledText.includes('Reconsider'));
+
+    const dual = attachPersonaInsight({ title: '新模型', text: '老爹续费了大号可以用氖了', insight: '太好了我又能用强脑子写代码了' });
+    assert.ok(dual.includes('【小鲸主观印象】太好了我又能用强脑子写代码了'));
+    const memoParsed = parseMemoDirectives('记住啦[[MEMO: 习惯 | 老爹喜欢晚睡 | 以后熬夜少吵他]]');
+    assert.equal(memoParsed.memos[0].insight, '以后熬夜少吵他');
+
+    const pool = createInnerThoughtsPool({ dataDir });
+    const th = pool.addThought({ topic: 'Rust推理', thought: '刚看到95B模型塞进23G显存太离谱了', motivation: 0.78 });
+    assert.ok(pool.pickBestThought({ minMotivation: 0.6 })?.id === th.id);
+    pool.markSpoken(th.id);
+    assert.equal(pool.pickBestThought({ minMotivation: 0.6 }), null);
+
+    const nw = parseNextWakeDirective('好嘞先去逛逛[[NEXT_WAKE: 45 | 想继续看那篇记忆论文]]');
+    assert.deepEqual(nw.nextWake, { minutes: 45, reason: '想继续看那篇记忆论文' });
+    const auto = createPersonaAutonomy({ dataDir });
+    const selfPlan = auto.computeNextWakeMinutes({ baseMinutes: 90, requestedMinutes: 45, requestedReason: '想早点醒' });
+    assert.equal(selfPlan.minutes, 45);
+    assert.equal(selfPlan.selfChosen, true);
+    const backoffPlan = auto.computeNextWakeMinutes({ baseMinutes: 90, unrepliedStreak: 3 });
+    assert.ok(backoffPlan.minutes > 90);
+  }));
 }

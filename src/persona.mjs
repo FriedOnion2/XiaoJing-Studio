@@ -324,7 +324,7 @@ export function createPersonaEngine(configStore) {
         ? `\n  [[SEND_QQ_GROUP: 要发到群里的内容]]（主动在已授权 QQ 群${groupListText}发言或替${ownerTitle}在群里转达消息，仅限主人私聊/独立舱；若授权多个群写 [[SEND_QQ_GROUP: 群号 | 内容]]；发到群里的内容严守隐私底线，绝不泄露${ownerTitle}真名、路径或密钥）`
         : '';
       const selfHealLine = allowSelfHealDirective
-        ? '\n  [[SELF_HEAL: 具体故障与症状描述]]（受控自我修复：仅限主人私聊/独立舱；自动定位源码并在隔离沙盒跑全量测试；纯解析白名单≤60行且每日≤1次时自动留快照合入并热重启，其余自动生成提案ID交由老爹审批）\n  [[APPROVE_HEAL: 提案ID]]（仅在老爹明确要求批准某条自修提案时执行）\n  [[ROLLBACK_HEAL: 快照ID或latest]]（仅在老爹要求回滚自修时执行）'
+        ? '\n  [[SELF_CHECK: 要核查的机制/关键词/src文件名]]（本机只读自检：仅限主人私聊/独立舱；真查你的 src/*.mjs 源码、脱敏配置、近期告警日志、内置机制状态与 openLoops；遇到待办核查或被问某机制是否生效时，直接先调它拿证据再回答，绝不要嘴上说“没法翻本机代码”或天天空喊“得空核对”）\n  [[SELF_HEAL: 具体故障与症状描述]]（受控自我修复：仅限主人私聊/独立舱；自动定位源码并在隔离沙盒跑全量测试；纯解析白名单≤120行且每日≤5次时自动留快照合入并热重启，其余自动生成提案ID交由老爹审批）\n  [[APPROVE_HEAL: 提案ID]]（仅在老爹明确要求批准某条自修提案时执行）\n  [[ROLLBACK_HEAL: 快照ID或latest]]（仅在老爹要求回滚自修时执行）'
         : '';
       staticParts.push(
         '【自主理解后再多轮联网与档案检索能力】你已接入本机实时联网搜索、网页正文抓取与 B 站只读检索。'

@@ -9,9 +9,9 @@ import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
 import { searchPublicImages } from './outbound-image.mjs';
 
-const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
-const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
-const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL|SEND_IMAGE|STICKER|MOOD|INTENT|MEMO|VOICE)\s*[:：]?(?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const DIRECTIVE_GLOBAL_RE = /\[\[\s*(SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_CHECK|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：]\s*((?:(?!\]\])[\s\S])+?)\s*\]\]/gi;
+const DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_CHECK|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL)\s*[:：](?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
+const STREAM_DIRECTIVE_STRIP_RE = /\[\[\s*(?:SEARCH|BILI|WATCH_BILI|WATCH_VIDEO|READ_URL|BROWSE|EGO|MCP|RECALL|RECALL_ARCHIVE|FIND_SOURCE|FIND_IMAGE|SEND_QQ_GROUP|SELF_CHECK|SELF_HEAL|APPROVE_HEAL|ROLLBACK_HEAL|SEND_IMAGE|STICKER|MOOD|INTENT|MEMO|VOICE)\s*[:：]?(?:(?!\]\])[\s\S])*(?:\]\]|\]?$)/gi;
 
 const KNOWLEDGE_GAP_RE = /不太清楚|不清楚|不知道|没听说过|不太了解|知识(?:库)?截止|查不到|没法上网|无法联网|无法获取实时|看不到实时|我查不了|实时信息我/;
 const PURE_GREETING_RE = /^(?:早安|早上好|午安|晚安|你好|哈喽|hello|hi|在吗|在不在|哈哈+|嗯+|好呀|好的|谢谢|拜拜|摸摸|抱抱)[！!。.~～?\s]*$/i;
@@ -89,6 +89,8 @@ export function parseProactiveDirectives(text, maxCount = 2) {
       item = { kind: 'find_image', query: payload };
     } else if (kindRaw === 'FIND_SOURCE') {
       item = { kind: 'find_source', ...parseFindSourcePayload(rawPayload) };
+    } else if (kindRaw === 'SELF_CHECK') {
+      item = { kind: 'self_check', query: rawPayload.slice(0, 220) };
     } else if (kindRaw === 'SELF_HEAL') {
       item = { kind: 'self_heal', goal: rawPayload.slice(0, 320) };
     } else if (kindRaw === 'APPROVE_HEAL') {
@@ -259,6 +261,18 @@ export async function executeProactiveLookup({
       return { text: `【本地看视频失败】${String(err?.message || err).slice(0, 120)}`, info: { engine: 'video_watch_err', count: 0 } };
     }
   }
+  if (directive.kind === 'self_check') {
+    if (!allowSelfHeal || !selfEvolution?.runSelfCheck || channel === 'qq_group') return { text: '', info: null };
+    try {
+      const res = selfEvolution.runSelfCheck({ query: directive.query });
+      return {
+        text: `${res.report}\n（以上为只读真实核查结果，请直接基于证据如实作答，不要再重复喊口号或说查不了本机代码。）`,
+        info: { engine: 'self_check', count: (res.codeHits?.length || 0) + (res.logHits?.length || 0) + 1 },
+      };
+    } catch (err) {
+      return { text: `【本机自检失败】${String(err?.message || err).slice(0, 140)}`, info: { engine: 'self_check_err', count: 0 } };
+    }
+  }
   if (directive.kind === 'self_heal') {
     if (!allowSelfHeal || !selfEvolution?.runSelfHeal || channel === 'qq_group') return { text: '', info: null };
     try {
@@ -420,6 +434,9 @@ function directiveKey(d) {
   }
   if (d.kind === 'send_qq_group') {
     return `${d.kind}:${String(d.groupId || 'default')}:${String(d.text || '').trim()}`;
+  }
+  if (d.kind === 'self_check') {
+    return `${d.kind}:${String(d.query || '').trim().toLowerCase()}`;
   }
   if (d.kind === 'self_heal') {
     return `${d.kind}:${String(d.goal || '').trim().toLowerCase()}`;

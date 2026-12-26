@@ -21,6 +21,8 @@ import {
 import { stripReasoningTags } from './api-adapters.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
 import { computeReplySimilarity } from './guards.mjs';
+import { runSelfCheck as runReadOnlySelfCheck } from './self-check.mjs';
+import { attachPersonaInsight } from './companion-cognition.mjs';
 
 function extractJsonBlock(text) {
   const s = stripReasoningTags(text).text.trim();
@@ -200,7 +202,23 @@ export function createSelfEvolutionEngine({
       };
     }
 
-    // 1) 低风险自动生效：写 learnings.md + 共享记忆库 + 双时间线替代 + 未完待续 + 兴趣图谱微调
+    // Locally Verified Memory（arXiv:2611.10382）：复盘落盘前先过一遍本机只读核验，防止错误归因进库并自动核销已修好的待办
+    const selfCheckSnap = runReadOnlySelfCheck({ appRoot, dataDir, configStore, traceHub, memoryLifecycle, query: '零结果 冷却 未回复 退避' });
+    const zeroCooldownDone = (selfCheckSnap.mechanisms || []).some((m) => /零结果冷却/.test(m) && /已检测到/.test(m));
+    const backoffDone = (selfCheckSnap.mechanisms || []).some((m) => /未回复退避/.test(m) && /已检测到/.test(m));
+    const verifiedResolvedLoops = [];
+    if (memoryLifecycle?.listOpenLoops) {
+      for (const lp of memoryLifecycle.listOpenLoops({ status: 'open' })) {
+        const txt = String(lp.text || '');
+        if ((zeroCooldownDone && /零结果.*(?:冷却|熔断)|连续.*零结果/.test(txt))
+          || (backoffDone && /未回复退避|主动外发.*退避/.test(txt))) {
+          memoryLifecycle.resolveOpenLoop?.(lp.id);
+          verifiedResolvedLoops.push(lp.id);
+        }
+      }
+    }
+
+    // 1) 低风险自动生效：写 learnings.md + 共享记忆库（DualMem 双轨）+ 双时间线替代 + 未完待续 + 兴趣图谱微调
     const baseLearnings = [...(Array.isArray(parsed.learnings) ? parsed.learnings : [])];
     if (diag.styleAudit?.issues?.length && !baseLearnings.some((x) => /套话|流水账|重复|风格/.test(x))) {
       baseLearnings.push(diag.styleAudit.summary);
@@ -211,13 +229,17 @@ export function createSelfEvolutionEngine({
       try {
         memorySaved = memoryEngine.addMemory({
           title: '小鲸自我复盘沉淀',
-          text: baseLearnings.join('；').slice(0, 500),
+          text: attachPersonaInsight({
+            title: '小鲸自我复盘沉淀',
+            text: baseLearnings.join('；').slice(0, 420),
+            sourceKind: 'self_reflection',
+          }),
           scopeKey: 'pet',
           importance: 72,
           evidence: '提炼',
           sourceKind: 'self_reflection',
           visibility: 'private',
-          tags: ['self-evolution', 'reflection'],
+          tags: ['self-evolution', 'reflection', 'dualmem'],
         });
       } catch {}
     }
@@ -258,7 +280,12 @@ export function createSelfEvolutionEngine({
 
     if (memoryLifecycle) {
       for (const k of (parsed.resolvedLoops || []).slice(0, 4)) memoryLifecycle.resolveOpenLoop?.(k);
-      for (const nl of (parsed.newLoops || []).slice(0, 2)) memoryLifecycle.addOpenLoop?.({ text: nl, source: 'reflection' });
+      for (const nl of (parsed.newLoops || []).slice(0, 2)) {
+        const s = String(nl || '');
+        if ((zeroCooldownDone && /零结果.*(?:冷却|熔断)|连续.*零结果/.test(s))
+          || (backoffDone && /未回复退避|主动外发.*退避/.test(s))) continue;
+        memoryLifecycle.addOpenLoop?.({ text: nl, source: 'reflection' });
+      }
     }
 
     let interestUpdated = false;
@@ -601,6 +628,14 @@ export function createSelfEvolutionEngine({
     proposeSkillFromGoal,
     proposeCodeUpgrade,
     runSelfHeal,
+    runSelfCheck: ({ query = '' } = {}) => runReadOnlySelfCheck({
+      appRoot,
+      dataDir,
+      configStore,
+      traceHub,
+      memoryLifecycle,
+      query,
+    }),
     approveProposal: approveProposalWithRestart,
     rejectProposal: (id, reason) => store.rejectProposal(id, reason),
     rollbackSnapshot: rollbackSnapshotWithRestart,
