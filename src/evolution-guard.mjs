@@ -25,6 +25,8 @@ const DANGEROUS_PATTERNS = [
   { re: /secrets\.local\.json|credentials\.json|console-token/i, reason: '禁止访问本地凭据或令牌文件' },
   { re: /\b(?:rmSync|rmdirSync|unlinkSync)\s*\([^)]*(?:core|IDENTITY|continuity|记忆库)/i, reason: '禁止删除核心人格或记忆库文件' },
   { re: /\b(?:eval|Function)\s*\(/, reason: '禁止动态 eval / new Function 执行' },
+  { re: /\b(?:node:)?child_process\b|\b(?:execSync|spawnSync|execFileSync)\s*\(/i, reason: '禁止自修补丁引入子进程命令执行' },
+  { re: /\b(?:powershell|cmd\.exe)\b/i, reason: '禁止自修补丁调用系统 Shell' },
   { re: /findOutboundLeaks\s*=\s*\(\)\s*=>\s*\[\]/i, reason: '禁止绕过出站隐私安全闸' },
   { re: /requireMention\s*=\s*false\s*;?\s*\/\/\s*bypass/i, reason: '禁止绕过群聊真实 @ 安全策略' },
 ];

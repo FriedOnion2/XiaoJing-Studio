@@ -100,15 +100,35 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
     }
   }
 
+  function computeProposalFingerprint(proposal = {}) {
+    const editsNorm = Array.isArray(proposal.edits)
+      ? proposal.edits.map((e) => ({ file: String(e?.file || '').trim(), target: String(e?.target || ''), replacement: String(e?.replacement || '') }))
+      : [];
+    const payload = JSON.stringify({
+      kind: String(proposal.kind || ''),
+      title: editsNorm.length ? '' : String(proposal.title || '').trim(),
+      edits: editsNorm,
+    });
+    return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16);
+  }
+
   function addProposal(proposal) {
     recover();
     const list = readJsonArray(proposalsFile);
+    const fingerprint = computeProposalFingerprint(proposal);
+    const existing = list.find((p) => p?.status === 'pending' && p?.fingerprint === fingerprint);
+    if (existing) {
+      existing.updatedAt = new Date().toISOString();
+      writeJsonArray(proposalsFile, list.slice(0, 80));
+      return existing;
+    }
     const now = new Date().toISOString();
     const item = {
       id: `evo-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
       createdAt: now,
       updatedAt: now,
       status: 'pending',
+      fingerprint,
       ...proposal,
     };
     list.unshift(item);

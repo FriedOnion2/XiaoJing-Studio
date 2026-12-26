@@ -52,10 +52,12 @@ function readSafeFile(appRoot, relPath) {
   const norm = path.posix.normalize(String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').trim());
   if (!/^src\/[A-Za-z0-9._-]+\.mjs$/.test(norm) || BLOCKED_NAME_RE.test(norm)) return null;
   const abs = path.resolve(appRoot, norm);
-  const srcRoot = path.resolve(appRoot, 'src') + path.sep;
-  if (!abs.startsWith(srcRoot) || !fs.existsSync(abs)) return null;
   try {
-    return { norm, text: fs.readFileSync(abs, 'utf8') };
+    if (!fs.existsSync(abs)) return null;
+    const realRoot = fs.realpathSync(path.resolve(appRoot, 'src')) + path.sep;
+    const realAbs = fs.realpathSync(abs);
+    if (!realAbs.startsWith(realRoot)) return null;
+    return { norm, text: fs.readFileSync(realAbs, 'utf8') };
   } catch {
     return null;
   }
@@ -143,7 +145,7 @@ export function runSelfCheck({ appRoot, dataDir, configStore = null, traceHub = 
 
   const openLoops = (memoryLifecycle?.listOpenLoops?.({ status: 'open' }) || [])
     .slice(0, 6)
-    .map((x) => `- ${String(x.text || '').slice(0, 110)}`);
+    .map((x) => `- ${redactSecretLike(x.text || '').slice(0, 110)}`);
 
   const sections = [
     `【本机只读自检报告${q ? ` · 目标：${q}` : ''}】`,

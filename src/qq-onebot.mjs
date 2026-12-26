@@ -97,6 +97,7 @@ export function createQqOneBotService({
   personaAutonomy = null,
   ttsClient = null,
   getReminderService = null,
+  onOwnerReply = null,
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
   WebSocketImpl = globalThis.WebSocket,
@@ -110,6 +111,7 @@ export function createQqOneBotService({
   let lastHeartbeatAt = null;
   let lastEventAt = null;
   let lastError = '';
+  let snowlumaLaunchInFlight = null;
   const recentHistory = new Map(); // convKey -> [{role, content}]
   const recentImages = new Map(); // convKey -> { urls: string[], files?: string[], at: number }
   const recentVisionCache = new Map(); // convKey -> { key: string, description: string, model: string, at: number }
@@ -605,6 +607,9 @@ export function createQqOneBotService({
       const parsedQqIntents = parseIntentDirectives(rawWithoutVoiceTag);
       const parsedQqMemos = parseMemoDirectives(parsedQqIntents.cleanedText);
       const parsedQqMood = parseMoodDirectives(parsedQqMemos.cleanedText);
+      if (isOwnerPrivate) {
+        try { onOwnerReply?.('qq_private'); } catch {}
+      }
       if (isOwnerPrivate && personaAutonomy) {
         for (const it of parsedQqIntents.intents) {
           personaAutonomy.addProspectiveIntent?.({ ...it, source: 'qq_private' });
@@ -861,6 +866,12 @@ export function createQqOneBotService({
   }
 
   async function launchSnowLuma() {
+    if (snowlumaLaunchInFlight) return snowlumaLaunchInFlight;
+    snowlumaLaunchInFlight = launchSnowLumaCore().finally(() => { snowlumaLaunchInFlight = null; });
+    return snowlumaLaunchInFlight;
+  }
+
+  async function launchSnowLumaCore() {
     const alreadyHttp = await probeTcpPort(3000);
     const alreadyWs = await probeTcpPort(3001);
     if (alreadyHttp || alreadyWs) {

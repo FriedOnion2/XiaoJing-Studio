@@ -14,7 +14,7 @@ import { reconsiderMemoryContext } from './companion-cognition.mjs';
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
   memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, personaAutonomy = null, dataDir,
+  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, personaAutonomy = null, onOwnerReply = null, dataDir,
 }) {
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
   let directHistoryEpoch = 0;
@@ -40,6 +40,7 @@ export function createDirectChatService({
   }
 
   async function send({ body, images, userText, turnHistoryEpoch, openStream }) {
+    try { onOwnerReply?.('direct'); } catch {}
     const cfg = configStore.load();
     const corrId = traceHub.newCorrelationId('direct');
     const ownerPrivateKeys = ['direct', 'pet', ...(cfg.qq?.ownerQQ ? [`private:${cfg.qq.ownerQQ}`] : [])];

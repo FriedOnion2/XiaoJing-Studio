@@ -381,31 +381,45 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     return save(st);
   }
 
-  /** 由内在驱力 + 前瞻意图自主仲裁本轮唤醒的优先意图 */
-  function decideAutonomousFocus({ quietNow = false, nowMs = Date.now() } = {}) {
+  /** 由内在驱力 + 前瞻意图 + 疑点待办自主仲裁本轮唤醒的优先意图（拒绝机械打卡，上网分两拨） */
+  function decideAutonomousFocus({ quietNow = false, nowMs = Date.now(), openLoopsCount = 0, innerThoughtMotivation = 0 } = {}) {
     const st = stepDrives({ event: 'wake', quietNow, nowMs });
     const dueIntents = matchTriggeredIntents({ queryText: '', nowMs, markFired: false }).filter((x) => x.triggerType === 'time' || x.triggerType === 'any');
     let focus = 'explore_balanced';
-    let reason = '按好奇心自由探索';
+    let browseMode = 'serendipity_browse';
+    let reason = '自由逛点有营养的好东西';
     if (quietNow) {
       focus = 'sleep_compute';
+      browseMode = 'none';
       reason = '安静睡眠期离线沉淀与预计算';
     } else if (dueIntents.length > 0) {
       focus = 'prospective_followup';
+      browseMode = 'question_deep_dive';
       reason = `触发前瞻意图：${dueIntents[0].action.slice(0, 40)}`;
+    } else if (openLoopsCount === 0 && st.drives.curiosity < 0.62 && st.drives.social < 0.65 && st.drives.mastery < 0.68 && innerThoughtMotivation < 0.55) {
+      focus = 'idle_rest';
+      browseMode = 'none';
+      reason = '当下没有明确好奇或疑点，跳过机械打卡安静待着';
+    } else if (openLoopsCount > 0 && st.lastAction !== 'question_deep_dive') {
+      focus = 'question_deep_dive';
+      browseMode = 'question_deep_dive';
+      reason = `带着 ${openLoopsCount} 条具体疑问去上网深挖求证`;
     } else if (st.drives.mastery >= 0.72 && st.drives.mastery >= st.drives.curiosity) {
       focus = 'self_upgrade_scout';
+      browseMode = 'serendipity_browse';
       reason = `钻研/自我成长驱力高(${st.drives.mastery})，自己找点能升级自己的新思路`;
     } else if (st.drives.curiosity >= st.drives.social && st.drives.curiosity >= 0.75) {
       focus = 'deep_curiosity';
-      reason = `好奇驱力高(${st.drives.curiosity})，优先深挖新主题`;
+      browseMode = 'serendipity_browse';
+      reason = `好奇驱力高(${st.drives.curiosity})，自由逛点有营养的新主题`;
     } else if (st.drives.social >= 0.78) {
       focus = 'social_share';
+      browseMode = 'serendipity_browse';
       reason = `社交驱力高(${st.drives.social})，优先挑有趣发现跟老爹聊`;
     }
     st.lastAction = focus;
     save(st);
-    return { focus, reason, state: st, dueIntents };
+    return { focus, browseMode, reason, state: st, dueIntents };
   }
 
   /** 由小鲸自己动态决定下次醒来间隔（25~240 分钟） */

@@ -85,6 +85,7 @@ export function createAutonomousLoop({
   let timer = null;
   let dmTimer = null;
   let inFlight = null;
+  let dmPollInFlight = null;
   let running = false;
   let lastWakeAt = null;
   let nextWakeAt = null;
@@ -216,7 +217,14 @@ export function createAutonomousLoop({
     const shHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
     const quietNow = fromTimer && !forcePush && withBili === null
       && isWithinQuietHours(shHour, cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
-    const autonomyDecision = personaAutonomy?.decideAutonomousFocus?.({ quietNow }) || null;
+    const openQuestionLoops = (memoryLifecycle?.listOpenLoops?.({ status: 'open' }) || [])
+      .filter((lp) => !/等待老爹反馈|核查.*(?:机制|代码|日志|归档)/.test(String(lp?.text || '')));
+    const topThoughtForWake = innerThoughts.pickBestThought({ minMotivation: 0.2 });
+    const autonomyDecision = personaAutonomy?.decideAutonomousFocus?.({
+      quietNow,
+      openLoopsCount: openQuestionLoops.length,
+      innerThoughtMotivation: topThoughtForWake?.effectiveMotivation || 0,
+    }) || null;
     if (autonomyDecision) {
       traceHub.record({
         correlationId: corrId,
@@ -277,6 +285,24 @@ export function createAutonomousLoop({
       } catch {}
     }
 
+    const skipIdleNoCuriosity = fromTimer && !forcePush && !quietNow && withBrowse === null && withBili === null
+      && newOwnerDmKeys.length === 0 && autonomyDecision?.focus === 'idle_rest';
+    if (skipIdleNoCuriosity) {
+      traceHub.record({
+        correlationId: corrId,
+        channel: 'autonomous',
+        stage: 'info',
+        summary: '本轮无明确好奇或疑点，跳过机械打卡（零模型消耗，安静待着）',
+      });
+      return finishWake({
+        ok: true,
+        at: lastWakeAt,
+        mode: 'idle_rest_skip',
+        quietNow: false,
+        note: '无明确好奇或疑点，跳过机械打卡',
+      });
+    }
+
     const skipOutboundBecauseThrottle = fromTimer && !forcePush && withBili === null && pushBlockedByQuota && newOwnerDmKeys.length === 0;
     const autoBrowseAllowed = cfg.autonomous?.autoBrowseOnWake !== false && cfg.explore?.enabled !== false;
     const autoBiliAllowed = cfg.autonomous?.autoBiliOnWake !== false && cfg.explore?.enabled !== false;
@@ -302,9 +328,17 @@ export function createAutonomousLoop({
     if (shouldBrowse && interestLoop?.runCuriosityCycle) {
       const useBrowseLlm = Boolean(useLlm && !quietNow);
       const topicsBudget = (fromTimer && !quietNow) ? Math.max(1, Math.min(4, Number(cfg.explore?.autoBrowseTopicsPerWake) || 2)) : 1;
+      const deepDiveQuestion = (autonomyDecision?.browseMode === 'question_deep_dive' && openQuestionLoops[0]?.text)
+        ? String(openQuestionLoops[0].text).replace(/^(?:复核|跟进|排查|核查|查询|老爹待办\/交代：|我承诺跟进：)\s*/, '').slice(0, 44)
+        : '';
       for (let bi = 0; bi < topicsBudget; bi += 1) {
         try {
-          const cycleRes = await interestLoop.runCuriosityCycle({ useLlm: useBrowseLlm, saveToMemory: true });
+          const modeLabel = (bi === 0 && deepDiveQuestion) ? '带着疑问深挖' : '自由逛营养内容';
+          const cycleRes = await interestLoop.runCuriosityCycle({
+            ...(bi === 0 && deepDiveQuestion ? { topic: deepDiveQuestion } : {}),
+            useLlm: useBrowseLlm,
+            saveToMemory: true,
+          });
           if (cycleRes?.ok) {
             if (!browseResult) browseResult = cycleRes;
             else extraBrowseResults.push(cycleRes);
@@ -312,8 +346,8 @@ export function createAutonomousLoop({
               correlationId: corrId,
               channel: 'autonomous',
               stage: 'info',
-              summary: `自主上网探索完成：主题「${cycleRes.topic}」·《${String(cycleRes.picked?.title || '').slice(0, 36)}》已记入知识卡片与共享记忆`,
-              meta: { topic: cycleRes.topic, url: cycleRes.picked?.url || '', round: bi + 1 },
+              summary: `自主上网[${modeLabel}]完成：主题「${cycleRes.topic}」·《${String(cycleRes.picked?.title || '').slice(0, 36)}》已记入知识卡片与共享记忆`,
+              meta: { topic: cycleRes.topic, url: cycleRes.picked?.url || '', round: bi + 1, browseMode: modeLabel },
             });
           } else {
             break;
@@ -872,25 +906,43 @@ export function createAutonomousLoop({
     return { ok: true, day: today, text: briefText };
   }
 
-  async function pollOwnerBiliDmOnce() {
-    if (!running || inFlight) return false;
-    await sendMorningBriefOnce().catch(() => {});
-    if (!biliExplorer?.fetchOwnerDmHistory) return false;
+  function recordOwnerReply(channel = 'owner') {
     try {
-      const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 5 });
-      if (!dmRes?.ok || !Array.isArray(dmRes.messages) || !dmRes.messages.length) return false;
-      const seenSet = new Set(readBiliSeen().seenDmKeys);
-      const hasNew = dmRes.messages.some((m) => {
-        const key = m.msgKey || m.seqno || `${m.timestamp}:${String(m.text || '').slice(0, 24)}`;
-        return Boolean(m.fromOwner && key && !seenSet.has(key));
-      });
-      if (!hasNew) return false;
-      traceHub.record({ channel: 'autonomous', stage: 'info', summary: '轻量轮询检测到老爹新的 B 站私信，立即唤醒接茬回复' });
-      await runWakeOnce({ withLlm: true, withBrowse: false, withBili: false, forcePush: true });
+      const cur = readBiliSeen();
+      if (cur.unrepliedStreak !== 0 || !cur.lastOwnerReplyAt) {
+        cur.unrepliedStreak = 0;
+        cur.lastOwnerReplyAt = new Date().toISOString();
+        writeBiliSeen(cur);
+        traceHub.record({ channel: 'autonomous', stage: 'info', summary: `检测到老爹在 ${channel} 回复，主动外发未回复退避计数已清零` });
+      }
       return true;
     } catch {
       return false;
     }
+  }
+
+  async function pollOwnerBiliDmOnce() {
+    if (!running || inFlight || dmPollInFlight) return false;
+    dmPollInFlight = (async () => {
+      await sendMorningBriefOnce().catch(() => {});
+      if (!biliExplorer?.fetchOwnerDmHistory) return false;
+      try {
+        const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 5 });
+        if (!dmRes?.ok || !Array.isArray(dmRes.messages) || !dmRes.messages.length) return false;
+        const seenSet = new Set(readBiliSeen().seenDmKeys);
+        const hasNew = dmRes.messages.some((m) => {
+          const key = m.msgKey || m.seqno || `${m.timestamp}:${String(m.text || '').slice(0, 24)}`;
+          return Boolean(m.fromOwner && key && !seenSet.has(key));
+        });
+        if (!hasNew) return false;
+        traceHub.record({ channel: 'autonomous', stage: 'info', summary: '轻量轮询检测到老爹新的 B 站私信，立即唤醒接茬回复' });
+        await runWakeOnce({ withLlm: true, withBrowse: false, withBili: false, forcePush: true });
+        return true;
+      } catch {
+        return false;
+      }
+    })().finally(() => { dmPollInFlight = null; });
+    return dmPollInFlight;
   }
 
   function scheduleNextWake({ requestedMinutes = null, requestedReason = '' } = {}) {
@@ -918,7 +970,7 @@ export function createAutonomousLoop({
       timer = null;
       if (!running) return;
       const c = configStore.load();
-      const hour = new Date().getHours();
+      const hour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
       const startH = Number(c.autonomous?.activeHoursStart ?? 9);
       const endH = Number(c.autonomous?.activeHoursEnd ?? 23);
       if (isWithinActiveHours(hour, startH, endH)) {
@@ -988,5 +1040,5 @@ export function createAutonomousLoop({
     };
   }
 
-  return { start, stop, runWakeOnce, sendMorningBriefOnce, status, inspectLocalState, innerThoughts };
+  return { start, stop, runWakeOnce, sendMorningBriefOnce, recordOwnerReply, status, inspectLocalState, innerThoughts };
 }

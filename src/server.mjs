@@ -214,23 +214,27 @@ export function createXiaoJingApp({
     traceHub,
   });
   let reminderService = null;
+  let autonomousLoop = null;
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
     groupAmbient, stickerStore, personaAutonomy, ttsClient, getReminderService: () => reminderService,
+    onOwnerReply: (ch) => autonomousLoop?.recordOwnerReply?.(ch),
     fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });
   reminderService = createReminderService({ dataDir, qqService, traceHub });
-  const autonomousLoop = createAutonomousLoop({
+  autonomousLoop = createAutonomousLoop({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, personaAutonomy, traceHub,
   });
 
   const directChatService = createDirectChatService({
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
     memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, selfEvolution, videoWatcher, personaAutonomy, dataDir,
+    egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, selfEvolution, videoWatcher, personaAutonomy,
+    onOwnerReply: (ch) => autonomousLoop?.recordOwnerReply?.(ch),
+    dataDir,
   });
   const routes = new Map([
     ['GET /api/persona/state', async (_req, res) => {
