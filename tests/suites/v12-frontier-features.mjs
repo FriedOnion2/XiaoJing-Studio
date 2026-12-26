@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
+import { createMemoryEngine } from '../../src/memory.mjs';
+import { createPersonaAutonomy } from '../../src/persona-autonomy.mjs';
+import { buildEvidenceAnchor, mergeEvidenceAnchors } from '../../src/memory-v2.mjs';
+import { createDreamDiary, executeTargetedForget, parseForgetDirective } from '../../src/dream-and-forget.mjs';
+import { createDuplexVoiceManager } from '../../src/duplex-voice.mjs';
+import { runSelfCheck } from '../../src/self-check.mjs';
+
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+export async function registerV12FrontierTests(test) {
+  await test('12.1 记忆召回在慢 Embedding 下按预算超时自动降级，空库零请求', async () => {
+    let fetchHits = 0;
+    const store = testConfig(makeTempDir('xj-v12-'), {
+      memory: { enabled: true, recallEmbedTimeoutMs: 180 },
+      embedding: { mode: 'bge-local', baseUrl: 'http://127.0.0.1:8098', enabled: true },
+    });
+    const slowFetch = async (url) => {
+      fetchHits += 1;
+      if (String(url).includes('/models')) return { ok: true, json: async () => ({ data: [{ id: 'bge-m3' }] }) };
+      await new Promise((r) => setTimeout(r, 1500));
+      return { ok: true, json: async () => ({ data: [{ embedding: [0.1, 0.2] }] }) };
+    };
+    const mem = createMemoryEngine(store, { fetchImpl: slowFetch });
+    const emptyRes = await mem.recall({ query: '冰美式', viewer: { includeGlobal: true, privateKeys: ['direct'] } });
+    assert.equal(emptyRes.items.length, 0);
+    assert.equal(fetchHits, 0, '空记忆库不应发起 Embedding 请求');
+
+    mem.addMemory({ title: '测试咖啡偏好', text: '老爹喜欢冰美式不加糖', visibility: 'private', platform: 'direct', scopeKey: 'direct', importance: 80 });
+    const t0 = Date.now();
+    const res = await mem.recall({ query: '冰美式', viewer: { includeGlobal: true, privateKeys: ['direct'] } });
+    const elapsed = Date.now() - t0;
+    assert.ok(res.items.length >= 1, '关键词召回应命中冰美式');
+    assert.ok(elapsed < 1000, `慢 Embedding 应按预算降级（实际耗时 ${elapsed}ms）`);
+  });
+
+  await test('12.2 Pro-Memory 时机解耦：焦躁排障时暂缓轻松前瞻意图并设冷却，正常氛围放行', async () => {
+    const store = testConfig(makeTempDir('xj-v12-'));
+    const pa = createPersonaAutonomy({ dataDir: store.dataDir });
+    pa.addProspectiveIntent({ triggerType: 'any', action: '问问老爹周末想看什么番剧' });
+    const deferred = pa.matchTriggeredIntents({ queryText: '群聊报错卡死了烦死了', channel: 'direct' });
+    assert.equal(deferred.length, 0);
+    const cooled = pa.matchTriggeredIntents({ queryText: '今天天气真不错', channel: 'direct' });
+    assert.equal(cooled.length, 0);
+    const later = pa.matchTriggeredIntents({ queryText: '今天天气真不错', channel: 'direct', nowMs: Date.now() + 30 * 60_000, markFired: true });
+    assert.equal(later.length, 1);
+  });
+
+  await test('12.3 VENOM 锚点 + 夜间日记 + 严格遗忘防误判与真实对象暂存清理', async () => {
+    const store = testConfig(makeTempDir('xj-v12-'));
+    const mem = createMemoryEngine(store);
+    const pa = createPersonaAutonomy({ dataDir: store.dataDir, memoryEngine: mem });
+    const a1 = buildEvidenceAnchor({ quote: '老爹说下周去吃成都火锅', channel: 'direct' });
+    assert.equal(mergeEvidenceAnchors([a1], [a1, buildEvidenceAnchor({ quote: '老爹喜欢微辣牛油锅底' })]).length, 2);
+
+    // P0-01 回归：普通问句、陈述句、否定句绝不能误判为遗忘
+    assert.equal(parseForgetDirective('关于成都火锅的事你还记得吗？'), null);
+    assert.equal(parseForgetDirective('成都火锅这件事我来安排'), null);
+    assert.equal(parseForgetDirective('不要忘掉明天的会议'), null);
+    assert.equal(parseForgetDirective('帮我把关于成都火锅的事忘干净'), '成都火锅');
+
+    mem.addMemory({ title: '成都火锅约定', text: '老爹说下周去吃成都火锅', visibility: 'private', platform: 'direct', scopeKey: 'direct', importance: 85, sourceKind: 'manual', sourceChannel: 'direct' });
+    const diary = createDreamDiary({ dataDir: store.dataDir, memoryEngine: mem, personaAutonomy: pa });
+    const entry = diary.consolidateNightly({ days: 7 });
+    assert.ok(entry.summary.includes('成都火锅') && entry.evidenceAnchors.length >= 1);
+
+    // P0-02 & P1-03 回归：真实对象结构暂存 + 摘要 + 日记联动清理
+    fs.writeFileSync(path.join(store.dataDir, 'memory-staging.json'), JSON.stringify({ version: 1, items: [{ id: 'st-1', text: '成都火锅待整理' }], lastConsolidatedAt: null }));
+    fs.writeFileSync(path.join(store.dataDir, 'short-term-memory.json'), JSON.stringify({ openLoops: [{ text: '提醒老爹吃成都火锅' }], crossChannelDigest: [], conversations: { direct: { summary: '聊了成都火锅；聊了天气', messages: [] } } }));
+    fs.writeFileSync(path.join(store.dataDir, 'inner-thoughts.json'), JSON.stringify([{ topic: '成都火锅', thought: '想问老爹吃没吃成都火锅' }]));
+
+    const fRes = executeTargetedForget({ topic: '成都火锅', dataDir: store.dataDir, memoryEngine: mem });
+    assert.equal(fRes.ok, true);
+    assert.ok(fRes.forgottenMemories >= 1 && fRes.purgedShortTerm >= 2 && fRes.purgedStaging === 1 && fRes.purgedThoughts === 1 && fRes.purgedDiaries === 1);
+    const stagingAfter = JSON.parse(fs.readFileSync(path.join(store.dataDir, 'memory-staging.json'), 'utf8'));
+    assert.equal(stagingAfter.version, 1);
+    assert.equal(stagingAfter.items.length, 0);
+  });
+
+  await test('12.4 全双工语音打断代次校验、结束后不复活与数据库证据锚点落盘验证', async () => {
+    const store = testConfig(makeTempDir('xj-v12-'));
+    const mem = createMemoryEngine(store);
+    const pa = createPersonaAutonomy({ dataDir: store.dataDir, memoryEngine: mem });
+    const dv = createDuplexVoiceManager({ memoryEngine: mem, personaAutonomy: pa });
+    const st = dv.startSession({ mode: 'duplex' });
+    const bi = dv.bargeIn({ sessionId: st.id, reason: 'user_interrupt' });
+    assert.equal(bi.speakingEpoch, 2);
+
+    // P1-05：旧 epoch 必须被拒绝
+    const stale = dv.ingestTurnAsync({ sessionId: st.id, epoch: 1, userText: '记住旧轮次内容', assistantText: '旧回复' });
+    assert.equal(stale.stale, true);
+
+    const ing = dv.ingestTurnAsync({ sessionId: st.id, epoch: 2, userText: '记住明天下午三点我要去买新的机械键盘', assistantText: '好呀记下啦' });
+    assert.equal(ing.factPersisted, true);
+    const saved = mem.listItems({ viewer: { includeGlobal: true, privateKeys: ['direct'] }, status: 'active', limit: 10 });
+    assert.ok(saved.some((it) => it.id === ing.factId && Array.isArray(it.payload?.evidenceAnchors) && it.payload.evidenceAnchors.length === 1), '数据库应真实落盘 VENOM 证据锚点');
+
+    const end = dv.endSession();
+    assert.equal(end.summary.factsCapturedCount, 1);
+    // P1-06：结束通话后迟到 ingest 绝不能复活会话
+    const late = dv.ingestTurnAsync({ sessionId: st.id, epoch: 2, userText: '迟到消息', assistantText: '' });
+    assert.equal(late.skipped, true);
+    assert.equal(dv.getStatus().active, false);
+  });
+
+  await test('12.5 只读自检结构化行为级断言实测通过', async () => {
+    const store = testConfig(makeTempDir('xj-v12-'));
+    const res = runSelfCheck({ appRoot: APP_ROOT, dataDir: store.dataDir, configStore: store });
+    assert.ok(Array.isArray(res.assertions) && res.assertions.length >= 2);
+    assert.ok(res.assertions.every((a) => a.ok === true));
+  });
+}

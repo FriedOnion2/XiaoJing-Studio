@@ -188,10 +188,40 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     return item;
   }
 
-  function matchTriggeredIntents({ queryText = '', nowMs = Date.now(), markFired = false } = {}) {
+  /**
+   * Pro-Memory 时机解耦：把「意图已到期/命中」与「此刻是否适合自然开口」分开评估。
+   * 避免在主人情绪低落/急着排障时生硬弹出轻松前瞻话题，或频繁重复打扰。
+   */
+  function evaluateProspectiveTiming(intent, { queryText = '', channel = 'direct', mood = '', ownerBusy = false, nowMs = Date.now() } = {}) {
+    if (!intent || intent.status !== 'pending') return { ready: false, score: 0, reason: 'not_pending' };
+    const deferredMs = intent.deferredUntil ? Date.parse(intent.deferredUntil) : 0;
+    if (Number.isFinite(deferredMs) && nowMs < deferredMs) {
+      return { ready: false, score: 0.1, reason: 'deferred_cooldown' };
+    }
+    const q = String(queryText || '').trim();
+    const urgentOrStress = /报错|崩了|急|救命|难过|烦死了|崩溃|被封|卡死|不回话/.test(q);
+    const intentIsUrgent = /提醒|截止|面试|预约|明天|今天|到期|吃药|开会/.test(String(intent.action || ''));
+    if (urgentOrStress && !intentIsUrgent && intent.triggerType !== 'topic') {
+      return { ready: false, score: 0.15, reason: 'tone_mismatch_defer' };
+    }
+    if (ownerBusy && !intentIsUrgent && channel === 'autonomous') {
+      return { ready: false, score: 0.2, reason: 'owner_busy_defer' };
+    }
+    let score = 0.65;
+    if (intent.triggerType === 'topic') score += 0.25;
+    if (intent.triggerType === 'time' && intent.dueAt) {
+      const overdueH = (nowMs - Date.parse(intent.dueAt)) / 3_600_000;
+      if (Number.isFinite(overdueH) && overdueH >= 0) score += Math.min(0.25, 0.1 + overdueH * 0.03);
+    }
+    if (/开心|轻松|雀跃|好奇/.test(String(mood || ''))) score += 0.08;
+    return { ready: score >= 0.55, score: Number(Math.min(1, score).toFixed(2)), reason: 'timing_ok' };
+  }
+
+  function matchTriggeredIntents({ queryText = '', channel = 'direct', ownerBusy = false, nowMs = Date.now(), markFired = false } = {}) {
     const st = load();
     const q = String(queryText || '').toLowerCase();
     const matched = [];
+    let stateDirty = false;
     for (const it of st.prospectiveIntents) {
       if (it.status !== 'pending') continue;
       let hit = false;
@@ -204,15 +234,23 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
         const kws = it.triggerValue.toLowerCase().split(/[|,，、/\s]+/).filter((k) => k.length >= 2);
         hit = kws.some((k) => q.includes(k));
       }
-      if (hit) {
-        matched.push({ ...it });
-        if (markFired) {
-          it.status = 'done';
-          it.firedAt = new Date(nowMs).toISOString();
+      if (!hit) continue;
+      const timing = evaluateProspectiveTiming(it, { queryText, channel, mood: st.mood, ownerBusy, nowMs });
+      if (!timing.ready) {
+        if (timing.reason === 'tone_mismatch_defer' || timing.reason === 'owner_busy_defer') {
+          it.deferredUntil = new Date(nowMs + 25 * 60_000).toISOString();
+          stateDirty = true;
         }
+        continue;
+      }
+      matched.push({ ...it, timingScore: timing.score, timingReason: timing.reason });
+      if (markFired) {
+        it.status = 'done';
+        it.firedAt = new Date(nowMs).toISOString();
+        stateDirty = true;
       }
     }
-    if (markFired && matched.length > 0) save(st);
+    if (stateDirty) save(st);
     return matched;
   }
 

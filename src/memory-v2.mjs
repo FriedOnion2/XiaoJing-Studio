@@ -187,3 +187,34 @@ export function searchVideoResources(dataDir, query, { limit = 2 } = {}) {
     return [];
   }
 }
+
+/** 6. VENOM Evidence-Preserving Memory：为摘要/巩固记忆保留原始对话证据锚点，防反复压缩失真 */
+export function buildEvidenceAnchor({ quote = '', speaker = 'owner', channel = 'direct', occurredAt = '', eventId = '' } = {}) {
+  const cleanQuote = String(quote || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  if (cleanQuote.length < 4) return null;
+  const at = occurredAt && Number.isFinite(Date.parse(occurredAt))
+    ? new Date(occurredAt).toISOString()
+    : new Date().toISOString();
+  const digest = crypto.createHash('sha1').update(`${speaker}|${channel}|${cleanQuote}`).digest('hex').slice(0, 10);
+  return {
+    id: eventId ? String(eventId).slice(0, 48) : `ev-${digest}`,
+    speaker: String(speaker || 'owner').slice(0, 20),
+    channel: String(channel || 'direct').slice(0, 24),
+    at,
+    quote: cleanQuote,
+  };
+}
+
+export function mergeEvidenceAnchors(existing = [], incoming = [], maxKeep = 4) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of [...(Array.isArray(incoming) ? incoming : []), ...(Array.isArray(existing) ? existing : [])]) {
+    if (!raw || !raw.quote) continue;
+    const key = String(raw.id || raw.quote).slice(0, 48);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(raw);
+    if (out.length >= maxKeep) break;
+  }
+  return out;
+}

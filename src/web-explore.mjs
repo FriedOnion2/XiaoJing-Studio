@@ -346,17 +346,35 @@ function findHeadlessBrowser() {
   return '';
 }
 
-export function renderWithEgoBrowser(url, { waitMs = 3000, timeoutMs = 35000 } = {}) {
+export async function renderWithEgoBrowser(url, { waitMs = 3000, timeoutMs = 35000, lookupImpl = dns.lookup } = {}) {
+  const safeInitial = await assertSafePublicUrl(url, { lookupImpl });
   const egoBin = findEgoBrowser();
-  if (!egoBin) return Promise.reject(new Error('未检测到本机 ego-browser'));
+  if (!egoBin) throw new Error('未检测到本机 ego-browser');
   const marker = '__XJ_EGO_RESULT__';
   const script = [
+    `const isBlockedHost = (h) => {`,
+    `  const host = String(h || '').toLowerCase().replace(/^\\[|\\]$/g, '');`,
+    `  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;`,
+    `  if (/^(127\\.|10\\.|0\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)/.test(host)) return true;`,
+    `  if (host === '::1' || host === '::' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) return true;`,
+    `  return false;`,
+    `};`,
     `const task = await taskSpace("xj-read-" + Date.now());`,
     `try {`,
     `  const page = task.page("p1");`,
-    `  await page.goto(${JSON.stringify(url)});`,
+    `  if (typeof page.route === 'function') {`,
+    `    await page.route('**/*', (route) => {`,
+    `      try {`,
+    `        const reqUrl = new URL(route.request().url());`,
+    `        if (!['http:', 'https:'].includes(reqUrl.protocol) || isBlockedHost(reqUrl.hostname)) return route.abort();`,
+    `      } catch { return route.abort(); }`,
+    `      return route.continue();`,
+    `    });`,
+    `  }`,
+    `  await page.goto(${JSON.stringify(safeInitial.href)});`,
     `  await new Promise((r) => setTimeout(r, ${Math.max(500, Math.min(8000, Number(waitMs) || 2500))}));`,
     `  const data = await page.evaluate(() => ({`,
+    `    finalUrl: String(location.href || ''),`,
     `    title: document.title || '',`,
     `    html: document.documentElement ? document.documentElement.outerHTML.slice(0, 1200000) : '',`,
     `    text: document.body ? (document.body.innerText || '').slice(0, 12000) : '',`,
@@ -367,7 +385,7 @@ export function renderWithEgoBrowser(url, { waitMs = 3000, timeoutMs = 35000 } =
     `}`,
   ].join('\n');
 
-  return new Promise((resolve, reject) => {
+  const parsed = await new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -396,8 +414,7 @@ export function renderWithEgoBrowser(url, { waitMs = 3000, timeoutMs = 35000 } =
       if (idx >= 0) {
         const line = combined.slice(idx + marker.length).split(/\r?\n/)[0];
         try {
-          const parsed = JSON.parse(line);
-          return resolve(parsed.html || `<html><head><title>${parsed.title || ''}</title></head><body>${parsed.text || ''}</body></html>`);
+          return resolve(JSON.parse(line));
         } catch {}
       }
       reject(new Error(`ego-browser 退出 (${code})：${(stderr || stdout).trim().slice(0, 180)}`));
@@ -407,6 +424,10 @@ export function renderWithEgoBrowser(url, { waitMs = 3000, timeoutMs = 35000 } =
       child.stdin?.end();
     } catch {}
   });
+  if (parsed?.finalUrl) {
+    await assertSafePublicUrl(parsed.finalUrl, { lookupImpl });
+  }
+  return parsed?.html || `<html><head><title>${parsed?.title || ''}</title></head><body>${parsed?.text || ''}</body></html>`;
 }
 
 export function findExistingDomainProfile(hostname, { autonomousDir = '', dataDir = '' } = {}) {
@@ -449,16 +470,18 @@ function loadBiliReadOnlyHeaders(home = os.homedir()) {
   }
 }
 
-export function renderDomHeadless(url, { waitMs = 4000, timeoutMs = 20000, profileDir = '' } = {}) {
+export async function renderDomHeadless(url, { waitMs = 4000, timeoutMs = 20000, profileDir = '', lookupImpl = dns.lookup } = {}) {
+  const safeInitial = await assertSafePublicUrl(url, { lookupImpl });
   const browser = findHeadlessBrowser();
-  if (!browser) return Promise.reject(new Error('未检测到本机 Chrome/Edge，无法执行 JS 动态渲染'));
+  if (!browser) throw new Error('未检测到本机 Chrome/Edge，无法执行 JS 动态渲染');
   const isPersistent = Boolean(profileDir && fs.existsSync(profileDir));
   const useDir = isPersistent ? profileDir : fs.mkdtempSync(path.join(os.tmpdir(), 'xj-browse-'));
   const args = [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--host-resolver-rules=MAP localhost ~NOTFOUND, MAP *.localhost ~NOTFOUND, MAP *.local ~NOTFOUND, MAP *.internal ~NOTFOUND, MAP metadata.google.internal ~NOTFOUND',
     `--user-data-dir=${useDir}`,
     `--virtual-time-budget=${Math.max(1000, Math.min(12000, Number(waitMs) || 4000))}`,
-    '--dump-dom', url,
+    '--dump-dom', safeInitial.href,
   ];
   return new Promise((resolve, reject) => {
     execFile(browser, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
@@ -468,7 +491,7 @@ export function renderDomHeadless(url, { waitMs = 4000, timeoutMs = 20000, profi
       if (err) {
         if (isPersistent) {
           // 若持久档案正好被可见验证窗口占用，降级用临时档案尝试读取
-          return renderDomHeadless(url, { waitMs, timeoutMs, profileDir: '' }).then(resolve, reject);
+          return renderDomHeadless(safeInitial.href, { waitMs, timeoutMs, profileDir: '', lookupImpl }).then(resolve, reject);
         }
         return reject(new Error(`无头渲染失败：${String(err.message || err).slice(0, 160)}`));
       }
@@ -647,23 +670,36 @@ export function createWebExplorer(configStore, traceHub, {
     const biliHeaders = (allowAuthenticated && isBiliDomain) ? loadBiliReadOnlyHeaders() : null;
     const canUseEgo = allowAuthenticated && Boolean(egoRenderImpl || findEgoBrowser());
 
-    async function tryEgoOrHeadless(preferProfile = false) {
+    async function tryEgoOrHeadless(preferProfile = false, targetHref = safeUrl.href) {
+      let renderHref = targetHref;
+      try {
+        const pre = await safeFetchPublic(targetHref, {
+          fetchImpl,
+          lookupImpl,
+          headers: { 'user-agent': UA },
+          timeoutMs: 6000,
+          method: 'HEAD',
+        });
+        if (pre?.finalUrl) renderHref = pre.finalUrl;
+      } catch (err) {
+        if (/拒绝访问|仅允许|无法解析|重定向次数过多/.test(String(err?.message || ''))) throw err;
+      }
       if (preferProfile && existingProfile) {
         try {
-          return { html: await (renderImpl || renderDomHeadless)(safeUrl.href, { profileDir: existingProfile }), mode: 'headless_profile' };
+          return { html: await (renderImpl || renderDomHeadless)(renderHref, { profileDir: existingProfile, lookupImpl }), mode: 'headless_profile' };
         } catch {}
       }
       if (canUseEgo) {
         try {
-          return { html: await (egoRenderImpl || renderWithEgoBrowser)(safeUrl.href), mode: 'ego_browser' };
+          return { html: await (egoRenderImpl || renderWithEgoBrowser)(renderHref, { lookupImpl }), mode: 'ego_browser' };
         } catch (err) {
           if (engine === 'ego') throw err;
         }
       }
       if (existingProfile) {
-        return { html: await (renderImpl || renderDomHeadless)(safeUrl.href, { profileDir: existingProfile }), mode: 'headless_profile' };
+        return { html: await (renderImpl || renderDomHeadless)(renderHref, { profileDir: existingProfile, lookupImpl }), mode: 'headless_profile' };
       }
-      return { html: await (renderImpl || renderDomHeadless)(safeUrl.href), mode: 'headless_js' };
+      return { html: await (renderImpl || renderDomHeadless)(renderHref, { lookupImpl }), mode: 'headless_js' };
     }
 
     let html = '';

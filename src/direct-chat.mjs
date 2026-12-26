@@ -10,6 +10,7 @@ import { extractStickerDirectives } from './sticker-store.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from './persona-autonomy.mjs';
 import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { reconsiderMemoryContext } from './companion-cognition.mjs';
+import { parseForgetDirective, executeTargetedForget } from './dream-and-forget.mjs';
 
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
@@ -43,6 +44,26 @@ export function createDirectChatService({
     try { onOwnerReply?.('direct'); } catch {}
     const cfg = configStore.load();
     const corrId = traceHub.newCorrelationId('direct');
+    const forgetTarget = parseForgetDirective(userText);
+    if (forgetTarget) {
+      const fRes = executeTargetedForget({
+        topic: forgetTarget,
+        dataDir,
+        memoryEngine,
+        ownerQQ: cfg.qq?.ownerQQ || '',
+        traceHub,
+      });
+      const emit = openStream();
+      const total = (fRes.forgottenMemories || 0) + (fRes.purgedShortTerm || 0) + (fRes.purgedStaging || 0) + (fRes.purgedThoughts || 0) + (fRes.purgedDiaries || 0);
+      const reply = fRes.partial
+        ? `关于「${fRes.topic}」的记忆我试着清了一遍，但有 ${fRes.failedIds.length} 条没清掉（已逻辑隐藏 ${fRes.forgottenMemories}/${fRes.matchedMemories} 条，清理短期/暂存/念头/日记共 ${total - fRes.forgottenMemories} 条）。`
+        : (total > 0
+          ? `好哒，关于「${fRes.topic}」的记忆已经按逻辑遗忘清干净啦（主库 ${fRes.forgottenMemories} 条 · 短期/暂存/念头/日记 ${total - fRes.forgottenMemories} 条），这条指令本身我也不会写进记忆里。`
+          : `我翻了一圈，记忆里本来就没留关于「${fRes.topic}」的内容啦，放心～`);
+      emit('delta', { delta: reply });
+      emit('done', { text: reply, forgetResult: fRes, skippedMemoryWrite: true });
+      return;
+    }
     const ownerPrivateKeys = ['direct', 'pet', ...(cfg.qq?.ownerQQ ? [`private:${cfg.qq.ownerQQ}`] : [])];
     const earlyDirectHist = memoryLifecycle?.getConversationContext?.('direct', { keepRecent: 4 })?.messages || readDirectHistory().slice(-4);
     const directRecallQuery = expandCoreferenceRecallQuery(userText, earlyDirectHist);

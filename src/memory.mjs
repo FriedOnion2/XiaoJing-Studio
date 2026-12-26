@@ -585,7 +585,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       const items = projectMemoryEvents(rows)
         .filter((it) => (status === 'all' ? (it.status !== 'forgotten' && it.status !== 'superseded') : it.status === status))
         .sort((a, b) => Date.parse(b.updatedAt || b.occurredAt || 0) - Date.parse(a.updatedAt || a.occurredAt || 0));
-      return items.slice(0, Math.max(1, Math.min(300, Number(limit) || 80)));
+      return items.slice(0, Math.max(1, Math.min(5000, Number(limit) || 80)));
     }, { readonly: true }) || [];
   }
 
@@ -600,7 +600,36 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       : { tier: 'standard', limit, maxChars, enablePpr: true, enableVaultBridge: true };
     const effectiveLimit = recallPlan.limit;
     const effectiveMaxChars = recallPlan.maxChars;
-    const qEmb = q.length >= 2 ? await embedText(q) : null;
+    const embedBudgetMs = Math.max(150, Math.min(3500, Number(cfg.memory?.recallEmbedTimeoutMs ?? 900)));
+
+    // 先同步获取热缓存快照（关键词索引），空库直接返回，绝不发起无意义的 Embedding 请求
+    let snap = withDb((db, file) => snapshotCache.getSnapshot(db, file, {
+      decodeEventRow,
+      projectMemoryEvents,
+      itemText,
+      tokenize,
+      decodeVector,
+      needVectors: false,
+    }), { readonly: true });
+
+    if (!snap || !snap.activeAndArchived.length) {
+      return { text: '', items: [], mode: 'empty', chars: 0, recoveredArchived: 0, graphExpandedCount: 0, topBridgeEntities: [], embedTimedOut: false };
+    }
+
+    let embedTimedOut = false;
+    let qEmb = null;
+    if (q.length >= 2) {
+      const embedPromise = Promise.resolve().then(() => embedText(q)).catch(() => null);
+      let timerId = null;
+      qEmb = await Promise.race([
+        embedPromise,
+        new Promise((resolve) => {
+          timerId = setTimeout(() => { embedTimedOut = true; resolve(null); }, embedBudgetMs);
+          timerId.unref?.();
+        }),
+      ]);
+      if (timerId) clearTimeout(timerId);
+    }
     const qVec = qEmb?.vector || null;
     const qModel = String(qEmb?.model || '').trim().toLowerCase();
     const isModelCompatible = (storedModel) => {
@@ -610,17 +639,15 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       if (m.includes('bge-m3') && qModel.includes('bge-m3')) return true;
       return false;
     };
-    const snap = withDb((db, file) => snapshotCache.getSnapshot(db, file, {
-      decodeEventRow,
-      projectMemoryEvents,
-      itemText,
-      tokenize,
-      decodeVector,
-      needVectors: Boolean(qVec),
-    }), { readonly: true });
-
-    if (!snap || !snap.activeAndArchived.length) {
-      return { text: '', items: [], mode: 'empty', chars: 0, recoveredArchived: 0, graphExpandedCount: 0, topBridgeEntities: [] };
+    if (qVec && (!snap.vectorsById || snap.vectorsById.size === 0)) {
+      snap = withDb((db, file) => snapshotCache.getSnapshot(db, file, {
+        decodeEventRow,
+        projectMemoryEvents,
+        itemText,
+        tokenize,
+        decodeVector,
+        needVectors: true,
+      }), { readonly: true }) || snap;
     }
 
     const qTerms = tokenize(q);
@@ -1190,6 +1217,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     emotional = false,
     importance = 50,
     tags = [],
+    evidenceAnchors = [],
     supersedes = [],
     sourceKind = 'manual',
     sourceChannel = '',
@@ -1220,6 +1248,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       ...(emotional ? { emotional: true } : {}),
       importance: scaledImp,
       tags: Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 8) : [],
+      ...(Array.isArray(evidenceAnchors) && evidenceAnchors.length ? { evidenceAnchors: evidenceAnchors.slice(0, 4) } : {}),
     };
     const safeSupersedes = Array.isArray(supersedes)
       ? [...new Set(supersedes.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 12)

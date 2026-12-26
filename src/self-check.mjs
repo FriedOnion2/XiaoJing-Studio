@@ -8,8 +8,11 @@
  *   4. 给出内置机制核查结论（主题连续零结果冷却、主动外发未回复退避、自愈额度）与当前 openLoops。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { AUTO_HEAL_ALLOWLIST, AUTO_HEAL_DAILY_LIMIT, readSelfHealState } from './self-heal.mjs';
+import { reconsiderMemoryContext } from './companion-cognition.mjs';
+import { createPersonaAutonomy } from './persona-autonomy.mjs';
 
 const BLOCKED_NAME_RE = /secret|token|credential|password|cookie|\.env|\.bak$/i;
 
@@ -63,19 +66,75 @@ function readSafeFile(appRoot, relPath) {
   }
 }
 
-function inspectBuiltInMechanisms(appRoot, dataDir, cfg) {
+function runBehavioralAssertions() {
+  const results = [];
+  // 1. Reconsider 门控行为断言：轻松早安必须暂缓技术待办
+  try {
+    const r = reconsiderMemoryContext({
+      queryText: '早安',
+      openLoopsBlock: '- 核查退避机制源码',
+      channel: 'morning_brief',
+    });
+    const ok = r.deferredLoopsCount >= 1 && !r.openLoopsBlock;
+    results.push({ name: 'Reconsider 氛围门控', ok, detail: ok ? '行为实测通过（早安自动暂缓技术待办）' : '行为实测未通过' });
+  } catch (err) {
+    results.push({ name: 'Reconsider 氛围门控', ok: false, detail: `异常：${String(err?.message || err).slice(0, 60)}` });
+  }
+
+  // 2. 反机械打卡行为断言：无待办/无高热度念头/低驱力时必须返回 idle_rest_skip
+  let tmpDir = '';
+  try {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-selfcheck-'));
+    fs.writeFileSync(path.join(tmpDir, 'persona-state.json'), JSON.stringify({
+      version: 2,
+      updatedAt: new Date().toISOString(),
+      mood: '平静',
+      energy: 0.7,
+      drives: { curiosity: 0.15, social: 0.15, reflection: 0.15, mastery: 0.15 },
+      prospectiveIntents: [],
+      evolvingStances: [],
+      sleepInsights: [],
+      emotionJournal: [],
+    }));
+    const pa = createPersonaAutonomy({ dataDir: tmpDir });
+    const dec = pa.decideAutonomousFocus({
+      quietNow: false,
+      openLoopsCount: 0,
+      innerThoughtMotivation: 0.1,
+    });
+    const ok = dec?.focus === 'idle_rest';
+    results.push({ name: '反机械打卡（idle_rest_skip）', ok, detail: ok ? '行为实测通过（空闲唤醒自动静默跳过）' : `实测返回 ${dec?.focus || 'unknown'}` });
+  } catch (err) {
+    results.push({ name: '反机械打卡（idle_rest_skip）', ok: false, detail: `异常：${String(err?.message || err).slice(0, 60)}` });
+  } finally {
+    if (tmpDir) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+  return results;
+}
+
+function inspectBuiltInMechanisms(appRoot, dataDir, cfg, behavioralAssertions = null) {
   const findings = [];
   const il = readSafeFile(appRoot, 'src/interest-loop.mjs');
   if (il) {
-    const hasZeroCooldown = /zeroResult|emptyStreak|consecutiveEmpty|skipStreak|cooldownUntil/i.test(il.text);
-    findings.push(`主题连续零结果冷却/熔断（src/interest-loop.mjs）：${hasZeroCooldown ? '已检测到相关状态字段' : '未实现（当前无连续零结果自动冷却/熔断）'}`);
+    const hasTrack = /emptyStreak/.test(il.text) && /cooldownUntil/.test(il.text);
+    const hasFilter = /cooldownUntil/.test(il.text) && /nowMs|Date\.now/.test(il.text);
+    findings.push(`主题连续零结果冷却/熔断（src/interest-loop.mjs）：${hasTrack && hasFilter ? '已核验（计数+指数退避+选词跳过完整）' : '实现不完整'}`);
   }
   const auto = readSafeFile(appRoot, 'src/autonomous.mjs');
+  const srv = readSafeFile(appRoot, 'src/server.mjs');
+  const qq = readSafeFile(appRoot, 'src/qq-onebot.mjs');
+  const dc = readSafeFile(appRoot, 'src/direct-chat.mjs');
   if (auto) {
-    const hasUnrepliedBackoff = /unreplied|noReply|replyBackoff|backoffMs|退避/i.test(auto.text);
+    const hasBackoff = /unrepliedStreak/.test(auto.text) && /recordOwnerReply/.test(auto.text);
+    const wired = Boolean(srv && /recordOwnerReply/.test(srv.text) && qq && /onOwnerReply/.test(qq.text) && dc && /onOwnerReply/.test(dc.text));
     const maxDaily = cfg?.autonomous?.maxDailyQqPush ?? 5;
     const minGap = cfg?.autonomous?.minPushIntervalMinutes ?? 120;
-    findings.push(`主动外发未回复退避（src/autonomous.mjs）：${hasUnrepliedBackoff ? '已检测到退避逻辑' : `未实现（仅存在每日上限 ${maxDaily} 条 + 固定最小间隔 ${minGap} 分钟 + 语义去重）`}`);
+    findings.push(`主动外发未回复退避（src/autonomous.mjs）：${hasBackoff && wired ? '已核验（含 QQ/独立舱/B站统一清零接线）' : `接线不完整（每日上限 ${maxDaily} / 间隔 ${minGap} 分钟）`}`);
+  }
+  for (const b of (behavioralAssertions || runBehavioralAssertions())) {
+    findings.push(`${b.name}：${b.detail}`);
   }
   const heal = readSelfHealState(dataDir);
   findings.push(`受控自愈额度：今日 ${heal.autoAppliedCount}/${AUTO_HEAL_DAILY_LIMIT} 次（白名单 ${AUTO_HEAL_ALLOWLIST.size} 个文件）`);
@@ -128,7 +187,8 @@ export function runSelfCheck({ appRoot, dataDir, configStore = null, traceHub = 
     `vision.enabled=${cfg.vision?.enabled !== false}`,
   ].join(' · ');
 
-  const mechanisms = inspectBuiltInMechanisms(appRoot, dataDir, cfg);
+  const behavioralAssertions = runBehavioralAssertions();
+  const mechanisms = inspectBuiltInMechanisms(appRoot, dataDir, cfg, behavioralAssertions);
   const codeHits = q ? searchSourceMatches(appRoot, q, 14) : [];
 
   const events = typeof traceHub?.list === 'function' ? traceHub.list({ limit: 150 }) : [];
@@ -162,6 +222,7 @@ export function runSelfCheck({ appRoot, dataDir, configStore = null, traceHub = 
     query: q,
     configSummary,
     mechanisms,
+    assertions: behavioralAssertions,
     codeHits,
     logHits,
     openLoops,

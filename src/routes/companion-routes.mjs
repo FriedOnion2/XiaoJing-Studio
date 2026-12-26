@@ -1,8 +1,9 @@
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
-  stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, traceHub,
+  stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
+  const sessionBootMs = Date.now();
   return [
     ['GET /api/stickers', async (_req, res) => {
       sendJson(res, 200, { ok: true, items: stickerStore.listStickers() });
@@ -87,6 +88,49 @@ export function createCompanionRoutes({
       if (!watchTogether) throw new Error('陪伴模式模块未初始化');
       const result = await watchTogether.peekOnce();
       sendJson(res, 200, { ok: Boolean(result?.ok), result, status: watchTogether.getStatus() });
+    }],
+    ['GET /api/voice/duplex/status', async (_req, res) => {
+      sendJson(res, 200, { ok: true, status: duplexVoice ? duplexVoice.getStatus() : { active: false } });
+    }],
+    ['POST /api/voice/duplex/start', async (req, res) => {
+      if (!duplexVoice) throw new Error('全双工语音模块未初始化');
+      const body = await readJsonBody(req);
+      sendJson(res, 200, { ok: true, status: duplexVoice.startSession(body || {}) });
+    }],
+    ['POST /api/voice/duplex/barge-in', async (req, res) => {
+      if (!duplexVoice) throw new Error('全双工语音模块未初始化');
+      const body = await readJsonBody(req);
+      sendJson(res, 200, duplexVoice.bargeIn(body || {}));
+    }],
+    ['POST /api/voice/duplex/backchannel', async (req, res) => {
+      if (!duplexVoice) throw new Error('全双工语音模块未初始化');
+      const body = await readJsonBody(req);
+      sendJson(res, 200, duplexVoice.pickBackchannel(body?.text || ''));
+    }],
+    ['POST /api/voice/duplex/ingest', async (req, res) => {
+      if (!duplexVoice) throw new Error('全双工语音模块未初始化');
+      const body = await readJsonBody(req);
+      sendJson(res, 200, duplexVoice.ingestTurnAsync(body || {}));
+    }],
+    ['POST /api/voice/duplex/end', async (_req, res) => {
+      if (!duplexVoice) throw new Error('全双工语音模块未初始化');
+      sendJson(res, 200, duplexVoice.endSession());
+    }],
+    ['GET /api/companion/context-pulse', async (_req, res) => {
+      const uptimeMin = Math.floor((Date.now() - sessionBootMs) / 60_000);
+      const agent = agentWatcher?.getStatus?.() || { active: false };
+      const st = personaAutonomy?.getState?.() || {};
+      const breakHint = uptimeMin >= 55 && (uptimeMin % 55) < 5 ? '已经连续对着屏幕快一小时啦，站起来喝口水活动下脖子~' : '';
+      sendJson(res, 200, {
+        ok: true,
+        uptimeMin,
+        mood: st.mood || '轻松',
+        energy: st.energy ?? 0.78,
+        agentActive: Boolean(agent?.active || agent?.agents?.length),
+        agentSummary: agent?.summary || '',
+        duplexActive: Boolean(duplexVoice?.getStatus?.()?.active),
+        breakHint,
+      });
     }],
   ];
 }

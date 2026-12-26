@@ -1,9 +1,16 @@
 import { importMemoriesIncremental } from '../memory-import.mjs';
+import { createDreamDiary, executeTargetedForget } from '../dream-and-forget.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createMemoryRoutes({
-  configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle,
+  configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle, personaAutonomy = null,
 }) {
+  const dreamDiary = createDreamDiary({
+    dataDir: configStore.dataDir,
+    memoryEngine,
+    personaAutonomy,
+    traceHub,
+  });
   return [
     ['GET /api/memory/list', async (_req, res, urlObj) => {
       const status = urlObj.searchParams.get('status') || 'active';
@@ -119,6 +126,27 @@ export function createMemoryRoutes({
         archiveLimit: Number(body.archiveLimit) || 30,
       });
       sendJson(res, 200, { ok: true, result, stats: memoryEngine.stats() });
+    }],
+    ['GET /api/memory/dream-diary', async (_req, res, urlObj) => {
+      const limit = Number(urlObj.searchParams.get('limit') || 14);
+      sendJson(res, 200, { ok: true, items: dreamDiary.list(limit) });
+    }],
+    ['POST /api/memory/dream-diary/run', async (req, res) => {
+      const body = await readJsonBody(req);
+      const entry = dreamDiary.consolidateNightly({ days: Number(body.days) || 7 });
+      sendJson(res, 200, { ok: true, entry, items: dreamDiary.list(10) });
+    }],
+    ['POST /api/memory/forget-topic', async (req, res) => {
+      const body = await readJsonBody(req);
+      const cfg = configStore.load();
+      const result = executeTargetedForget({
+        topic: body.topic || body.query || '',
+        dataDir: configStore.dataDir,
+        memoryEngine,
+        ownerQQ: cfg.qq?.ownerQQ || '',
+        traceHub,
+      });
+      sendJson(res, result.ok ? 200 : 400, { ...result, stats: memoryEngine.stats() });
     }],
   ];
 }

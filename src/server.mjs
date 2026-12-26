@@ -44,6 +44,7 @@ import { createSystemAudioService } from './system-audio.mjs';
 import { createVideoWatchService } from './video-watch.mjs';
 import { createPersonaAutonomy } from './persona-autonomy.mjs';
 import { createAgentWatcher } from './agent-watcher.mjs';
+import { createDuplexVoiceManager } from './duplex-voice.mjs';
 import { exportCharacterPack, importCharacterPack } from './character-pack.mjs';
 import { probeLocalEmbeddingOnFirstBoot } from './onboarding.mjs';
 import { sendJson, readJsonBody } from './routes/http.mjs';
@@ -217,6 +218,7 @@ export function createXiaoJingApp({
   let autonomousLoop = null;
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
+  const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
@@ -261,7 +263,7 @@ export function createXiaoJingApp({
       autonomousLoop, dataDir, uiDir: UI_DIR,
     }),
     ...createMemoryRoutes({
-      configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle,
+      configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle, personaAutonomy,
     }),
     ...createCapabilityRoutes({
       configStore, traceHub, memoryEngine, llmEngine, visionEngine, mcpClient,
@@ -280,7 +282,7 @@ export function createXiaoJingApp({
       selfSkills, selfEvolution,
     }),
     ...createCompanionRoutes({
-      stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, traceHub,
+      stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, duplexVoice, agentWatcher, personaAutonomy, traceHub,
     }),
   ]);
 

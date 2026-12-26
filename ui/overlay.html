@@ -142,6 +142,8 @@
           <option value="">全部声音</option>
         </select>
         <label class="chk" title="小鲸搭话时自动朗读出来"><input type="checkbox" id="chkSpeak" />播报</label>
+        <button id="btnDuplex" type="button" title="开启全双工语音会话与情感双脑记账">🎙全双工</button>
+        <button id="btnBargeIn" type="button" hidden title="立刻打断小鲸当前播报（Barge-In）">✋打断</button>
       </div>
     </div>
     <div class="subbar" id="subbar">按 Alt+X 随时切换鼠标穿透 · 多帧连环画 + 本地耳麦同步已就绪</div>
@@ -162,6 +164,10 @@
       const $ = (id) => document.getElementById(id);
       const feed = $('feed');
       let watchActive = false;
+      let duplexActive = false;
+      let duplexSessionId = '';
+      let duplexEpoch = 0;
+      let lastBreakHintAt = 0;
       const agentFinishedSeen = new Set();
       let agentPrimed = false;
 
@@ -373,7 +379,18 @@
                 try {
                   const p = JSON.parse(line.slice(5).trim());
                   if (ev === 'delta' && p.delta) { full += p.delta; bodyEl.textContent = full; feed.scrollTop = feed.scrollHeight; }
-                  else if (ev === 'done') { void refreshPersona(); bodyEl.textContent = p.text != null ? p.text : (full || '(空)'); feed.scrollTop = feed.scrollHeight; }
+                  else if (ev === 'done') {
+                    void refreshPersona();
+                    const finalReply = p.text != null ? p.text : (full || '(空)');
+                    bodyEl.textContent = finalReply;
+                    feed.scrollTop = feed.scrollHeight;
+                    if (duplexActive) {
+                      void api('/api/voice/duplex/ingest', {
+                        method: 'POST',
+                        body: { sessionId: duplexSessionId, epoch: duplexEpoch, userText: text, assistantText: finalReply },
+                      }).catch(() => {});
+                    }
+                  }
                   else if (ev === 'error') { bodyEl.textContent = `出错：${p.message || '未知'}`; }
                 } catch {}
               }
@@ -400,10 +417,56 @@
           }
         } catch {}
       };
+      $('btnDuplex')?.addEventListener('click', async () => {
+        try {
+          if (!duplexActive) {
+            const d = await api('/api/voice/duplex/start', { method: 'POST', body: { mode: 'duplex' } });
+            duplexActive = Boolean(d?.status?.active);
+            duplexSessionId = String(d?.status?.id || '');
+            duplexEpoch = Number(d?.status?.speakingEpoch || 1);
+            $('btnDuplex').classList.toggle('on', duplexActive);
+            $('btnBargeIn').hidden = !duplexActive;
+            if (duplexActive) $('subbar').textContent = '🎙 全双工语音 + VoiceMem 双脑已开启 · 随时可点「✋打断」插话';
+          } else {
+            await api('/api/voice/duplex/end', { method: 'POST', body: {} });
+            duplexActive = false;
+            duplexSessionId = '';
+            duplexEpoch = 0;
+            $('btnDuplex').classList.remove('on');
+            $('btnBargeIn').hidden = true;
+            $('subbar').textContent = '已结束全双工会话';
+          }
+        } catch (err) { pushMsg('assistant', `全双工切换失败：${err.message}`, '系统'); }
+      });
+
+      $('btnBargeIn')?.addEventListener('click', async () => {
+        const audio = $('petVoice');
+        if (audio) { try { audio.pause(); audio.currentTime = 0; } catch {} }
+        if (window.speechSynthesis) { try { window.speechSynthesis.cancel(); } catch {} }
+        try {
+          const d = await api('/api/voice/duplex/barge-in', { method: 'POST', body: { sessionId: duplexSessionId, reason: 'overlay_button' } });
+          if (d?.ok) {
+            duplexEpoch = Number(d.speakingEpoch || duplexEpoch + 1);
+            $('subbar').textContent = `✋ 已打断（epoch ${duplexEpoch}），请直接说话/输入`;
+          }
+        } catch {}
+      });
+
+      async function syncContextPulse() {
+        try {
+          const d = await api('/api/companion/context-pulse');
+          if (d?.breakHint && (Date.now() - lastBreakHintAt) > 50 * 60_000) {
+            lastBreakHintAt = Date.now();
+            pushMsg('watch', d.breakHint, '小鲸 · 贴心提醒');
+          }
+        } catch {}
+      }
+
       void refreshWindows();
       void syncStatus();
       void syncAgentStatus();
       setInterval(() => { if (!document.hidden) void syncAgentStatus(); }, 20000);
+      setInterval(() => { if (!document.hidden) void syncContextPulse(); }, 60000);
       document.addEventListener('visibilitychange', () => { if (!document.hidden) void syncAgentStatus(); });
     })();
   </script>

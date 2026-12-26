@@ -11,6 +11,7 @@ import { registerVideoWatchAndMemoryV2Tests } from './suites/video-watch-and-mem
 import { registerBiliStyleGuardTests } from './suites/bili-style-guard.mjs';
 import { registerPersonaAutonomyTests } from './suites/persona-autonomy.mjs';
 import { registerCompanionV2FeatureTests } from './suites/companion-v2-features.mjs';
+import { registerV12FrontierTests } from './suites/v12-frontier-features.mjs';
 
 const results = [];
 const failed = [];
@@ -32,6 +33,7 @@ try {
   await registerBiliStyleGuardTests(test);
   await registerPersonaAutonomyTests(test);
   await registerCompanionV2FeatureTests(test);
+  await registerV12FrontierTests(test);
 } finally {
   cleanupTempDirs();
 }
