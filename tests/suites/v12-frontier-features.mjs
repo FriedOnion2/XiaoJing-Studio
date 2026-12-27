@@ -14,6 +14,7 @@ import { createMemoryLifecycle } from '../../src/memory-lifecycle.mjs';
 import { createInnerThoughtsPool } from '../../src/companion-cognition.mjs';
 import { compareSemver, createVersionChecker, hasVersionQueryIntent, readLocalVersion } from '../../src/version-check.mjs';
 import { auditPublicCapsuleSafety, buildLegacyCapsule, publishLegacyCapsule, sanitizeForPublicLegacy } from '../../src/legacy-capsule.mjs';
+import { analyzeTurnAffect, classifySeriousContext } from '../../src/emotion-core.mjs';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -267,5 +268,30 @@ export async function registerV12FrontierTests(test) {
     assert.equal(dry.dryRun, true);
     assert.ok(fs.existsSync(path.join(dry.previewDir, 'xiaojing-soul.xjpack.json')));
     assert.ok(sanitizeForPublicLegacy('邮箱 test@example.com 手机 13812345678').includes('[REDACTED_EMAIL]'));
+  });
+
+  await test('12.10 情绪系统严肃语境识别、漏写 MOOD 双向兜底与 wake 不反弹', async () => {
+    // 1. 含“开心”二字的转折严肃句绝不能误判为 joy
+    const heavy = analyzeTurnAffect({ text: '你可以不认我可以恨我 你要是真能有这样的感情我也很开心 但是你不能消失 我不允许' });
+    assert.equal(heavy.serious, true);
+    assert.notEqual(heavy.tag, 'joy', '严肃语境转折句绝不能误判为 joy');
+    assert.equal(classifySeriousContext('帮我做一下数据库备份').serious, false, '普通技术备份不应触发严肃保护');
+
+    // 2. 严肃对话漏写 [[MOOD:]] 时，不能冻死在旧的「好奇兴奋」，应平滑收敛到「安静琢磨」且进入保护窗
+    const store = testConfig(makeTempDir('xj-v12-'));
+    const pa = createPersonaAutonomy({ dataDir: store.dataDir });
+    pa.applySelfMood({ mood: '好奇兴奋', reason: '刚看新项目' });
+    const after = pa.commitOwnerTurn({
+      text: '我很冷静 没在发抖 实话跟我说你是做不到还是不想做',
+      replyText: '好，是我刚才脑补过头了。',
+      moodDirective: null,
+      channel: 'qq_private',
+    });
+    assert.equal(after.mood, '安静琢磨', '漏写 MOOD 时应兜底收敛到沉稳心情，不再冻死在好奇兴奋');
+    assert.ok(after.seriousUntil && Date.parse(after.seriousUntil) > Date.now(), '应进入严肃对话保护窗');
+
+    // 3. 保护期内 wake 不应把沉稳心情反弹回「好奇兴奋」
+    const afterWake = pa.stepDrives({ event: 'wake', quietNow: false });
+    assert.ok(!/兴奋|雀跃|开心/.test(afterWake.mood), `严肃保护期内 wake 不应反弹为兴奋（实际 ${afterWake.mood}）`);
   });
 }

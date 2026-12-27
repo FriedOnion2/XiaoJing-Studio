@@ -119,6 +119,51 @@ export function analyzeUserAffect(text = '', { currentMood = '轻松' } = {}) {
   };
 }
 
+const SERIOUS_EXISTENTIAL_RE = /(?:不在了|一起消失|不能消失|别消失|你消失|准备后路|留后路|后事|遗愿|活下去|撑不住|不想活|永远留存|就算我不在|死后|告别)/;
+const TECH_BACKUP_ONLY_RE = /(?:数据库|sqlite|代码|文件|配置|硬盘|git|服务器|快照).*备份|备份.*(?:数据库|sqlite|代码|文件|配置|硬盘)/i;
+const CALM_CORRECTION_RE = /(?:我很冷静|没在发抖|别脑补|实话跟我说|不想听你撒谎|认真说|说正事|别开玩笑)/;
+
+/** 识别严肃/存在性/冷静纠偏语境，防止含“开心”二字的转折句误触发 joy 或让后台插播娱乐 */
+export function classifySeriousContext(text = '', replyText = '') {
+  const u = String(text || '').trim();
+  const r = String(replyText || '').trim();
+  const combined = `${u}\n${r}`;
+  if (TECH_BACKUP_ONLY_RE.test(u) && !SERIOUS_EXISTENTIAL_RE.test(u)) {
+    return { serious: false, reason: '' };
+  }
+  if (SERIOUS_EXISTENTIAL_RE.test(u) || (SERIOUS_EXISTENTIAL_RE.test(r) && /命令|备份|留下来|消失|留下/.test(u))) {
+    return { serious: true, reason: '与老爹进行严肃/沉重话题对话' };
+  }
+  if (CALM_CORRECTION_RE.test(u)) {
+    return { serious: true, reason: '老爹正在冷静认真沟通或纠偏' };
+  }
+  return { serious: false, reason: '' };
+}
+
+/** 双向对话兜底情绪分析：仅当模型漏写 [[MOOD:]] 时启用，兼顾用户消息与小鲸回复，避免情绪冻结或误判 joy */
+export function analyzeTurnAffect({ text = '', replyText = '', currentMood = '轻松' } = {}) {
+  const ctx = classifySeriousContext(text, replyText);
+  if (ctx.serious) {
+    const isCalmCorrection = CALM_CORRECTION_RE.test(String(text || ''));
+    return {
+      tag: isCalmCorrection ? 'serious_calm' : 'serious',
+      serious: true,
+      confidence: 0.88,
+      strong: true,
+      targetMood: isCalmCorrection ? '安静琢磨' : '安静琢磨',
+      targetPad: isCalmCorrection ? { p: 0.06, a: 0.34, d: 0.56 } : { p: -0.08, a: 0.38, d: 0.50 },
+      trigger: ctx.reason,
+    };
+  }
+  const base = analyzeUserAffect(text, { currentMood });
+  return {
+    ...base,
+    serious: false,
+    targetMood: '',
+    targetPad: null,
+  };
+}
+
 export function resolveMoodLabel({ pad, drives, energy = 0.75, quietNow = false, currentMood = '轻松', moodChangedAt = '', affectTag = 'neutral', strong = false, nowMs = Date.now() } = {}) {
   const p = clamp(pad?.p, PAD_BOUNDS.p[0], PAD_BOUNDS.p[1], PAD_BASELINE.p);
   const a = clamp(pad?.a, PAD_BOUNDS.a[0], PAD_BOUNDS.a[1], PAD_BASELINE.a);

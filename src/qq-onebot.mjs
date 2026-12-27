@@ -372,6 +372,9 @@ export function createQqOneBotService({
 
       // 2.2 按严格范围召回记忆（群聊绝不跨入私聊/owner记忆；若有同作用域引用文本则并入查询）
       const isOwnerPrivate = !isGroup && qq.ownerQQ && senderId === String(qq.ownerQQ);
+      if (isOwnerPrivate && personaAutonomy?.markOwnerInbound) {
+        personaAutonomy.markOwnerInbound({ text: plainText, channel: 'qq_private' });
+      }
       const isOwnerInGroup = Boolean(isGroup && qq.ownerQQ && senderId === String(qq.ownerQQ));
       const senderNick = event.sender?.card || event.sender?.nickname || senderId;
       const viewer = isGroup
@@ -645,9 +648,18 @@ export function createQqOneBotService({
         for (const mm of parsedQqMemos.memos) {
           personaAutonomy.pinSelfMemo?.({ ...mm, source: 'qq_private' });
         }
-        personaAutonomy.observeOwnerMessage?.({ text: plainText, channel: 'qq_private', selfDriven: true });
-        if (parsedQqMood.moodDirective) {
-          personaAutonomy.applySelfMood?.({ ...parsedQqMood.moodDirective, source: 'qq_private' });
+        if (personaAutonomy.commitOwnerTurn) {
+          personaAutonomy.commitOwnerTurn({
+            text: plainText,
+            replyText: parsedQqMood.cleanedText,
+            moodDirective: parsedQqMood.moodDirective,
+            channel: 'qq_private',
+          });
+        } else {
+          personaAutonomy.observeOwnerMessage?.({ text: plainText, channel: 'qq_private', selfDriven: true });
+          if (parsedQqMood.moodDirective) {
+            personaAutonomy.applySelfMood?.({ ...parsedQqMood.moodDirective, source: 'qq_private' });
+          }
         }
       }
       const cleanedReply = normalizeHumanReply(

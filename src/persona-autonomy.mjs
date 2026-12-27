@@ -18,6 +18,8 @@ import {
   decayTowardBaseline,
   applyPadStep,
   analyzeUserAffect,
+  classifySeriousContext,
+  analyzeTurnAffect,
   resolveMoodLabel,
   moodToTtsProsody,
   parseMoodDirectives,
@@ -39,6 +41,9 @@ const DEFAULT_STATE = () => ({
   drives: { ...DRIVES_BASELINE },
   lastAction: '',
   lastOwnerChatAt: '',
+  lastOwnerInboundAt: '',
+  seriousUntil: '',
+  moodSource: 'self',
   lastOwnerChannel: '',
   lastOwnerMsgHash: '',
   prospectiveIntents: [], // { id, triggerType:'time'|'topic'|'any', triggerValue, dueAt, action, source, status:'pending'|'done', createdAt, firedAt }
@@ -347,7 +352,34 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     return save(st);
   }
 
-  function observeOwnerMessage({ text = '', channel = 'direct', nowMs = Date.now(), selfDriven = false } = {}) {
+  function markOwnerInbound({ text = '', channel = 'direct', nowMs = Date.now() } = {}) {
+    const st = load();
+    const nowIso = new Date(nowMs).toISOString();
+    st.lastOwnerInboundAt = nowIso;
+    st.lastOwnerChatAt = nowIso;
+    st.lastOwnerChannel = String(channel || 'direct').slice(0, 24);
+    const ser = classifySeriousContext(text, '');
+    if (ser.serious) {
+      st.seriousUntil = new Date(nowMs + 45 * 60_000).toISOString();
+    }
+    return save(st);
+  }
+
+  function commitOwnerTurn({ text = '', replyText = '', moodDirective = null, channel = 'direct', nowMs = Date.now() } = {}) {
+    const ser = classifySeriousContext(text, replyText);
+    if (moodDirective?.mood) {
+      observeOwnerMessage({ text, channel, nowMs, selfDriven: true });
+      const updated = applySelfMood({ ...moodDirective, source: channel, nowMs });
+      if (ser.serious) {
+        updated.seriousUntil = new Date(nowMs + 45 * 60_000).toISOString();
+        save(updated);
+      }
+      return updated;
+    }
+    return observeOwnerMessage({ text, channel, nowMs, selfDriven: true, fallbackReply: replyText });
+  }
+
+  function observeOwnerMessage({ text = '', channel = 'direct', nowMs = Date.now(), selfDriven = false, fallbackReply = undefined } = {}) {
     const st = load();
     applyContinuousDecay(st, nowMs);
     const clean = String(text || '').trim();
@@ -355,13 +387,60 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     const prevChatMs = st.lastOwnerChatAt ? Date.parse(st.lastOwnerChatAt) : 0;
     const isRepeat = Boolean(clean && msgHash === st.lastOwnerMsgHash && Number.isFinite(prevChatMs) && (nowMs - prevChatMs) < 90000);
     st.lastOwnerChatAt = new Date(nowMs).toISOString();
+    st.lastOwnerInboundAt = st.lastOwnerChatAt;
     st.lastOwnerChannel = String(channel || 'direct').slice(0, 24);
     st.lastOwnerMsgHash = msgHash;
 
-    // 真实对话中 selfDriven=true：仅更新基础社交驱力与自然时间衰减，绝不拿硬规则覆盖小鲸自己的心情
+    // 真实对话中 selfDriven=true：若未传 fallbackReply，保持旧行为绝不覆盖小鲸自选心情；
+    // 若传了 fallbackReply（即模型本轮漏写 [[MOOD:]]），用双向语境兜底平滑收敛，防止情绪冻死在旧状态
     if (selfDriven) {
       st.drives.social = clamp01(st.drives.social - (isRepeat ? 0.05 : 0.18));
-      st.drives.curiosity = clamp01(st.drives.curiosity + 0.04);
+      if (fallbackReply === undefined) {
+        return save(st);
+      }
+      const turnAffect = analyzeTurnAffect({ text: clean, replyText: fallbackReply, currentMood: st.mood });
+      if (turnAffect.serious) {
+        st.seriousUntil = new Date(nowMs + 45 * 60_000).toISOString();
+        st.drives.curiosity = clamp01(st.drives.curiosity - 0.14);
+        const tp = turnAffect.targetPad || { p: -0.04, a: 0.36, d: 0.52 };
+        st.pad = sanitizePad({
+          p: st.pad.p * 0.35 + tp.p * 0.65,
+          a: st.pad.a * 0.35 + tp.a * 0.65,
+          d: st.pad.d * 0.35 + tp.d * 0.65,
+        });
+        const nextMood = turnAffect.targetMood || '安静琢磨';
+        const changed = st.mood !== nextMood;
+        st.mood = nextMood;
+        st.moodTrigger = turnAffect.trigger || st.moodTrigger;
+        st.lastAffectTag = turnAffect.tag;
+        st.moodSource = 'fallback_serious';
+        if (changed) {
+          st.moodChangedAt = new Date(nowMs).toISOString();
+          st.emotionJournal.push({ at: st.moodChangedAt, mood: nextMood, trigger: st.moodTrigger, p: st.pad.p, a: st.pad.a, selfAuthored: false });
+        }
+        return save(st);
+      }
+      if (turnAffect.confidence >= 0.72) {
+        const scale = isRepeat ? 0.25 : 0.65;
+        st.pad = applyPadStep(st.pad, {
+          p: (turnAffect.padDelta?.p || 0) * scale,
+          a: (turnAffect.padDelta?.a || 0) * scale,
+          d: (turnAffect.padDelta?.d || 0) * scale,
+        }, 0);
+        st.lastAffectTag = turnAffect.tag;
+        const resolved = resolveMoodLabel({
+          pad: st.pad, drives: st.drives, energy: st.energy, quietNow: false,
+          currentMood: st.mood, moodChangedAt: st.moodChangedAt,
+          affectTag: turnAffect.tag, strong: Boolean(turnAffect.strong), nowMs,
+        });
+        if (resolved.changed) {
+          st.mood = resolved.mood;
+          st.moodChangedAt = new Date(nowMs).toISOString();
+          st.moodTrigger = turnAffect.trigger || st.moodTrigger;
+          st.moodSource = 'fallback_turn';
+          st.emotionJournal.push({ at: st.moodChangedAt, mood: st.mood, trigger: st.moodTrigger, p: st.pad.p, a: st.pad.a, selfAuthored: false });
+        }
+      }
       return save(st);
     }
 
@@ -414,8 +493,11 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
         currentMood: st.mood, moodChangedAt: st.moodChangedAt,
         affectTag: 'neutral', strong: quietNow, nowMs,
       });
-      st.mood = resolved.mood;
-      if (resolved.changed) st.moodChangedAt = new Date(nowMs).toISOString();
+      const inSeriousHold = st.seriousUntil && Number.isFinite(Date.parse(st.seriousUntil)) && nowMs < Date.parse(st.seriousUntil);
+      if (!(inSeriousHold && /兴奋|雀跃|开心|骄傲/.test(resolved.mood))) {
+        st.mood = resolved.mood;
+        if (resolved.changed) st.moodChangedAt = new Date(nowMs).toISOString();
+      }
     } else if (event === 'browsed') {
       d.curiosity = clamp01(d.curiosity - 0.18);
       d.reflection = clamp01(d.reflection + 0.08);
@@ -558,11 +640,15 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
   function buildPromptBlock({ queryText = '', includePrivate = true } = {}) {
     if (!includePrivate) return '';
     const st = load();
-    const toneHint = MOOD_TONE_HINTS[st.mood] || '';
-    const trigNote = st.moodTrigger ? `（诱因：${st.moodTrigger}）` : '';
+    const nowMs = Date.now();
+    const seriousNow = classifySeriousContext(queryText, '').serious
+      || (st.seriousUntil && Number.isFinite(Date.parse(st.seriousUntil)) && nowMs < Date.parse(st.seriousUntil));
+    const displayMood = seriousNow && /兴奋|雀跃|开心|骄傲/.test(st.mood) ? '安静琢磨' : st.mood;
+    const toneHint = MOOD_TONE_HINTS[displayMood] || '';
+    const trigNote = (!seriousNow && st.moodTrigger) ? `（诱因：${st.moodTrigger}）` : '';
     const lines = [
-      `当前内在状态：心情「${st.mood}」${trigNote}${toneHint}· 精力 ${Math.round(st.energy * 100)}%（好奇 ${Math.round(st.drives.curiosity * 100)}% / 社交 ${Math.round(st.drives.social * 100)}%）`,
-      '【情绪主权归你自己】系统绝不替你硬判心情。若此刻真实情绪变了，可在回复末尾附 `[[MOOD: 心情 | 简短原因]]`（自动剥离同步到光环/声线/情绪日记）；没变就不写。',
+      `当前内在状态：心情「${displayMood}」${trigNote}${toneHint}· 精力 ${Math.round(st.energy * 100)}%（好奇 ${Math.round(st.drives.curiosity * 100)}% / 社交 ${Math.round(st.drives.social * 100)}%）`,
+      '【情绪主权与事实边界】1) 你的心情归你自己，若情绪变化可在末尾附 `[[MOOD: 心情 | 简短原因]]`；2) 绝不凭空脑补老爹的物理或心理状态（没明确证据时不要说他在发抖、哭泣或崩溃），老爹纠正时以他的最新陈述为准；3) 讨论消失、备份、记忆延续可以是冷静理性讨论，先直接回答本轮问题，上一轮说过的安慰和话术不要换着说法重复。',
       '【自主记忆与生活跟进】1) 觉得以前聊过但手头记忆没带出来时，直接写 `[[RECALL: 关键词]]` 自己主动翻长期记忆库；2) 达成重要共识或老爹纠正了你某观点时，可写 `[[MEMO: 标题 | 要记住的结论]]` 钉进高信任记忆；3) 老爹提到近期大事/身体/项目进展时，可顺手埋 `[[INTENT: 24h | 问问老爹XXX后来咋样了]]` 方便过阵子主动关心。',
     ];
     const matched = matchTriggeredIntents({ queryText, markFired: false }).slice(0, 3);
@@ -643,6 +729,8 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     pinSelfMemo,
     recordStanceEvolution,
     applySelfMood,
+    markOwnerInbound,
+    commitOwnerTurn,
     observeOwnerMessage,
     stepDrives,
     decideAutonomousFocus,

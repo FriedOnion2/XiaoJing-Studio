@@ -44,6 +44,7 @@ export function createDirectChatService({
 
   async function send({ body, images, userText, turnHistoryEpoch, openStream }) {
     try { onOwnerReply?.('direct'); } catch {}
+    try { personaAutonomy?.markOwnerInbound?.({ text: userText, channel: 'direct' }); } catch {}
     const cfg = configStore.load();
     const corrId = traceHub.newCorrelationId('direct');
     const forgetTarget = parseForgetDirective(userText);
@@ -268,9 +269,18 @@ export function createDirectChatService({
       for (const mm of parsedDirectMemos.memos) {
         personaAutonomy?.pinSelfMemo?.({ ...mm, source: 'direct_chat' });
       }
-      personaAutonomy?.observeOwnerMessage?.({ text: userText, channel: 'direct', selfDriven: true });
-      if (parsedDirectMood.moodDirective) {
-        personaAutonomy?.applySelfMood?.({ ...parsedDirectMood.moodDirective, source: 'direct_chat' });
+      if (personaAutonomy?.commitOwnerTurn) {
+        personaAutonomy.commitOwnerTurn({
+          text: userText,
+          replyText: parsedDirectMood.cleanedText,
+          moodDirective: parsedDirectMood.moodDirective,
+          channel: 'direct',
+        });
+      } else {
+        personaAutonomy?.observeOwnerMessage?.({ text: userText, channel: 'direct', selfDriven: true });
+        if (parsedDirectMood.moodDirective) {
+          personaAutonomy?.applySelfMood?.({ ...parsedDirectMood.moodDirective, source: 'direct_chat' });
+        }
       }
       const baseClean = normalizeHumanReply(parsedDirectMood.cleanedText) || parsedDirectMood.cleanedText;
       const cleanReply = imgFailNote

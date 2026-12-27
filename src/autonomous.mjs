@@ -785,7 +785,19 @@ export function createAutonomousLoop({
       const semanticDupHit = !forcePush && !newOwnerDmKeys.length
         ? recentTextsForDedup.some((prevTxt) => computeReplySimilarity(replyText, prevTxt) >= 0.42)
         : false;
-      if (!forcePush && todayPushes.length >= maxDaily) {
+      // 发送前实时二次检查：主人正在活跃私聊（5 分钟内刚发过消息）或处于严肃对话保护窗时，绝不贸然插播娱乐/闲逛外发
+      const livePersona = personaAutonomy?.load?.() || null;
+      const lastInboundMs = livePersona?.lastOwnerInboundAt ? Date.parse(livePersona.lastOwnerInboundAt) : 0;
+      const ownerActiveNow = !forcePush && !newOwnerDmKeys.length && Number.isFinite(lastInboundMs) && (Date.now() - lastInboundMs) < 5 * 60_000;
+      const seriousHoldUntilMs = livePersona?.seriousUntil ? Date.parse(livePersona.seriousUntil) : 0;
+      const inSeriousHoldNow = !forcePush && !newOwnerDmKeys.length && Number.isFinite(seriousHoldUntilMs) && Date.now() < seriousHoldUntilMs;
+      if (ownerActiveNow) {
+        pushSkipReason = '老爹正在活跃私聊中（5分钟保护窗，暂不插播自主外发）';
+        traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'filtered', summary: pushSkipReason });
+      } else if (inSeriousHoldNow) {
+        pushSkipReason = '当前处于严肃对话情绪保护窗内（暂不插播娱乐/闲逛外发）';
+        traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'filtered', summary: pushSkipReason });
+      } else if (!forcePush && todayPushes.length >= maxDaily) {
         pushSkipReason = `今日主动私信已达上限(${maxDaily})`;
       } else if (!forcePush && lastPushMs && (Date.now() - lastPushMs) < effectiveGapMs) {
         pushSkipReason = effStreak >= 2 ? `未回复退避中（连发${effStreak}条未回，间隔已放宽至${Math.round(effectiveGapMs / 60000)}分钟）` : '距上次主动私信间隔过短';
