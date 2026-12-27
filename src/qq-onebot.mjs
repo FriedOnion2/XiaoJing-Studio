@@ -31,6 +31,7 @@ import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from 
 import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 import { reconsiderMemoryContext } from './companion-cognition.mjs';
+import { createVersionChecker, hasVersionQueryIntent } from './version-check.mjs';
 
 function readOneBotAccountFiles(homeDir) {
   const candidates = [];
@@ -112,6 +113,7 @@ export function createQqOneBotService({
   let lastEventAt = null;
   let lastError = '';
   let snowlumaLaunchInFlight = null;
+  const versionChecker = createVersionChecker();
   const recentHistory = new Map(); // convKey -> [{role, content}]
   const recentImages = new Map(); // convKey -> { urls: string[], files?: string[], at: number }
   const recentVisionCache = new Map(); // convKey -> { key: string, description: string, model: string, at: number }
@@ -508,11 +510,18 @@ export function createQqOneBotService({
         ? `【系统已为你设定精准定时提醒：${createdReminder.text}（触发时间 ${createdReminder.dueAt}），请在回复里自然确认一句】`
         : '';
       const ownerTitle = cfg.persona?.ownerTitle || '老爹';
+      let versionCtx = '';
+      if (isOwnerPrivate && hasVersionQueryIntent(plainText)) {
+        const vInfo = await versionChecker.checkForUpdates({ force: /刷新|重查|最新/.test(plainText) }).catch(() => null);
+        if (vInfo) {
+          versionCtx = `【本机版本与 GitHub 更新实查（可信事实）】${vInfo.summary}${vInfo.releaseUrl ? ` · 发布页：${vInfo.releaseUrl}` : ''}`;
+        }
+      }
       const ownerInGroupCtx = isOwnerInGroup
         ? `【群内身份核验：当前在群里发言的人就是你的${ownerTitle}本人（群昵称「${senderNick}」），请自然认出并称呼${ownerTitle}，切勿当成陌生路人或拒认；注意当前仍是公开群聊，严禁透露私聊隐私、真名、QQ号或本机路径】`
         : '';
       const initialOnlineMerged = {
-        text: [ownerInGroupCtx, ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
+        text: [versionCtx, ownerInGroupCtx, ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
         info: online.info,
       };
 

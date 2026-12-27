@@ -13,6 +13,7 @@ import path from 'node:path';
 import { AUTO_HEAL_ALLOWLIST, AUTO_HEAL_DAILY_LIMIT, readSelfHealState } from './self-heal.mjs';
 import { reconsiderMemoryContext } from './companion-cognition.mjs';
 import { createPersonaAutonomy } from './persona-autonomy.mjs';
+import { readLocalVersion } from './version-check.mjs';
 
 const BLOCKED_NAME_RE = /secret|token|credential|password|cookie|\.env|\.bak$/i;
 
@@ -268,8 +269,9 @@ export function runSelfCheck({ appRoot, dataDir, configStore = null, traceHub = 
     .slice(0, 6)
     .map((x) => `- ${redactSecretLike(x.text || '').slice(0, 110)}`);
 
+  const appVersion = readLocalVersion(appRoot);
   const sections = [
-    `【本机只读自检报告${q ? ` · 目标：${q}` : ''}】`,
+    `【本机只读自检报告 · XiaoJing Studio v${appVersion}${q ? ` · 目标：${q}` : ''}】`,
     `运行配置（脱敏）：${configSummary}`,
     `核心机制核查：\n${mechanisms.map((m) => `- ${m}`).join('\n')}`,
   ];

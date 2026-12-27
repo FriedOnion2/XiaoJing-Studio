@@ -1162,6 +1162,21 @@
       if (btn?.dataset.tab) switchTab(btn.dataset.tab);
     });
     on('btnRefreshOverview', 'click', async () => { clearDirtyFormIds(); await loadOverview({ force: true }); showToast('全局状态已刷新'); });
+    async function checkAppVersion(force = false) {
+      const btn = $('btnVersionCheck');
+      if (!btn) return;
+      try {
+        const d = await api(`/api/version${force ? '?refresh=1' : ''}`);
+        btn.textContent = d.hasUpdate ? `v${d.currentVersion} → v${d.latestVersion}` : `v${d.currentVersion || '--'}`;
+        btn.className = `pill ${d.hasUpdate ? 'pill-warn' : 'pill-ok'}`;
+        btn.title = d.summary || '点击检查 GitHub 是否有新版本';
+        if (force) showToast(d.summary || `当前 v${d.currentVersion}`);
+      } catch (err) {
+        if (force) showToast(`检查更新失败：${err.message}`, true);
+      }
+    }
+    on('btnVersionCheck', 'click', () => { void checkAppVersion(true); });
+    void checkAppVersion(false);
     on('btnRestartBackend', 'click', async () => {
       if (window.chrome?.webview?.postMessage) {
         showToast('正在重启本地服务并重载窗口…');

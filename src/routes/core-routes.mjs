@@ -5,13 +5,15 @@ import { AGY_INSTALL_CMD, resolveAgyBinary } from '../agy-cli.mjs';
 import { probeTcpPort } from '../qq-onebot.mjs';
 import { getOnboardingStatus } from '../onboarding.mjs';
 import { clearStageAsset, importStageAsset, resolveStageState } from '../stage-assets.mjs';
+import { createVersionChecker } from '../version-check.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCoreRoutes({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, memoryVault, memoryLifecycle,
   webExplorer, biliExplorer, ttsClient, exploreCache, interestLoop, mcpClient, qqService,
-  autonomousLoop, dataDir, uiDir,
+  autonomousLoop, dataDir, uiDir, versionChecker = null,
 }) {
+  const verChecker = versionChecker || createVersionChecker();
   let probeCache = { at: 0, data: null, pending: null };
 
   async function getCachedRuntimeProbes() {
@@ -239,6 +241,11 @@ export function createCoreRoutes({
       const channel = urlObj.searchParams.get('channel') || '';
       const stage = urlObj.searchParams.get('stage') || '';
       sendJson(res, 200, { ok: true, stats: traceHub.stats(), events: traceHub.list({ channel, stage }) });
+    }],
+    ['GET /api/version', async (_req, res, urlObj) => {
+      const force = urlObj.searchParams.get('refresh') === '1' || urlObj.searchParams.get('force') === '1';
+      const info = await verChecker.checkForUpdates({ force });
+      sendJson(res, 200, info);
     }],
   ];
 }

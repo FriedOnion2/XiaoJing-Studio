@@ -11,6 +11,7 @@ import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from 
 import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { reconsiderMemoryContext } from './companion-cognition.mjs';
 import { parseForgetDirective, executeTargetedForget } from './dream-and-forget.mjs';
+import { createVersionChecker, hasVersionQueryIntent } from './version-check.mjs';
 
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
@@ -18,6 +19,7 @@ export function createDirectChatService({
   egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, personaAutonomy = null, onOwnerReply = null, dataDir,
 }) {
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
+  const versionChecker = createVersionChecker();
   let directHistoryEpoch = 0;
   let lastDirectImages = { urls: [], at: 0 };
 
@@ -73,6 +75,13 @@ export function createDirectChatService({
       maxChars: cfg.memory?.maxCharsPrivate ?? 2200,
       limit: cfg.memory?.recallLimit ?? 8,
     });
+    if (hasVersionQueryIntent(userText)) {
+      const vInfo = await versionChecker.checkForUpdates({ force: /刷新|重查|最新/.test(userText) }).catch(() => null);
+      if (vInfo) {
+        const verCtx = `【本机版本与 GitHub 更新实查（可信事实）】${vInfo.summary}${vInfo.releaseUrl ? ` · 发布页：${vInfo.releaseUrl}` : ''}`;
+        recalled.text = `${verCtx}\n${recalled.text || ''}`.trim();
+      }
+    }
     let directImageContext = '';
     let directSourceContext = '';
     let visionInfo = null;

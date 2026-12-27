@@ -11,6 +11,7 @@ import { createDuplexVoiceManager } from '../../src/duplex-voice.mjs';
 import { runSelfCheck } from '../../src/self-check.mjs';
 import { createGroupAmbientStore } from '../../src/group-ambient.mjs';
 import { createMemoryLifecycle } from '../../src/memory-lifecycle.mjs';
+import { compareSemver, createVersionChecker, hasVersionQueryIntent, readLocalVersion } from '../../src/version-check.mjs';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -162,5 +163,44 @@ export async function registerV12FrontierTests(test) {
     assert.ok(recalled.text.includes('群友「仰泳的鱼」') && recalled.items.length >= 1, '按 member 标签应能召回对应群友长期记忆');
     const stored = mem.listItems({ viewer: { includeGlobal: false, groupId: '856688211' }, status: 'active', limit: 10 });
     assert.ok(stored.some((it) => it.payload?.tags?.includes('member:10001') && it.payload?.text?.includes('群友「仰泳的鱼」')));
+  });
+
+  await test('12.7 版本号读取、语义比较与 GitHub Release 更新检测', async () => {
+    assert.equal(compareSemver('1.2.1', '1.2.0'), 1);
+    assert.equal(compareSemver('v1.2.0', '1.2.0'), 0);
+    assert.equal(compareSemver('1.1.9', '1.2.0'), -1);
+    assert.equal(hasVersionQueryIntent('你现在是什么版本，GitHub上有新版吗？'), true);
+    assert.equal(hasVersionQueryIntent('今天晚饭吃啥'), false);
+
+    const localVer = readLocalVersion(APP_ROOT);
+    assert.match(localVer, /^\d+\.\d+\.\d+/);
+
+    let hits = 0;
+    const mockFetch = async () => {
+      hits += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          tag_name: 'v9.9.9',
+          name: 'XiaoJing Studio v9.9.9',
+          html_url: 'https://github.com/FriedOnion2/XiaoJing-Studio/releases/tag/v9.9.9',
+          published_at: '2026-12-27T12:00:00Z',
+          assets: [{ name: 'XiaoJingStudio-win-x64.zip', browser_download_url: 'https://example.com/xj.zip' }],
+        }),
+      };
+    };
+    const checker = createVersionChecker({ appRoot: APP_ROOT, fetchImpl: mockFetch });
+    const first = await checker.checkForUpdates();
+    assert.equal(first.ok, true);
+    assert.equal(first.hasUpdate, true);
+    assert.equal(first.latestVersion, '9.9.9');
+    const second = await checker.checkForUpdates();
+    assert.equal(second.cached, true);
+    assert.equal(hits, 1, '缓存期内不应重复请求 GitHub API');
+
+    const failChecker = createVersionChecker({ appRoot: APP_ROOT, fetchImpl: async () => { throw new Error('offline'); } });
+    const offline = await failChecker.checkForUpdates();
+    assert.equal(offline.ok, false);
+    assert.equal(offline.currentVersion, localVer);
   });
 }
