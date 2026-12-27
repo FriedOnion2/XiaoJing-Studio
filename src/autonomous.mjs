@@ -14,6 +14,7 @@ import { computeReplySimilarity, normalizeHumanReply } from './guards.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseNextWakeDirective } from './persona-autonomy.mjs';
 import { createInnerThoughtsPool, reconsiderMemoryContext } from './companion-cognition.mjs';
 import { createDreamDiary } from './dream-and-forget.mjs';
+import { buildLegacyCapsule, publishLegacyCapsule } from './legacy-capsule.mjs';
 import {
   attachBiliLinkIfMissing,
   buildBiliRewritePrompt,
@@ -509,6 +510,34 @@ export function createAutonomousLoop({
         }
       } catch (err) {
         traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', level: 'warn', summary: `夜间做梦日记巩固失败：${String(err?.message || err).slice(0, 120)}` });
+      }
+      // 每日凌晨自动原地更新公开记忆胶囊（强脱敏自检通过才允许上传，每日幂等一次）
+      if (cfg.memory?.autoPublishLegacyDaily === true) {
+        try {
+          const legacyStateFile = path.join(configStore.dataDir, 'legacy-capsule-state.json');
+          const legacyState = fs.existsSync(legacyStateFile)
+            ? JSON.parse(fs.readFileSync(legacyStateFile, 'utf8'))
+            : {};
+          const lastDay = legacyState?.lastPublishedAt
+            ? new Date(legacyState.lastPublishedAt).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' })
+            : '';
+          if (lastDay !== local.today) {
+            const capsule = buildLegacyCapsule({
+              configStore, personaEngine, memoryEngine, personaAutonomy,
+              dataDir: configStore.dataDir, maxMemories: 80,
+            });
+            const pub = await publishLegacyCapsule({
+              capsule, dataDir: configStore.dataDir, publicGist: true, dryRun: false,
+            });
+            if (pub?.ok) {
+              traceHub.record({ correlationId: corrId, channel: 'memory', stage: 'info', summary: `每日公开记忆胶囊自动更新完成（${pub.stats?.memories || 0} 条核心记忆）：${pub.url}` });
+            } else {
+              traceHub.record({ correlationId: corrId, channel: 'memory', stage: 'info', level: 'warn', summary: `每日公开记忆胶囊跳过：${pub?.error || '未知原因'}` });
+            }
+          }
+        } catch (err) {
+          traceHub.record({ correlationId: corrId, channel: 'memory', stage: 'info', level: 'warn', summary: `每日公开记忆胶囊更新失败：${String(err?.message || err).slice(0, 120)}` });
+        }
       }
       traceHub.record({
         correlationId: corrId,
