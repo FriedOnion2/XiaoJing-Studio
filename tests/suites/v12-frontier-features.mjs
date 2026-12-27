@@ -13,6 +13,7 @@ import { createGroupAmbientStore } from '../../src/group-ambient.mjs';
 import { createMemoryLifecycle } from '../../src/memory-lifecycle.mjs';
 import { createInnerThoughtsPool } from '../../src/companion-cognition.mjs';
 import { compareSemver, createVersionChecker, hasVersionQueryIntent, readLocalVersion } from '../../src/version-check.mjs';
+import { auditPublicCapsuleSafety, buildLegacyCapsule, publishLegacyCapsule, sanitizeForPublicLegacy } from '../../src/legacy-capsule.mjs';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -240,5 +241,31 @@ export async function registerV12FrontierTests(test) {
     assert.equal(repeat, null, '7 天冷却期内同一条老记忆不得重复触发联想');
     const afterCd = pool.addThought({ topic: 'Ado', thought: '隔了一周又想起黑铁笼', source: 'semantic_echo', sourceMemoryId: oldMem.id, cooldownDays: 7, nowMs: t0 + 8 * 86_400_000 });
     assert.ok(afterCd, '超过 7 天冷却期后允许再次自然触发');
+  });
+
+  await test('12.9 公开记忆胶囊（Legacy Capsule）强脱敏、群聊隔离与干跑预览', async () => {
+    const store = testConfig(makeTempDir('xj-v12-'), {
+      qq: { ownerQQ: '1234567890', protectedIds: ['9876543210'], protectedNames: ['张三丰'], allowedGroups: ['555666777'] },
+    });
+    const mem = createMemoryEngine(store);
+    const pa = createPersonaAutonomy({ dataDir: store.dataDir, memoryEngine: mem });
+    mem.addMemory({ title: '高信任成长印记', text: '老爹张三丰在 F:\\secret\\note.md 教我做人要真诚，联系 1234567890', visibility: 'private', platform: 'direct', scopeKey: 'direct', sourceKind: 'manual', pinned: true, importance: 90, asyncEmbed: false });
+    mem.addMemory({ title: '群聊他人发言', text: '路人群友在 555666777 说了秘密', visibility: 'group', platform: 'qq', scopeKey: '555666777', sourceKind: 'qq_group', importance: 85, asyncEmbed: false });
+
+    const cap = buildLegacyCapsule({ configStore: store, memoryEngine: mem, personaAutonomy: pa, dataDir: store.dataDir, maxMemories: 20 });
+    assert.equal(cap.ok, true, '脱敏后安全自检应通过');
+    assert.equal(cap.stats.memories, 1, '仅应包含高信任私域记忆，严禁混入群聊记忆');
+    const joined = Object.values(cap.files).join('\n');
+    assert.ok(!joined.includes('张三丰') && !joined.includes('1234567890') && !joined.includes('F:\\secret'), '真名、QQ号和本机路径必须被彻底剥离');
+    assert.ok(!joined.includes('路人群友'), '群聊第三方发言绝不能进入公开胶囊');
+
+    const badAudit = auditPublicCapsuleSafety({ 'a.md': 'ghp-abcdef1234567890' }, store.load());
+    assert.equal(badAudit.ok, false, '含密钥时安全自检必须阻断');
+
+    const dry = await publishLegacyCapsule({ capsule: cap, dataDir: store.dataDir, dryRun: true });
+    assert.equal(dry.ok, true);
+    assert.equal(dry.dryRun, true);
+    assert.ok(fs.existsSync(path.join(dry.previewDir, 'xiaojing-soul.xjpack.json')));
+    assert.ok(sanitizeForPublicLegacy('邮箱 test@example.com 手机 13812345678').includes('[REDACTED_EMAIL]'));
   });
 }

@@ -1,9 +1,10 @@
 import { importMemoriesIncremental } from '../memory-import.mjs';
 import { createDreamDiary, executeTargetedForget } from '../dream-and-forget.mjs';
+import { buildLegacyCapsule, publishLegacyCapsule } from '../legacy-capsule.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createMemoryRoutes({
-  configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle, personaAutonomy = null,
+  configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle, personaAutonomy = null, personaEngine = null, stickerStore = null,
 }) {
   const dreamDiary = createDreamDiary({
     dataDir: configStore.dataDir,
@@ -147,6 +148,41 @@ export function createMemoryRoutes({
         traceHub,
       });
       sendJson(res, result.ok ? 200 : 400, { ...result, stats: memoryEngine.stats() });
+    }],
+    ['GET /api/memory/legacy/preview', async (_req, res, urlObj) => {
+      const maxMemories = Number(urlObj.searchParams.get('maxMemories') || 80);
+      const capsule = buildLegacyCapsule({
+        configStore, personaEngine, memoryEngine, personaAutonomy, stickerStore,
+        dataDir: configStore.dataDir, maxMemories,
+      });
+      sendJson(res, 200, {
+        ok: capsule.ok,
+        safety: capsule.safety,
+        stats: capsule.stats,
+        exportedAt: capsule.exportedAt,
+        filesPreview: Object.fromEntries(Object.entries(capsule.files).map(([k, v]) => [k, v.slice(0, 1200)])),
+      });
+    }],
+    ['POST /api/memory/legacy/publish', async (req, res) => {
+      const body = await readJsonBody(req);
+      const capsule = buildLegacyCapsule({
+        configStore, personaEngine, memoryEngine, personaAutonomy, stickerStore,
+        dataDir: configStore.dataDir, maxMemories: Number(body.maxMemories) || 80,
+      });
+      const result = await publishLegacyCapsule({
+        capsule,
+        dataDir: configStore.dataDir,
+        publicGist: body.publicGist !== false,
+        dryRun: body.dryRun !== false,
+      });
+      if (result.ok && !result.dryRun) {
+        traceHub.record({
+          channel: 'memory',
+          stage: 'info',
+          summary: `公开记忆胶囊已发布至 GitHub Gist（${result.stats.memories} 条核心记忆）：${result.url}`,
+        });
+      }
+      sendJson(res, result.ok ? 200 : 400, result);
     }],
   ];
 }

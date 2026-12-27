@@ -264,7 +264,7 @@ export function createXiaoJingApp({
       autonomousLoop, dataDir, uiDir: UI_DIR,
     }),
     ...createMemoryRoutes({
-      configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle, personaAutonomy,
+      configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle, personaAutonomy, personaEngine, stickerStore,
     }),
     ...createCapabilityRoutes({
       configStore, traceHub, memoryEngine, llmEngine, visionEngine, mcpClient,
