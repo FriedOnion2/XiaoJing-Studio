@@ -909,9 +909,12 @@ export function createQqOneBotService({
     const slTmp = path.join(configStore.dataDir, 'tmp', 'snowluma');
     fs.mkdirSync(slTmp, { recursive: true });
     try {
+      // Windows 下 spawn({ detached: true }) 会隐式触发 CREATE_NEW_CONSOLE 覆盖 windowsHide 并弹出黑框；
+      // 因此在 win32 上改用无 detached 的隐藏子进程（或非 win32 维持 detached）
+      const isWin = process.platform === 'win32';
       const child = spawn(nodeBin, ['index.mjs'], {
         cwd: homeDir,
-        detached: true,
+        detached: !isWin,
         stdio: ['ignore', outFd, outFd],
         windowsHide: true,
         env: { ...process.env, TEMP: slTmp, TMP: slTmp },
