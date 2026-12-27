@@ -791,7 +791,14 @@ export function createAutonomousLoop({
     if (browseResult?.ok) personaAutonomy?.stepDrives?.({ event: 'browsed' });
     if (biliDmPushed || qqPushed) {
       personaAutonomy?.stepDrives?.({ event: 'pushed' });
-      personaAutonomy?.matchTriggeredIntents?.({ queryText: replyText, markFired: true });
+      const firedIds = (autonomyDecision?.focus === 'prospective_followup' && autonomyDecision?.dueIntents?.[0]?.id)
+        ? [autonomyDecision.dueIntents[0].id]
+        : [];
+      if (firedIds.length && personaAutonomy?.markIntentFired) {
+        personaAutonomy.markIntentFired(firedIds);
+      } else {
+        personaAutonomy?.matchTriggeredIntents?.({ queryText: replyText, markFired: true });
+      }
     }
     const entry = {
       id: corrId,

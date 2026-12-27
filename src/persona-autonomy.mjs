@@ -419,10 +419,52 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     return save(st);
   }
 
+  function markIntentFired(ids = [], nowMs = Date.now()) {
+    const idSet = new Set((Array.isArray(ids) ? ids : [ids]).map((x) => String(x || '').trim()).filter(Boolean));
+    if (!idSet.size) return 0;
+    const st = load();
+    let changed = 0;
+    for (const it of st.prospectiveIntents) {
+      if (it.status === 'pending' && idSet.has(it.id)) {
+        it.status = 'done';
+        it.firedAt = new Date(nowMs).toISOString();
+        changed += 1;
+      }
+    }
+    if (changed > 0) save(st);
+    return changed;
+  }
+
+  /**
+   * 允许小鲸在自主唤醒时主动提起沉淀过的 topic 前瞻意图（不再只能干等老爹先提关键词）。
+   * 条件：距离上次聊天超过 minIdleHours（或社交驱力 >= 0.60），且意图已沉淀超过 minAgeHours、通过时机门控。
+   */
+  function pickProactiveTopicIntent(st, { nowMs = Date.now(), minIdleHours = 2, minAgeHours = 2, ownerBusy = false } = {}) {
+    const lastChatMs = st.lastOwnerChatAt ? Date.parse(st.lastOwnerChatAt) : 0;
+    const idleHours = Number.isFinite(lastChatMs) && lastChatMs > 0 ? (nowMs - lastChatMs) / 3_600_000 : 99;
+    const canProactivelyBringUp = idleHours >= minIdleHours || (st.drives?.social ?? 0) >= 0.6;
+    if (!canProactivelyBringUp) return null;
+    const candidates = (st.prospectiveIntents || [])
+      .filter((it) => it.status === 'pending' && it.triggerType === 'topic')
+      .filter((it) => {
+        const createdMs = Date.parse(it.createdAt || '');
+        if (Number.isFinite(createdMs) && (nowMs - createdMs) < minAgeHours * 3_600_000) return false;
+        const timing = evaluateProspectiveTiming(it, { queryText: '', channel: 'autonomous', mood: st.mood, ownerBusy, nowMs });
+        return timing.ready;
+      })
+      .sort((a, b) => (Date.parse(a.createdAt || 0) || 0) - (Date.parse(b.createdAt || 0) || 0));
+    return candidates[0] ? { ...candidates[0], proactiveTopic: true } : null;
+  }
+
   /** 由内在驱力 + 前瞻意图 + 疑点待办自主仲裁本轮唤醒的优先意图（拒绝机械打卡，上网分两拨） */
-  function decideAutonomousFocus({ quietNow = false, nowMs = Date.now(), openLoopsCount = 0, innerThoughtMotivation = 0 } = {}) {
+  function decideAutonomousFocus({ quietNow = false, nowMs = Date.now(), openLoopsCount = 0, innerThoughtMotivation = 0, ownerBusy = false } = {}) {
     const st = stepDrives({ event: 'wake', quietNow, nowMs });
-    const dueIntents = matchTriggeredIntents({ queryText: '', nowMs, markFired: false }).filter((x) => x.triggerType === 'time' || x.triggerType === 'any');
+    const dueIntents = matchTriggeredIntents({ queryText: '', channel: 'autonomous', ownerBusy, nowMs, markFired: false })
+      .filter((x) => x.triggerType === 'time' || x.triggerType === 'any');
+    if (!quietNow && dueIntents.length === 0) {
+      const proactiveTopic = pickProactiveTopicIntent(st, { nowMs, ownerBusy });
+      if (proactiveTopic) dueIntents.push(proactiveTopic);
+    }
     let focus = 'explore_balanced';
     let browseMode = 'serendipity_browse';
     let reason = '自由逛点有营养的好东西';
@@ -432,8 +474,8 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
       reason = '安静睡眠期离线沉淀与预计算';
     } else if (dueIntents.length > 0) {
       focus = 'prospective_followup';
-      browseMode = 'question_deep_dive';
-      reason = `触发前瞻意图：${dueIntents[0].action.slice(0, 40)}`;
+      browseMode = dueIntents[0].proactiveTopic ? 'serendipity_browse' : 'question_deep_dive';
+      reason = `${dueIntents[0].proactiveTopic ? '主动提起前瞻话题' : '触发前瞻意图'}：${dueIntents[0].action.slice(0, 40)}`;
     } else if (openLoopsCount === 0 && st.drives.curiosity < 0.62 && st.drives.social < 0.65 && st.drives.mastery < 0.68 && innerThoughtMotivation < 0.55) {
       focus = 'idle_rest';
       browseMode = 'none';
@@ -585,6 +627,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     save,
     addProspectiveIntent,
     matchTriggeredIntents,
+    markIntentFired,
     pinSelfMemo,
     recordStanceEvolution,
     applySelfMood,

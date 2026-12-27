@@ -50,6 +50,18 @@ export async function registerV12FrontierTests(test) {
     assert.equal(cooled.length, 0);
     const later = pa.matchTriggeredIntents({ queryText: '今天天气真不错', channel: 'direct', nowMs: Date.now() + 30 * 60_000, markFired: true });
     assert.equal(later.length, 1);
+
+    // 主动触发 topic 前瞻意图（不再只能干等老爹先提关键词）
+    const i1 = pa.addProspectiveIntent({ triggerType: 'topic', triggerValue: 'Live2D', action: '问问老爹想给小鲸换啥风格的 Live2D 壳' });
+    const i2 = pa.addProspectiveIntent({ triggerType: 'topic', triggerValue: 'Mili', action: '聊聊 Mili 哪首歌最耐听' });
+    const futureMs = Date.now() + 4 * 3_600_000;
+    const dec = pa.decideAutonomousFocus({ quietNow: false, nowMs: futureMs, openLoopsCount: 0, innerThoughtMotivation: 0 });
+    assert.equal(dec.focus, 'prospective_followup', '沉淀足够的 topic 意图应能主动触发');
+    assert.equal(dec.dueIntents[0]?.id, i1.id);
+    pa.markIntentFired([i1.id], futureMs);
+    const pendingAfter = pa.load().prospectiveIntents.filter((x) => x.status === 'pending');
+    assert.equal(pendingAfter.length, 1, '精确标完成只应消掉发出的那条，不误杀其他意图');
+    assert.equal(pendingAfter[0].id, i2.id);
   });
 
   await test('12.3 VENOM 锚点 + 夜间日记 + 严格遗忘防误判与真实对象暂存清理', async () => {
