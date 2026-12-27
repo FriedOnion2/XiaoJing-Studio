@@ -107,10 +107,15 @@ export async function registerV12FrontierTests(test) {
     assert.equal(dv.getStatus().active, false);
   });
 
-  await test('12.5 只读自检结构化行为级断言实测通过', async () => {
+  await test('12.5 只读自检结构化行为级断言与源码行段/目录上下文阅读', async () => {
     const store = testConfig(makeTempDir('xj-v12-'));
     const res = runSelfCheck({ appRoot: APP_ROOT, dataDir: store.dataDir, configStore: store });
     assert.ok(Array.isArray(res.assertions) && res.assertions.length >= 2);
     assert.ok(res.assertions.every((a) => a.ok === true));
+
+    const slice = runSelfCheck({ appRoot: APP_ROOT, dataDir: store.dataDir, configStore: store, query: 'src/self-check.mjs:1-12' });
+    assert.equal(slice.codeHits.length, 12, '显式行号切片应返回完整 12 行上下文');
+    const outline = runSelfCheck({ appRoot: APP_ROOT, dataDir: store.dataDir, configStore: store, query: 'src/self-check.mjs' });
+    assert.ok(outline.codeHits.some((line) => line.includes('function runSelfCheck')), '仅传文件名应返回函数定义目录');
   });
 }

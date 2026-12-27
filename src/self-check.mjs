@@ -141,26 +141,87 @@ function inspectBuiltInMechanisms(appRoot, dataDir, cfg, behavioralAssertions = 
   return findings;
 }
 
-function searchSourceMatches(appRoot, query, maxMatches = 14) {
-  const explicit = [...String(query || '').matchAll(/\b(src\/[A-Za-z0-9._-]+\.mjs)\b/gi)].map((m) => m[1]);
+function formatLineSlice(norm, lines, start1, end1) {
+  const s = Math.max(1, Math.min(lines.length, start1));
+  const e = Math.max(s, Math.min(lines.length, end1));
+  const out = [];
+  for (let ln = s; ln <= e; ln += 1) {
+    out.push(`${norm}:${ln} | ${redactSecretLike(lines[ln - 1]).slice(0, 180)}`);
+  }
+  return out;
+}
+
+function searchSourceMatches(appRoot, query, maxMatches = 64) {
+  const rawQ = String(query || '');
+  // 1. 显式行号切片模式：如 src/memory-lifecycle.mjs:140-210
+  const rangeMatch = /\b(src\/[A-Za-z0-9._-]+\.mjs):(\d{1,5})(?:\s*[-~–]\s*(\d{1,5}))?/.exec(rawQ);
+  if (rangeMatch) {
+    const loaded = readSafeFile(appRoot, rangeMatch[1]);
+    if (loaded) {
+      const lines = loaded.text.split('\n');
+      const start = Math.max(1, Number(rangeMatch[2]) || 1);
+      const endReq = rangeMatch[3] ? Number(rangeMatch[3]) : (start + 59);
+      const end = Math.min(lines.length, start + Math.min(79, Math.max(0, endReq - start)));
+      return formatLineSlice(loaded.norm, lines, start, end);
+    }
+  }
+
+  const explicit = [...rawQ.matchAll(/\b(src\/[A-Za-z0-9._-]+\.mjs)\b/gi)].map((m) => m[1]);
   const targetFiles = [...new Set(explicit)];
   for (const h of TOPIC_FILE_HINTS) {
-    if (h.re.test(query)) h.files.forEach((f) => { if (!targetFiles.includes(f)) targetFiles.push(f); });
+    if (h.re.test(rawQ)) h.files.forEach((f) => { if (!targetFiles.includes(f)) targetFiles.push(f); });
   }
   const pool = targetFiles.length ? targetFiles : listSafeSrcFiles(appRoot).slice(0, 18);
-  const kws = extractKeywords(query);
+  // 去掉文件名本身，避免把文件名当关键词去搜 import 行
+  const cleanedForKw = rawQ.replace(/\bsrc\/[A-Za-z0-9._-]+\.mjs\b/gi, ' ');
+  const kws = extractKeywords(cleanedForKw);
+
+  // 2. 指定了文件但没给关键词：列出该文件的函数/导出定义目录（含行号），方便进一步读切片
+  if (targetFiles.length && !kws.length) {
+    const outline = [];
+    for (const rel of targetFiles.slice(0, 3)) {
+      const loaded = readSafeFile(appRoot, rel);
+      if (!loaded) continue;
+      const lines = loaded.text.split('\n');
+      outline.push(`--- ${loaded.norm}（共 ${lines.length} 行，可用 ${loaded.norm}:1-80 读完整段落）---`);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (/^\s*(?:export\s+)?(?:async\s+)?function\s+[A-Za-z0-9_]+|^\s*export\s+(?:const|let|class)\s+[A-Za-z0-9_]+/.test(line)) {
+          outline.push(`${loaded.norm}:${i + 1} | ${line.trim().slice(0, 140)}`);
+          if (outline.length >= maxMatches) return outline;
+        }
+      }
+    }
+    return outline;
+  }
+
   if (!kws.length) return [];
+
+  // 3. 关键词上下文窗口模式（跳过纯 import 行，返回命中行前后 ±4 行上下文块）
   const hits = [];
+  const covered = new Set();
   for (const rel of pool.slice(0, 10)) {
     const loaded = readSafeFile(appRoot, rel);
     if (!loaded) continue;
     const lines = loaded.text.split('\n');
+    let fileBlocks = 0;
     for (let i = 0; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
+      if (/^import\s+/.test(trimmed)) continue;
       const low = lines[i].toLowerCase();
-      if (kws.some((k) => low.includes(k))) {
-        hits.push(`${loaded.norm}:${i + 1} | ${lines[i].trim().slice(0, 140)}`);
+      if (!kws.some((k) => low.includes(k))) continue;
+      const start1 = Math.max(1, i + 1 - 4);
+      const end1 = Math.min(lines.length, i + 1 + 4);
+      const blockKey = `${loaded.norm}:${Math.floor(i / 8)}`;
+      if (covered.has(blockKey)) continue;
+      covered.add(blockKey);
+      if (hits.length) hits.push('---');
+      for (const row of formatLineSlice(loaded.norm, lines, start1, end1)) {
+        hits.push(row);
         if (hits.length >= maxMatches) return hits;
       }
+      fileBlocks += 1;
+      if (fileBlocks >= 3) break;
     }
   }
   return hits;

@@ -217,8 +217,9 @@ export function createAutonomousLoop({
     const shHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
     const quietNow = fromTimer && !forcePush && withBili === null
       && isWithinQuietHours(shHour, cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
+    const INTERNAL_MAINT_LOOP_RE = /等待老爹反馈|排查|核查|落库|双份|跨端|四端|熔断|退避|归档|自检|摘要窗口|去重|通道|超时|retcode|DSH|源码|机制|日志|脚本|bug/i;
     const openQuestionLoops = (memoryLifecycle?.listOpenLoops?.({ status: 'open' }) || [])
-      .filter((lp) => !/等待老爹反馈|核查.*(?:机制|代码|日志|归档)/.test(String(lp?.text || '')));
+      .filter((lp) => !INTERNAL_MAINT_LOOP_RE.test(String(lp?.text || '')));
     const topThoughtForWake = innerThoughts.pickBestThought({ minMotivation: 0.2 });
     const autonomyDecision = personaAutonomy?.decideAutonomousFocus?.({
       quietNow,
@@ -719,9 +720,8 @@ export function createAutonomousLoop({
               if (!Array.isArray(seenState.recentShareModes)) seenState.recentShareModes = [];
               seenState.recentShareModes.push(shareMode.id);
             }
-            const qqConvKey = cfg.qq?.ownerQQ ? `qq:private:${String(cfg.qq.ownerQQ)}` : '';
+            // 仅写 direct 短期对话 + 跨端便签（不再镜像写进 qq:private，避免四端重复占槽）
             memoryLifecycle?.appendConversationTurn?.('direct', { assistantContent: `（我在B站私信主动对老爹说）${replyText}`, keepRecent: 16 });
-            if (qqConvKey) memoryLifecycle?.appendConversationTurn?.(qqConvKey, { assistantContent: `（我在B站私信主动对老爹说）${replyText}`, keepRecent: 12 });
             memoryLifecycle?.recordCrossChannelNote?.('bilibili_dm', `小鲸(B站私信): ${replyText}`);
             try {
               memoryEngine.addMemory({
@@ -751,7 +751,6 @@ export function createAutonomousLoop({
             seenState.pushes.push({ at: lastWakeAt, day: todayKey, channel: 'qq_private', bvid: '' });
             const qqConvKey = cfg.qq?.ownerQQ ? `qq:private:${String(cfg.qq.ownerQQ)}` : '';
             if (qqConvKey) memoryLifecycle?.appendConversationTurn?.(qqConvKey, { assistantContent: replyText, keepRecent: 12 });
-            memoryLifecycle?.appendConversationTurn?.('direct', { assistantContent: `（我在QQ私信主动对老爹说）${replyText}`, keepRecent: 16 });
             memoryLifecycle?.recordCrossChannelNote?.('qq_private', `小鲸(QQ私信): ${replyText}`);
             try {
               memoryEngine.addMemory({
@@ -898,7 +897,7 @@ export function createAutonomousLoop({
     writeBiliSeen(curSeen);
     const qqConvKey = `qq:private:${String(cfg.qq.ownerQQ)}`;
     memoryLifecycle?.appendConversationTurn?.(qqConvKey, { assistantContent: briefText, keepRecent: 12 });
-    memoryLifecycle?.appendConversationTurn?.('direct', { assistantContent: `（我早上给老爹发了QQ早报）${briefText}`, keepRecent: 16 });
+    memoryLifecycle?.recordCrossChannelNote?.('qq_private', `小鲸(QQ早报): ${briefText}`);
     const box = readOutbox();
     box.push({ id: corrId, at: new Date(now).toISOString(), text: briefText, model: shouldUseLlm ? 'morning-brief-llm' : 'morning-brief-local', qqPushed: true, read: true, mode: 'morning_brief' });
     writeOutbox(box);

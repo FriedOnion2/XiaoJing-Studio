@@ -370,6 +370,8 @@ export function createQqOneBotService({
 
       // 2.2 按严格范围召回记忆（群聊绝不跨入私聊/owner记忆；若有同作用域引用文本则并入查询）
       const isOwnerPrivate = !isGroup && qq.ownerQQ && senderId === String(qq.ownerQQ);
+      const isOwnerInGroup = Boolean(isGroup && qq.ownerQQ && senderId === String(qq.ownerQQ));
+      const senderNick = event.sender?.card || event.sender?.nickname || senderId;
       const viewer = isGroup
         ? { includeGlobal: false, groupId }
         : { includeGlobal: true, privateKeys: isOwnerPrivate ? [convKey, 'direct', 'pet'] : [convKey] };
@@ -498,8 +500,12 @@ export function createQqOneBotService({
       const reminderCtx = createdReminder
         ? `【系统已为你设定精准定时提醒：${createdReminder.text}（触发时间 ${createdReminder.dueAt}），请在回复里自然确认一句】`
         : '';
+      const ownerTitle = cfg.persona?.ownerTitle || '老爹';
+      const ownerInGroupCtx = isOwnerInGroup
+        ? `【群内身份核验：当前在群里发言的人就是你的${ownerTitle}本人（群昵称「${senderNick}」），请自然认出并称呼${ownerTitle}，切勿当成陌生路人或拒认；注意当前仍是公开群聊，严禁透露私聊隐私、真名、QQ号或本机路径】`
+        : '';
       const initialOnlineMerged = {
-        text: [ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
+        text: [ownerInGroupCtx, ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
         info: online.info,
       };
 
@@ -507,14 +513,13 @@ export function createQqOneBotService({
       const historyKey = 'qq:' + convKey;
       const rawHistory = memoryLifecycle?.getConversationContext(historyKey, { keepRecent: 12 }).messages
         ?? (recentHistory.get(convKey) || []).slice(-12);
-      const ownerTitle = cfg.persona?.ownerTitle || '老爹';
       const history = isGroup
         ? rawHistory.map((m) => (m?.role === 'assistant'
-          ? { ...m, content: sanitizeGroupHumanReply(m.content, { ownerTitle, forceStripOwnerLead: true }) }
+          ? { ...m, content: sanitizeGroupHumanReply(m.content, { ownerTitle, forceStripOwnerLead: !isOwnerInGroup }) }
           : m))
         : rawHistory;
       const userLine = isGroup
-        ? `[群友 ${event.sender?.card || event.sender?.nickname || senderId}] ${plainText}`
+        ? (isOwnerInGroup ? `[${ownerTitle}（群内·${senderNick}）] ${plainText}` : `[群友 ${senderNick}] ${plainText}`)
         : plainText;
 
       const skillCtx = selfSkills?.buildSkillContextForText?.(plainText) || { text: '', matched: [] };
@@ -628,7 +633,7 @@ export function createQqOneBotService({
       );
       const replyText = isGroup
         ? sanitizeGroupHumanReply(cleanedReply, {
-          ownerTitle,
+          ownerTitle: isOwnerInGroup ? '' : ownerTitle,
           userText: plainText,
           recentAssistantReplies: rawHistory.filter((m) => m?.role === 'assistant').map((m) => m.content),
         })
