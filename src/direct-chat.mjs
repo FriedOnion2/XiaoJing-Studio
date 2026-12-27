@@ -243,16 +243,22 @@ export function createDirectChatService({
       const imgFailNote = (imgOut.targets.length > 0 && !imgOut.images.length && imgOut.errors.length)
         ? `（图片加载失败：${imgOut.errors.map((e) => e.error).join('；').slice(0, 80)}）`
         : '';
+      const preMatchedIntentIds = (personaAutonomy?.matchTriggeredIntents?.({ queryText: userText, markFired: false }) || [])
+        .slice(0, 3)
+        .map((x) => x.id)
+        .filter(Boolean);
       const parsedDirectIntents = parseIntentDirectives(imgOut.cleanText);
       const parsedDirectMemos = parseMemoDirectives(parsedDirectIntents.cleanedText);
       const parsedDirectMood = parseMoodDirectives(parsedDirectMemos.cleanedText);
+      if (preMatchedIntentIds.length) {
+        personaAutonomy?.markIntentFired?.(preMatchedIntentIds);
+      }
       for (const it of parsedDirectIntents.intents) {
         personaAutonomy?.addProspectiveIntent?.({ ...it, source: 'direct_chat' });
       }
       for (const mm of parsedDirectMemos.memos) {
         personaAutonomy?.pinSelfMemo?.({ ...mm, source: 'direct_chat' });
       }
-      personaAutonomy?.matchTriggeredIntents?.({ queryText: userText, markFired: true });
       personaAutonomy?.observeOwnerMessage?.({ text: userText, channel: 'direct', selfDriven: true });
       if (parsedDirectMood.moodDirective) {
         personaAutonomy?.applySelfMood?.({ ...parsedDirectMood.moodDirective, source: 'direct_chat' });

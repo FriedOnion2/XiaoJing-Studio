@@ -23,6 +23,29 @@ function readJsonSafe(filePath, fallback) {
   }
 }
 
+function distillMemberNote(topics = []) {
+  const list = Array.isArray(topics) ? topics.map((t) => String(t || '').trim()).filter((t) => t.length >= 3) : [];
+  if (list.length < 2) return '';
+  const STOP_RE = /^(?:介绍一下|解释一下|评价一下|横向对比一下|请问|帮忙|问一下|帮我|怎么|为什么|有没有|是不是|那个|这个|一下|什么|可以|觉得|感觉|现在|最近|刚才|知道|一下吧)/g;
+  const phrases = [];
+  const seen = new Set();
+  for (const raw of list.slice(0, 8)) {
+    const cleaned = raw
+      .replace(/[？?！!。，,、()（）「」"“”]+/g, ' ')
+      .replace(STOP_RE, '')
+      .trim()
+      .split(/\s+/)[0]
+      ?.slice(0, 14) || '';
+    if (cleaned.length < 2) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    phrases.push(cleaned);
+    if (phrases.length >= 3) break;
+  }
+  return phrases.length ? `常聊：${phrases.join('、')}`.slice(0, 48) : '';
+}
+
 export function createGroupAmbientStore({
   dataDir,
   windowSize = DEFAULT_WINDOW_SIZE,
@@ -106,10 +129,11 @@ export function createGroupAmbientStore({
     };
     const nextNick = String(nickname || '').trim().slice(0, 32);
     if (nextNick) {
+      let aliases = Array.isArray(prev.aliases) ? prev.aliases.filter((a) => a && a !== nextNick) : [];
       if (prev.nickname && prev.nickname !== nextNick) {
-        const aliases = Array.isArray(prev.aliases) ? prev.aliases : [];
-        if (!aliases.includes(prev.nickname)) prev.aliases = [prev.nickname, ...aliases].slice(0, 6);
+        aliases = [prev.nickname, ...aliases.filter((a) => a !== prev.nickname)].slice(0, 6);
       }
+      prev.aliases = aliases;
       prev.nickname = nextNick;
     }
     if (!Array.isArray(prev.aliases)) prev.aliases = [];
@@ -122,9 +146,27 @@ export function createGroupAmbientStore({
         prev.recentTopics = [snippet, ...topics].slice(0, 10);
       }
     }
+    if (!prev.note || prev.interactions % 3 === 0) {
+      const distilled = distillMemberNote(prev.recentTopics);
+      if (distilled) prev.note = distilled;
+    }
     state.members[key] = prev;
     saveProfiles(state);
     return prev;
+  }
+
+  function refreshAllMemberNotes() {
+    const state = loadProfiles();
+    let updated = 0;
+    for (const m of Object.values(state.members || {})) {
+      const distilled = distillMemberNote(m.recentTopics);
+      if (distilled && distilled !== m.note) {
+        m.note = distilled;
+        updated += 1;
+      }
+    }
+    if (updated > 0) saveProfiles(state);
+    return { updated };
   }
 
   function formatMemberSummary(m) {
@@ -201,6 +243,7 @@ export function createGroupAmbientStore({
     getMemberProfile,
     findMentionedMembers,
     getMemberContext,
+    refreshAllMemberNotes,
     listProfiles,
   };
 }

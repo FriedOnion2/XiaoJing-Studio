@@ -367,7 +367,8 @@ export function createMemoryLifecycle({
         const itemTrust = it.trustLevel === 'high' || it.trustLevel === 'low'
           ? it.trustLevel
           : resolveMemoryTrust({ sourceKind: it.sourceKind, visibility: it.visibility, scopeKey: it.scopeKey, sourceChannel: it.sourceChannel }).trustLevel;
-        const key = `${it.visibility}|${it.platform}|${it.scopeKey}|${itemTrust}`;
+        const memberTag = (Array.isArray(it.tags) ? it.tags : []).find((t) => String(t).startsWith('member:')) || '';
+        const key = `${it.visibility}|${it.platform}|${it.scopeKey}|${itemTrust}|${it.visibility === 'group' ? memberTag : ''}`;
         if (!byScope.has(key)) byScope.set(key, []);
         byScope.get(key).push({ ...it, trustLevel: itemTrust });
       }
@@ -443,6 +444,7 @@ export function createMemoryLifecycle({
           }
 
           const groupTrust = sample.trustLevel === 'high' && sample.visibility !== 'group' ? 'high' : 'low';
+          const mergedGroupTags = [...new Set(group.flatMap((g) => (Array.isArray(g.tags) ? g.tags : [])))].slice(0, 8);
           memoryEngine.addMemory({
             title: group.length > 1 ? `${sample.title}（整合${group.length}轮）` : sample.title,
             text: consolidatedText,
@@ -455,6 +457,7 @@ export function createMemoryLifecycle({
             importance: Math.min(85, maxScore + (group.length > 1 ? 8 : 0)),
             sourceKind: groupTrust === 'high' ? 'consolidation_trusted' : 'consolidation_untrusted',
             sourceChannel: sample.sourceChannel || sample.sourceKind || 'consolidation',
+            tags: mergedGroupTags,
           });
           for (const g of group) {
             if (g.id) consumedIds.add(g.id);

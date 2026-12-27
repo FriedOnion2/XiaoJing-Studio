@@ -99,7 +99,9 @@ export function evolveLinkedMemoriesOnDb(db, {
   const newTitle = String(newMemory.payload?.title || '').trim();
   const newText = String(newMemory.payload?.text || '').trim();
   const newTags = Array.isArray(newMemory.payload?.tags) ? newMemory.payload.tags.filter(Boolean) : [];
-  const newToks = quickTokens(`${newTitle} ${newText} ${newTags.join(' ')}`);
+  const newMemberTag = newTags.find((t) => String(t).startsWith('member:')) || '';
+  const newNonIdentityTags = newTags.filter((t) => !String(t).startsWith('member:'));
+  const newToks = quickTokens(`${newTitle} ${newText} ${newNonIdentityTags.join(' ')}`);
   if (newToks.size < 2) return { updated: 0, ids: [] };
 
   const scored = [];
@@ -108,8 +110,15 @@ export function evolveLinkedMemoriesOnDb(db, {
     // 严格信任隔离：低信任外源新知绝不反向修改高信任私域记忆
     if (newTrust !== 'high' && old.trustLevel === 'high') continue;
     if (old.scope?.visibility !== newMemory.scope?.visibility) continue;
-    if ((old.scope?.key ?? old.scope?.scopeKey ?? '') !== (newMemory.scope?.key ?? newMemory.scope?.scopeKey ?? '')) continue;
-    const oldToks = quickTokens(`${old.payload?.title || ''} ${old.payload?.text || ''} ${(old.payload?.tags || []).join(' ')}`);
+    const oldScopeKey = old.scope?.key ?? old.scope?.scopeKey ?? '';
+    const newScopeKey = newMemory.scope?.key ?? newMemory.scope?.scopeKey ?? '';
+    if (!oldScopeKey || oldScopeKey !== newScopeKey) continue;
+    // 群聊记忆严禁跨成员反向演化，防止不同群友身份标签串联污染
+    if (old.scope?.visibility === 'group') {
+      const oldMemberTag = (Array.isArray(old.payload?.tags) ? old.payload.tags : []).find((t) => String(t).startsWith('member:')) || '';
+      if (oldMemberTag !== newMemberTag) continue;
+    }
+    const oldToks = quickTokens(`${old.payload?.title || ''} ${old.payload?.text || ''} ${(old.payload?.tags || []).filter((t) => !String(t).startsWith('member:')).join(' ')}`);
     if (!oldToks.size) continue;
     let inter = 0;
     for (const t of newToks) if (oldToks.has(t)) inter += 1;
@@ -125,8 +134,10 @@ export function evolveLinkedMemoriesOnDb(db, {
   const noteLine = `[关联演化 ${stamp}] ${newTitle || newText.slice(0, 48)}`;
 
   for (const { old } of targets) {
+    const oldScopeKey = old.scope?.key ?? old.scope?.scopeKey ?? '';
+    if (!oldScopeKey) continue;
     const prevTags = Array.isArray(old.payload?.tags) ? old.payload.tags : [];
-    const mergedTags = [...new Set([...prevTags, ...newTags])].slice(0, 10);
+    const mergedTags = [...new Set([...prevTags, ...newNonIdentityTags])].slice(0, 10);
     const prevNotes = Array.isArray(old.payload?.contextNotes) ? old.payload.contextNotes : [];
     if (prevNotes.some((n) => String(n).includes(newTitle || newText.slice(0, 24)))) continue;
     const nextNotes = [...prevNotes, noteLine].slice(-4);
@@ -145,7 +156,7 @@ export function evolveLinkedMemoriesOnDb(db, {
       old.id,
       old.scope?.visibility || 'private',
       old.scope?.platform || 'cross',
-      old.scope?.scopeKey || 'pet',
+      oldScopeKey,
       nowIso,
       old.occurredAt || nowIso,
       JSON.stringify({ kind: 'amem_evolve', channel: 'internal', trustLevel: old.trustLevel || 'low', ref: newMemory.id }),

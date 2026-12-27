@@ -169,13 +169,25 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
   function addProspectiveIntent({ triggerType = 'topic', triggerValue = '', dueAt = '', action = '', source = 'self' } = {}) {
     const cleanAction = String(action || '').trim().slice(0, 180);
     if (cleanAction.length < 3) return null;
+    const normType = ['time', 'topic', 'any'].includes(triggerType) ? triggerType : 'topic';
+    const cleanTrigger = String(triggerValue || '').trim().slice(0, 60);
     const st = load();
-    const dup = st.prospectiveIntents.find((x) => x.status === 'pending' && x.action === cleanAction);
-    if (dup) return dup;
+    const dup = st.prospectiveIntents.find((x) => {
+      if (x.status !== 'pending') return false;
+      if (x.action === cleanAction) return true;
+      if (normType === 'topic' && x.triggerType === 'topic' && cleanTrigger && x.triggerValue.toLowerCase() === cleanTrigger.toLowerCase()) return true;
+      return false;
+    });
+    if (dup) {
+      if (cleanAction.length >= dup.action.length) dup.action = cleanAction;
+      dup.updatedAt = new Date().toISOString();
+      save(st);
+      return dup;
+    }
     const item = {
       id: `pm-${crypto.randomBytes(4).toString('hex')}`,
-      triggerType: ['time', 'topic', 'any'].includes(triggerType) ? triggerType : 'topic',
-      triggerValue: String(triggerValue || '').trim().slice(0, 60),
+      triggerType: normType,
+      triggerValue: cleanTrigger,
       dueAt: String(dueAt || '').trim(),
       action: cleanAction,
       source: String(source || 'self').slice(0, 32),

@@ -1289,11 +1289,50 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         } catch {}
         let amemEvolved = 0;
         try {
-          const allEvts = db.prepare('SELECT * FROM events ORDER BY seq ASC').all().map(decodeEventRow);
-          const projected = projectMemoryEvents(allEvts).filter((m) => m.status === 'active');
-          const selfMem = projected.find((m) => m.id === aggregateId);
-          if (selfMem) {
-            amemEvolved = evolveLinkedMemoriesOnDb(db, { newMemory: selfMem, candidates: projected, maxUpdates: 2 }).updated;
+          // 仅通过 terms 倒排索引查同作用域最相关的最多 24 个候选聚合，彻底消除 O(N) 全表扫描投影
+          const newTerms = [...new Set(tokenize(`${payload.title} ${payload.text} ${payload.quote || ''}`))].slice(0, 16);
+          if (newTerms.length > 0) {
+            const placeholders = newTerms.map(() => '?').join(',');
+            const candAggRows = db.prepare(`
+              SELECT e.aggregate_id, COUNT(*) AS hit_cnt
+              FROM terms t
+              JOIN events e ON e.event_id = t.event_id
+              WHERE t.term IN (${placeholders})
+                AND e.visibility = ?
+                AND e.scope_key = ?
+                AND e.aggregate_id != ?
+              GROUP BY e.aggregate_id
+              ORDER BY hit_cnt DESC, MAX(e.seq) DESC
+              LIMIT 24
+            `).all(...newTerms, visibility, scopeKey, aggregateId);
+            if (candAggRows.length > 0) {
+              const supersededSet = new Set(safeSupersedes);
+              const aggIds = candAggRows.map((r) => r.aggregate_id).filter((id) => !supersededSet.has(id));
+              if (aggIds.length > 0) {
+                const aggPh = aggIds.map(() => '?').join(',');
+                const candEvts = db.prepare(`SELECT * FROM events WHERE aggregate_id IN (${aggPh}) ORDER BY seq ASC`)
+                  .all(...aggIds)
+                  .map(decodeEventRow);
+                const candidates = projectMemoryEvents(candEvts).filter((m) => m.status === 'active' && !supersededSet.has(m.id));
+                const selfMem = {
+                  id: aggregateId,
+                  status: 'active',
+                  trustLevel: trust.trustLevel,
+                  sourceChannel: trust.sourceChannel,
+                  scope: { visibility, platform: safePlatform, key: scopeKey },
+                  payload,
+                };
+                if (candidates.length > 0) {
+                  db.exec('SAVEPOINT amem_evolve');
+                  try {
+                    amemEvolved = evolveLinkedMemoriesOnDb(db, { newMemory: selfMem, candidates, maxUpdates: 2 }).updated;
+                    db.exec('RELEASE SAVEPOINT amem_evolve');
+                  } catch {
+                    try { db.exec('ROLLBACK TO SAVEPOINT amem_evolve; RELEASE SAVEPOINT amem_evolve'); } catch {}
+                  }
+                }
+              }
+            }
           }
         } catch {}
         db.exec('COMMIT');

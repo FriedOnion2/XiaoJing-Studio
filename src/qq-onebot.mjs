@@ -623,13 +623,19 @@ export function createQqOneBotService({
         try { onOwnerReply?.('qq_private'); } catch {}
       }
       if (isOwnerPrivate && personaAutonomy) {
+        const preMatchedIntentIds = (personaAutonomy.matchTriggeredIntents?.({ queryText: plainText, markFired: false }) || [])
+          .slice(0, 3)
+          .map((x) => x.id)
+          .filter(Boolean);
+        if (preMatchedIntentIds.length) {
+          personaAutonomy.markIntentFired?.(preMatchedIntentIds);
+        }
         for (const it of parsedQqIntents.intents) {
           personaAutonomy.addProspectiveIntent?.({ ...it, source: 'qq_private' });
         }
         for (const mm of parsedQqMemos.memos) {
           personaAutonomy.pinSelfMemo?.({ ...mm, source: 'qq_private' });
         }
-        personaAutonomy.matchTriggeredIntents?.({ queryText: plainText, markFired: true });
         personaAutonomy.observeOwnerMessage?.({ text: plainText, channel: 'qq_private', selfDriven: true });
         if (parsedQqMood.moodDirective) {
           personaAutonomy.applySelfMood?.({ ...parsedQqMood.moodDirective, source: 'qq_private' });

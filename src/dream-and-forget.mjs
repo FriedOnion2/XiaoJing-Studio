@@ -71,7 +71,7 @@ export function createDreamDiary({ dataDir, memoryEngine = null, personaAutonomy
       highlights.push(text.slice(0, 72));
     }
 
-    const moodState = personaAutonomy?.getState?.() || {};
+    const moodState = personaAutonomy?.load?.() || personaAutonomy?.getState?.() || {};
     const topThoughts = (innerThoughts?.listActive?.(nowMs) || []).slice(0, 2).map((t) => t.thought);
     const mood = String(moodState.mood || '平静');
     const body = String(llmSummary || '').trim() || [

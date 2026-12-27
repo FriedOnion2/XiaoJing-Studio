@@ -13,6 +13,7 @@ import { atomicWriteFile } from './config.mjs';
 import { computeReplySimilarity, normalizeHumanReply } from './guards.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseNextWakeDirective } from './persona-autonomy.mjs';
 import { createInnerThoughtsPool, reconsiderMemoryContext } from './companion-cognition.mjs';
+import { createDreamDiary } from './dream-and-forget.mjs';
 import {
   attachBiliLinkIfMissing,
   buildBiliRewritePrompt,
@@ -94,6 +95,7 @@ export function createAutonomousLoop({
   const outboxFile = path.join(configStore.dataDir, 'proactive-outbox.json');
   const biliSeenFile = path.join(configStore.dataDir, 'autonomous-bili-seen.json');
   const innerThoughts = createInnerThoughtsPool({ dataDir: configStore.dataDir, traceHub });
+  const dreamDiary = createDreamDiary({ dataDir: configStore.dataDir, memoryEngine, personaAutonomy, innerThoughts, traceHub });
 
   function readBiliSeen() {
     try {
@@ -459,6 +461,14 @@ export function createAutonomousLoop({
         ].filter(Boolean).join('\n\n');
         await personaAutonomy.runSleepTimeCompute({ llmEngine, recentNotes: sleepNotes, correlationId: corrId }).catch(() => {});
       }
+      try {
+        const latestDream = dreamDiary.list(1)[0];
+        if (!latestDream || latestDream.dayKey !== local.today) {
+          dreamDiary.consolidateNightly({ days: 7 });
+        }
+      } catch (err) {
+        traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', level: 'warn', summary: `夜间做梦日记巩固失败：${String(err?.message || err).slice(0, 120)}` });
+      }
       traceHub.record({
         correlationId: corrId,
         channel: 'autonomous',
@@ -580,6 +590,13 @@ export function createAutonomousLoop({
         ...extraBrowseResults.map((eb) => `【顺手又多逛的一篇】\n主题：${eb.topic}\n标题：${eb.picked?.title || ''}\n摘录：${String(eb.cardText || '').slice(0, 450)}`),
       ].filter(Boolean).join('\n\n'),
     });
+
+    const willExecuteProspective = !(sharedBvids.length && biliVideos.length)
+      && !isProactiveBiliShare
+      && !newOwnerDmKeys.length
+      && autonomyDecision?.focus === 'prospective_followup'
+      && Boolean(autonomyDecision?.dueIntents?.length);
+    const executedIntentId = willExecuteProspective ? String(autonomyDecision.dueIntents[0]?.id || '') : '';
 
     const wakeUserMsg = (sharedBvids.length && biliVideos.length)
       ? '老爹刚在 B 站私信给你发了上面那个视频（见下方已看详情与来往私信）。顺着他发这视频的意思自然回 1～3 句真想法或吐槽，不要报菜名，也不用 ** 或套话。'
@@ -770,10 +787,10 @@ export function createAutonomousLoop({
         }
       }
     }
-    if (explicitSilence || biliDmPushed) {
+    if (explicitSilence || biliDmPushed || qqPushed) {
       if (newOwnerDmKeys.length > 0) {
         seenState.lastOwnerReplyAt = lastWakeAt;
-        if (!biliDmPushed) seenState.unrepliedStreak = 0;
+        if (!biliDmPushed && !qqPushed) seenState.unrepliedStreak = 0;
       }
       for (const m of newOwnerDmMessages) {
         memoryLifecycle?.appendConversationTurn?.('direct', {
@@ -791,13 +808,8 @@ export function createAutonomousLoop({
     if (browseResult?.ok) personaAutonomy?.stepDrives?.({ event: 'browsed' });
     if (biliDmPushed || qqPushed) {
       personaAutonomy?.stepDrives?.({ event: 'pushed' });
-      const firedIds = (autonomyDecision?.focus === 'prospective_followup' && autonomyDecision?.dueIntents?.[0]?.id)
-        ? [autonomyDecision.dueIntents[0].id]
-        : [];
-      if (firedIds.length && personaAutonomy?.markIntentFired) {
-        personaAutonomy.markIntentFired(firedIds);
-      } else {
-        personaAutonomy?.matchTriggeredIntents?.({ queryText: replyText, markFired: true });
+      if (executedIntentId && personaAutonomy?.markIntentFired) {
+        personaAutonomy.markIntentFired([executedIntentId]);
       }
     }
     const entry = {

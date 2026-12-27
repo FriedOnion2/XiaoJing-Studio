@@ -243,7 +243,7 @@ export function sanitizeGroupHumanReply(text, {
   forceStripOwnerLead = false,
 } = {}) {
   const out = String(text ?? '').trim();
-  const title = String(ownerTitle || '老爹').trim();
+  const title = String(ownerTitle ?? '老爹').trim();
   if (!out || !title) return out;
   const leadRe = new RegExp(`^${escapeRegExp(title)}[，,、：:\\s]+`, 'u');
   if (!leadRe.test(out)) return out;
