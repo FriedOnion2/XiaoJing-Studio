@@ -9,6 +9,8 @@ import { buildEvidenceAnchor, mergeEvidenceAnchors } from '../../src/memory-v2.m
 import { createDreamDiary, executeTargetedForget, parseForgetDirective } from '../../src/dream-and-forget.mjs';
 import { createDuplexVoiceManager } from '../../src/duplex-voice.mjs';
 import { runSelfCheck } from '../../src/self-check.mjs';
+import { createGroupAmbientStore } from '../../src/group-ambient.mjs';
+import { createMemoryLifecycle } from '../../src/memory-lifecycle.mjs';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -117,5 +119,36 @@ export async function registerV12FrontierTests(test) {
     assert.equal(slice.codeHits.length, 12, '显式行号切片应返回完整 12 行上下文');
     const outline = runSelfCheck({ appRoot: APP_ROOT, dataDir: store.dataDir, configStore: store, query: 'src/self-check.mjs' });
     assert.ok(outline.codeHits.some((line) => line.includes('function runSelfCheck')), '仅传文件名应返回函数定义目录');
+  });
+
+  await test('12.6 群友长期记忆身份绑定、曾用名追踪与跨成员提及印象卡', async () => {
+    const store = testConfig(makeTempDir('xj-v12-'));
+    const ga = createGroupAmbientStore({ dataDir: store.dataDir });
+    ga.touchMemberProfile({ groupId: '856688211', userId: '10001', nickname: '潜水的基米', sampleText: '奇异博士2又有什么节奏' });
+    ga.touchMemberProfile({ groupId: '856688211', userId: '10001', nickname: '仰泳的鱼', sampleText: '巧克力牛奶怎么泡' });
+    ga.touchMemberProfile({ groupId: '856688211', userId: '10002', nickname: '食草巨沼怪', sampleText: '成都地偶推荐一下' });
+
+    const prof = ga.getMemberProfile('856688211', '10001');
+    assert.ok(prof.aliases.includes('潜水的基米'), '改名后应保留曾用名');
+    const ctx = ga.getMemberContext('856688211', '10002', { mentionText: '潜水的基米刚才问什么来着' });
+    assert.ok(ctx.includes('食草巨沼怪') && ctx.includes('仰泳的鱼') && ctx.includes('潜水的基米'), '群内提及曾用名应自动带出对方印象卡');
+
+    const mem = createMemoryEngine(store);
+    const lc = createMemoryLifecycle({ configStore: store, memoryEngine: mem });
+    lc.ingestChatTurn({
+      title: '群聊(856688211)·仰泳的鱼',
+      userText: '记住我平时最喜欢喝巧克力牛奶',
+      replyText: '记下啦',
+      speakerLabel: '群友「仰泳的鱼」',
+      visibility: 'group',
+      platform: 'qq',
+      scopeKey: '856688211',
+      sourceKind: 'qq_group',
+      tags: ['member:10001', '仰泳的鱼'],
+    });
+    const recalled = await mem.recall({ query: 'member:10001 巧克力牛奶', viewer: { includeGlobal: false, groupId: '856688211' } });
+    assert.ok(recalled.text.includes('群友「仰泳的鱼」') && recalled.items.length >= 1, '按 member 标签应能召回对应群友长期记忆');
+    const stored = mem.listItems({ viewer: { includeGlobal: false, groupId: '856688211' }, status: 'active', limit: 10 });
+    assert.ok(stored.some((it) => it.payload?.tags?.includes('member:10001') && it.payload?.text?.includes('群友「仰泳的鱼」')));
   });
 }

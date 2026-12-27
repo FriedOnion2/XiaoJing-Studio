@@ -98,19 +98,28 @@ export function createGroupAmbientStore({
       groupId: gid,
       userId: uid,
       nickname: '',
+      aliases: [],
       interactions: 0,
       recentTopics: [],
       note: '',
       firstSeenAt: new Date().toISOString(),
     };
-    if (nickname) prev.nickname = String(nickname).trim().slice(0, 32);
+    const nextNick = String(nickname || '').trim().slice(0, 32);
+    if (nextNick) {
+      if (prev.nickname && prev.nickname !== nextNick) {
+        const aliases = Array.isArray(prev.aliases) ? prev.aliases : [];
+        if (!aliases.includes(prev.nickname)) prev.aliases = [prev.nickname, ...aliases].slice(0, 6);
+      }
+      prev.nickname = nextNick;
+    }
+    if (!Array.isArray(prev.aliases)) prev.aliases = [];
     prev.interactions = Number(prev.interactions || 0) + 1;
     prev.lastSeenAt = new Date().toISOString();
-    const snippet = String(sampleText || '').replace(/@\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    const snippet = String(sampleText || '').replace(/@\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 64);
     if (snippet.length >= 4) {
       const topics = Array.isArray(prev.recentTopics) ? prev.recentTopics : [];
       if (!topics.includes(snippet)) {
-        prev.recentTopics = [snippet, ...topics].slice(0, 5);
+        prev.recentTopics = [snippet, ...topics].slice(0, 10);
       }
     }
     state.members[key] = prev;
@@ -118,18 +127,64 @@ export function createGroupAmbientStore({
     return prev;
   }
 
-  function getMemberContext(groupId, userId) {
+  function formatMemberSummary(m) {
+    const aliases = Array.isArray(m.aliases) && m.aliases.length ? `，曾用名：${m.aliases.slice(0, 3).join('/')}` : '';
+    const parts = [`群友「${m.nickname || m.userId}」${aliases}（本群互动 ${m.interactions || 1} 次）`];
+    if (m.note) parts.push(`印象：${m.note}`);
+    if (Array.isArray(m.recentTopics) && m.recentTopics.length) {
+      parts.push(`聊过：${m.recentTopics.slice(0, 5).join(' / ')}`);
+    }
+    return parts.join('；');
+  }
+
+  function getMemberProfile(groupId, userId) {
+    const gid = String(groupId || '').trim();
+    const uid = String(userId || '').trim();
+    if (!gid || !uid) return null;
+    return loadProfiles().members?.[`${gid}:${uid}`] || null;
+  }
+
+  function findMentionedMembers(groupId, text = '', { excludeUserId = '', limit = 2 } = {}) {
+    const gid = String(groupId || '').trim();
+    const hay = String(text || '').toLowerCase();
+    if (!gid || hay.length < 2) return [];
+    const ex = String(excludeUserId || '').trim();
+    const matched = [];
+    for (const m of Object.values(loadProfiles().members || {})) {
+      if (String(m.groupId) !== gid || String(m.userId) === ex) continue;
+      const names = [m.nickname, ...(Array.isArray(m.aliases) ? m.aliases : [])]
+        .map((n) => String(n || '').trim())
+        .filter((n) => n.length >= 2);
+      const hit = names.some((n) => {
+        const nl = n.toLowerCase();
+        if (hay.includes(nl)) return true;
+        // 支持简称匹配（如群名片很长时前 3~4 字命中）
+        return nl.length >= 5 && hay.includes(nl.slice(0, 3));
+      });
+      if (hit) matched.push(m);
+      if (matched.length >= limit) break;
+    }
+    return matched;
+  }
+
+  function getMemberContext(groupId, userId, { mentionText = '', skipSelf = false } = {}) {
     const gid = String(groupId || '').trim();
     const uid = String(userId || '').trim();
     if (!gid || !uid) return '';
-    const m = loadProfiles().members?.[`${gid}:${uid}`];
-    if (!m || (m.interactions || 0) < 2) return '';
-    const parts = [`群友「${m.nickname || uid}」（本群互动 ${m.interactions} 次）`];
-    if (m.note) parts.push(`印象：${m.note}`);
-    if (Array.isArray(m.recentTopics) && m.recentTopics.length) {
-      parts.push(`最近聊过：${m.recentTopics.slice(0, 3).join(' / ')}`);
+    const lines = [];
+    if (!skipSelf) {
+      const m = getMemberProfile(gid, uid);
+      if (m && (m.interactions || 0) >= 1) {
+        lines.push(`当前发言人：${formatMemberSummary(m)}`);
+      }
     }
-    return `【群友轻量印象（低信任只读背景）】${parts.join('；')}`;
+    if (mentionText) {
+      for (const other of findMentionedMembers(gid, mentionText, { excludeUserId: uid, limit: 2 })) {
+        lines.push(`提到的其他群友：${formatMemberSummary(other)}`);
+      }
+    }
+    if (!lines.length) return '';
+    return `【群友轻量印象（按 QQ 号精确区分，低信任只读背景）】\n${lines.join('\n')}`;
   }
 
   function listProfiles(groupId = '') {
@@ -143,6 +198,8 @@ export function createGroupAmbientStore({
     recordAmbientMessage,
     buildAmbientContext,
     touchMemberProfile,
+    getMemberProfile,
+    findMentionedMembers,
     getMemberContext,
     listProfiles,
   };

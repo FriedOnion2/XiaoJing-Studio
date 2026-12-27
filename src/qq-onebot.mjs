@@ -381,7 +381,12 @@ export function createQqOneBotService({
       const historyKeyEarly = 'qq:' + convKey;
       const earlyHist = memoryLifecycle?.getConversationContext?.(historyKeyEarly, { keepRecent: 4 })?.messages
         ?? (recentHistory.get(convKey) || []).slice(-4);
-      const recallQuery = expandCoreferenceRecallQuery(baseRecallQuery, earlyHist);
+      let recallQuery = expandCoreferenceRecallQuery(baseRecallQuery, earlyHist);
+      if (isGroup && /我上次|我之前|还记得|认得我|我说过|我问过|我喜欢|我讨厌|我平时|老样子/.test(plainText)) {
+        const prof = groupAmbient?.getMemberProfile?.(groupId, senderId);
+        const memberHints = [`member:${senderId}`, senderNick, ...(prof?.aliases || []).slice(0, 2)].filter(Boolean).join(' ');
+        recallQuery = `${recallQuery} ${memberHints}`.trim();
+      }
 
       const recalled = await memoryEngine.recall({
         query: recallQuery,
@@ -490,9 +495,11 @@ export function createQqOneBotService({
         })
         : { text: '', info: null };
       const ambientCtx = isGroup ? (groupAmbient?.buildAmbientContext(groupId, { excludeText: plainText }) || '') : '';
-      const memberCtx = isGroup ? (groupAmbient?.getMemberContext(groupId, senderId) || '') : '';
+      const memberCtx = isGroup
+        ? (groupAmbient?.getMemberContext(groupId, senderId, { mentionText: plainText, skipSelf: isOwnerInGroup }) || '')
+        : '';
       if (isGroup) {
-        groupAmbient?.touchMemberProfile({ groupId, userId: senderId, nickname: event.sender?.card || event.sender?.nickname || senderId, sampleText: plainText });
+        groupAmbient?.touchMemberProfile({ groupId, userId: senderId, nickname: senderNick, sampleText: plainText });
       }
       const createdReminder = isOwnerPrivate
         ? getReminderService?.()?.tryCreateFromText(plainText, { trusted: true, sourceChannel: 'qq_owner_private' })
@@ -734,11 +741,20 @@ export function createQqOneBotService({
           ...(isOwnerPrivate ? { ownerChannel: 'qq_private' } : {}),
         });
         memoryLifecycle.ingestChatTurn({
-          title: isGroup ? `群聊(${groupId})` : 'QQ私聊',
-          userText: plainText, replyText: recordedReply, speakerLabel: isOwnerPrivate ? '老爹' : '对方',
-          visibility: isGroup ? 'group' : 'private', platform: 'qq', scopeKey: isGroup ? groupId : convKey,
+          title: isGroup
+            ? (isOwnerInGroup ? `群聊(${groupId})·${ownerTitle}` : `群聊(${groupId})·${senderNick.slice(0, 18)}`)
+            : 'QQ私聊',
+          userText: plainText,
+          replyText: recordedReply,
+          speakerLabel: isOwnerPrivate
+            ? '老爹'
+            : (isOwnerInGroup ? `${ownerTitle}(群内)` : `群友「${senderNick.slice(0, 20)}」`),
+          visibility: isGroup ? 'group' : 'private',
+          platform: 'qq',
+          scopeKey: isGroup ? groupId : convKey,
           sourceKind: isGroup ? 'qq_group' : (isOwnerPrivate ? 'qq_owner_private' : 'qq_private_guest'),
           importanceBoost: isOwnerPrivate ? 10 : 0,
+          tags: isGroup ? [`member:${senderId}`, senderNick.slice(0, 20)] : [],
         });
       } else {
         pushHistory(convKey, 'user', userLine);

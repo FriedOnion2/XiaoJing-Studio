@@ -277,6 +277,7 @@ export function createMemoryLifecycle({
     sourceKind = 'direct_studio',
     importanceBoost = 0,
     forceImmediate = false,
+    tags = [],
   }) {
     const cfg = configStore.load();
     if (cfg.memory?.autoWriteChat === false) {
@@ -290,6 +291,7 @@ export function createMemoryLifecycle({
       return { action: 'dropped', score: finalScore, reason: evalRes.reason };
     }
 
+    const safeTags = Array.isArray(tags) ? tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 8) : [];
     const trust = resolveMemoryTrust({ sourceKind, visibility, scopeKey });
     const summaryText = `${speakerLabel}说：${String(userText).slice(0, 220)} | 我回：${String(replyText).slice(0, 260)}`;
     if (!useGate || forceImmediate || finalScore >= 65) {
@@ -305,6 +307,7 @@ export function createMemoryLifecycle({
         importance: finalScore,
         sourceKind,
         sourceChannel: trust.sourceChannel,
+        tags: safeTags,
       });
       return { action: 'immediate', score: finalScore, trustLevel: trust.trustLevel, reason: evalRes.reason, memory: saved };
     }
@@ -326,6 +329,7 @@ export function createMemoryLifecycle({
       emotional: evalRes.emotional,
       score: finalScore,
       reason: evalRes.reason,
+      tags: safeTags,
     };
     st.items.push(item);
     if (st.items.length > 200) st.items = st.items.slice(-200);
