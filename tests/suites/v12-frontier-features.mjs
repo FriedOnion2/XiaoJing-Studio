@@ -11,6 +11,7 @@ import { createDuplexVoiceManager } from '../../src/duplex-voice.mjs';
 import { runSelfCheck } from '../../src/self-check.mjs';
 import { createGroupAmbientStore } from '../../src/group-ambient.mjs';
 import { createMemoryLifecycle } from '../../src/memory-lifecycle.mjs';
+import { createInnerThoughtsPool } from '../../src/companion-cognition.mjs';
 import { compareSemver, createVersionChecker, hasVersionQueryIntent, readLocalVersion } from '../../src/version-check.mjs';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -202,5 +203,42 @@ export async function registerV12FrontierTests(test) {
     const offline = await failChecker.checkForUpdates();
     assert.equal(offline.ok, false);
     assert.equal(offline.currentVersion, localVer);
+  });
+
+  await test('12.8 跨时间语义联想桥（Semantic Echo）高阈值筛选、时间门槛与 7 天防复读冷却', async () => {
+    const store = testConfig(makeTempDir('xj-v12-'), {
+      memory: { enabled: true },
+      embedding: { mode: 'bge-local', baseUrl: 'http://127.0.0.1:8098', enabled: true },
+    });
+    const vecFetch = async (url, init) => {
+      if (String(url).includes('/models')) return { ok: true, json: async () => ({ data: [{ id: 'bge-m3' }] }) };
+      const body = JSON.parse(String(init?.body || '{}'));
+      const txt = String(body.input?.[0] || body.input || '');
+      const vec = /东京巨蛋|黑铁笼|Ado/.test(txt) ? [1, 0, 0] : [0, 1, 0];
+      return { ok: true, json: async () => ({ data: [{ embedding: vec }], model: 'bge-m3' }) };
+    };
+    const mem = createMemoryEngine(store, { fetchImpl: vecFetch });
+    const oldMem = mem.addMemory({ title: 'Ado 黑铁笼舞台', text: '老爹很喜欢 Ado 的黑铁笼现场唱功', visibility: 'private', platform: 'direct', scopeKey: 'direct', sourceKind: 'manual', asyncEmbed: false });
+    await mem.upsertVector(oldMem.id, 'Ado 黑铁笼舞台');
+
+    // 刚写入的新鲜记忆（0 天前）不应命中 3 天时间门槛
+    const tooFresh = await mem.findSemanticEchoes({ text: 'Ado 东京巨蛋巡演新消息', minSimilarity: 0.74, minAgeDays: 3 });
+    assert.equal(tooFresh.length, 0, '刚聊过的新鲜记忆不应触发跨时间联想');
+
+    // 模拟 5 天后看到字面不同但向量高度共鸣的新内容 -> 命中！
+    const echoes = await mem.findSemanticEchoes({ text: 'Ado 东京巨蛋巡演新消息', minSimilarity: 0.74, minAgeDays: 3, nowMs: Date.now() + 5 * 86_400_000 });
+    assert.equal(echoes.length, 1);
+    assert.equal(echoes[0].id, oldMem.id);
+    assert.ok(echoes[0].similarity >= 0.74 && echoes[0].ageDays >= 5);
+
+    // 7 天单条防复读冷却
+    const pool = createInnerThoughtsPool({ dataDir: store.dataDir });
+    const t0 = Date.now();
+    const first = pool.addThought({ topic: 'Ado', thought: '突然想起老爹聊过黑铁笼舞台', source: 'semantic_echo', sourceMemoryId: oldMem.id, cooldownDays: 7, nowMs: t0 });
+    assert.ok(first);
+    const repeat = pool.addThought({ topic: 'Ado', thought: '又想起老爹聊过黑铁笼舞台', source: 'semantic_echo', sourceMemoryId: oldMem.id, cooldownDays: 7, nowMs: t0 + 2 * 86_400_000 });
+    assert.equal(repeat, null, '7 天冷却期内同一条老记忆不得重复触发联想');
+    const afterCd = pool.addThought({ topic: 'Ado', thought: '隔了一周又想起黑铁笼', source: 'semantic_echo', sourceMemoryId: oldMem.id, cooldownDays: 7, nowMs: t0 + 8 * 86_400_000 });
+    assert.ok(afterCd, '超过 7 天冷却期后允许再次自然触发');
   });
 }

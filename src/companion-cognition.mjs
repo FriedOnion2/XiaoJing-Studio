@@ -91,7 +91,7 @@ export function createInnerThoughtsPool({ dataDir, traceHub = null } = {}) {
   }
 
   function save(list) {
-    const trimmed = (list || []).slice(-24);
+    const trimmed = (list || []).slice(-32);
     atomicWriteFile(file, `${JSON.stringify(trimmed, null, 2)}\n`, { mode: 0o600 });
     return trimmed;
   }
@@ -104,17 +104,25 @@ export function createInnerThoughtsPool({ dataDir, traceHub = null } = {}) {
     return Number((base * Math.exp(-ageH / ttlH)).toFixed(3));
   }
 
-  function addThought({ topic = '', thought = '', motivation = 0.68, source = 'browse', ttlHours = 18 } = {}) {
+  function addThought({ topic = '', thought = '', motivation = 0.68, source = 'browse', ttlHours = 18, sourceMemoryId = '', cooldownDays = 7, nowMs = Date.now() } = {}) {
     const cleanThought = String(thought || '').trim().slice(0, 220);
     if (cleanThought.length < 4) return null;
     const cleanTopic = String(topic || '').trim().slice(0, 60);
-    const nowIso = new Date().toISOString();
+    const cleanMemId = String(sourceMemoryId || '').trim().slice(0, 64);
+    const nowIso = new Date(nowMs).toISOString();
     const list = load();
+    // 同一条老记忆在冷却期内（默认 7 天）不重复触发“灵光一闪”，防反复翻旧账
+    if (cleanMemId) {
+      const cdMs = Math.max(1, Number(cooldownDays) || 7) * 86_400_000;
+      const recentSameMem = list.find((x) => x.sourceMemoryId === cleanMemId && Number.isFinite(Date.parse(x.updatedAt || x.createdAt || '')) && (nowMs - Date.parse(x.updatedAt || x.createdAt || '')) < cdMs);
+      if (recentSameMem) return null;
+    }
     const existing = list.find((x) => !x.spoken && ((cleanTopic && x.topic === cleanTopic) || x.thought === cleanThought));
     if (existing) {
       existing.motivation = Math.min(1, Number(existing.motivation || 0.6) + 0.14);
       existing.thought = cleanThought;
       existing.updatedAt = nowIso;
+      if (cleanMemId && !existing.sourceMemoryId) existing.sourceMemoryId = cleanMemId;
       save(list);
       return existing;
     }
@@ -124,6 +132,7 @@ export function createInnerThoughtsPool({ dataDir, traceHub = null } = {}) {
       thought: cleanThought,
       motivation: Math.max(0.1, Math.min(1, Number(motivation) || 0.68)),
       source: String(source || 'browse').slice(0, 32),
+      ...(cleanMemId ? { sourceMemoryId: cleanMemId } : {}),
       ttlHours: Math.max(2, Math.min(72, Number(ttlHours) || 18)),
       spoken: false,
       createdAt: nowIso,

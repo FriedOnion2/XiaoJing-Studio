@@ -389,6 +389,47 @@ export function createAutonomousLoop({
     }
     let biliVideos = shouldBili ? await browseBiliCandidates(corrId) : [];
 
+    // 跨时间语义联想桥（Semantic Echo）：仅对高信任且距今 >= 3 天的老记忆做高阈值 (>=0.74) 只读比对，
+    // 命中后带 sourceMemoryId 写入内心念头池（7 天防复读冷却），零新表且绝不篡改老记忆
+    let semanticEchoBlock = '';
+    const echoSeedTitle = browseResult?.ok
+      ? String(browseResult.picked?.title || browseResult.topic || '').trim()
+      : String(biliVideos[0]?.title || '').trim();
+    const echoSeedText = browseResult?.ok
+      ? `${echoSeedTitle} ${String(browseResult.cardText || '').slice(0, 320)}`
+      : (biliVideos[0] ? `${echoSeedTitle} ${String(biliVideos[0].desc || '').slice(0, 260)}` : '');
+    if (echoSeedText.trim().length >= 10 && typeof memoryEngine?.findSemanticEchoes === 'function') {
+      const ownerPrivateKeysForEcho = ['direct', 'pet', ...(cfg.qq?.ownerQQ ? [`private:${String(cfg.qq.ownerQQ)}`] : [])];
+      const echoes = await memoryEngine.findSemanticEchoes({
+        text: echoSeedText,
+        viewer: { includeGlobal: true, privateKeys: ownerPrivateKeysForEcho },
+        minSimilarity: 0.74,
+        minAgeDays: 3,
+        limit: 1,
+        highTrustOnly: true,
+      }).catch(() => []);
+      if (echoes.length > 0) {
+        const ec = echoes[0];
+        const addedEcho = innerThoughts.addThought({
+          topic: ec.title || echoSeedTitle.slice(0, 30),
+          thought: `看到《${echoSeedTitle.slice(0, 32)}》突然想起 ${ec.ageDays} 天前和老爹聊过的「${(ec.title || ec.text).slice(0, 48)}」`,
+          motivation: 0.78,
+          source: 'semantic_echo',
+          sourceMemoryId: ec.id,
+          cooldownDays: 7,
+        });
+        if (addedEcho) {
+          semanticEchoBlock = `【跨时间语义联想（仅作自然灵感，不要生硬背诵）】\n刚才看《${echoSeedTitle.slice(0, 40)}》时，让你突然联想起 ${ec.ageDays} 天前和老爹的这段旧记忆（相似度 ${ec.similarity}）：「${ec.title ? `${ec.title}：` : ''}${ec.text.slice(0, 140)}」。如果真觉得有意思，可以自然顺口提一句，别硬扯。`;
+          traceHub.record({
+            correlationId: corrId,
+            channel: 'autonomous',
+            stage: 'info',
+            summary: `跨时间语义联想命中（sim=${ec.similarity} · ${ec.ageDays}天前）：《${echoSeedTitle.slice(0, 24)}》↔「${(ec.title || ec.text).slice(0, 24)}」`,
+          });
+        }
+      }
+    }
+
     async function finishWake(result, { forceLlmConsolidate = false } = {}) {
       if (memoryLifecycle && (fromTimer || consolidate || forceLlmConsolidate || memoryLifecycle.status().stagingCount > 0)) {
         const useMemLlm = forceLlmConsolidate || Boolean(configStore.load().memory?.llm?.autoConsolidateWithLlm);
@@ -583,6 +624,7 @@ export function createAutonomousLoop({
       extraContext: [
         biliDmBlock,
         biliBlock,
+        semanticEchoBlock,
         recentSentBlock,
         local.wakeCard ? `【交接卡 WAKE-CARD】\n${local.wakeCard.slice(0, 1400)}` : '',
         local.dailyBrowse ? `【今日上网日报】\n${local.dailyBrowse.slice(0, 800)}` : '',

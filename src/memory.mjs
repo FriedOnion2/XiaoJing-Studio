@@ -1517,12 +1517,82 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     }, { readonly: true });
   }
 
+  /**
+   * 跨时间语义联想桥（Semantic Echo，严格只读不篡改老记忆）：
+   * 拿刚看到的新内容向量，扫描距今 >= minAgeDays 天的老记忆（默认仅高信任私域），
+   * 仅返回相似度 >= minSimilarity（默认 0.74）的真正跨时间强共鸣。
+   */
+  async function findSemanticEchoes({
+    text = '',
+    viewer = { includeGlobal: true, privateKeys: ['direct', 'pet'] },
+    minSimilarity = 0.74,
+    minAgeDays = 3,
+    limit = 2,
+    highTrustOnly = true,
+    timeoutMs = 900,
+    nowMs = Date.now(),
+  } = {}) {
+    const clean = String(text || '').trim().slice(0, 600);
+    if (clean.length < 8) return [];
+    const snap = withDb((db, file) => snapshotCache.getSnapshot(db, file, {
+      decodeEventRow,
+      projectMemoryEvents,
+      itemText,
+      tokenize,
+      decodeVector,
+      needVectors: true,
+    }), { readonly: true });
+    if (!snap || !snap.vectorsById || snap.vectorsById.size === 0) return [];
+
+    let timerId = null;
+    const qEmb = await Promise.race([
+      Promise.resolve().then(() => embedText(clean)).catch(() => null),
+      new Promise((resolve) => {
+        timerId = setTimeout(() => resolve(null), Math.max(150, Math.min(3500, Number(timeoutMs) || 900)));
+        timerId.unref?.();
+      }),
+    ]);
+    if (timerId) clearTimeout(timerId);
+    const qVec = qEmb?.vector || null;
+    if (!qVec) return [];
+    const qModel = String(qEmb?.model || '').trim().toLowerCase();
+    const minSim = Math.max(0.6, Math.min(0.95, Number(minSimilarity) || 0.74));
+    const minAgeMs = Math.max(0, Number(minAgeDays) || 3) * 86_400_000;
+    const hits = [];
+
+    for (const it of snap.activeAndArchived) {
+      if (it.status !== 'active' && it.status !== 'archived') continue;
+      if (highTrustOnly && it.trustLevel !== 'high') continue;
+      if (!matchesViewerScope(it.scope, viewer)) continue;
+      const ts = Date.parse(it.occurredAt || it.updatedAt || '');
+      if (!Number.isFinite(ts) || (nowMs - ts) < minAgeMs) continue;
+      const sv = snap.vectorsById.get(it.id);
+      if (!sv || sv.vec.length !== qVec.length) continue;
+      const sm = String(sv.model || '').trim().toLowerCase();
+      if (qModel && sm && sm !== qModel && !(sm.includes('bge-m3') && qModel.includes('bge-m3'))) continue;
+      const sim = cosine(qVec, sv.vec);
+      if (sim < minSim) continue;
+      hits.push({
+        id: it.id,
+        title: String(it.payload?.title || '').trim(),
+        text: String(it.payload?.text || '').trim().slice(0, 200),
+        similarity: Number(sim.toFixed(4)),
+        occurredAt: it.occurredAt || it.updatedAt,
+        ageDays: Math.floor((nowMs - ts) / 86_400_000),
+        status: it.status,
+      });
+    }
+    hits.sort((a, b) => b.similarity - a.similarity);
+    return hits.slice(0, Math.max(1, Math.min(5, Number(limit) || 2)));
+  }
+
   return {
     dbPath,
     stats,
     listItems,
     getTimeline,
     recall,
+    findSemanticEchoes,
     addMemory,
     updateMemoryAction,
     upsertVector,
