@@ -217,9 +217,8 @@ export function createAutonomousLoop({
     const shHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
     const quietNow = fromTimer && !forcePush && withBili === null
       && isWithinQuietHours(shHour, cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
-    const INTERNAL_MAINT_LOOP_RE = /等待老爹反馈|排查|核查|落库|双份|跨端|四端|熔断|退避|归档|自检|摘要窗口|去重|通道|超时|retcode|DSH|源码|机制|日志|脚本|bug/i;
     const openQuestionLoops = (memoryLifecycle?.listOpenLoops?.({ status: 'open' }) || [])
-      .filter((lp) => !INTERNAL_MAINT_LOOP_RE.test(String(lp?.text || '')));
+      .filter((lp) => !/等待老爹反馈|核查.*(?:机制|代码|日志|归档)/.test(String(lp?.text || '')));
     const topThoughtForWake = innerThoughts.pickBestThought({ minMotivation: 0.2 });
     const autonomyDecision = personaAutonomy?.decideAutonomousFocus?.({
       quietNow,
