@@ -233,6 +233,7 @@ export function createXiaoJingApp({
   });
 
   const directChatService = createDirectChatService({
+    watchTogether,
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
     memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
     egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore, reminderService, screenWatcher, qqService, selfEvolution, videoWatcher, personaAutonomy,

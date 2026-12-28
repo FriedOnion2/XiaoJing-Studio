@@ -6,6 +6,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline';
 
 const DEFAULT_ASR_DIR = 'F:\\whale-asr';
 const DEFAULT_ASR_URL = 'http://127.0.0.1:8096';
@@ -22,6 +24,42 @@ export function createSystemAudioService({
   let managedProc = null;
   let lastSeqId = 0;
   const transcriptRing = [];
+  let generation = 0;
+  let onSignal;
+  let previousLevel;
+  let allowAudio;
+  let meter = null;
+  function stopMeter() {
+    meter?.kill();
+    meter = null;
+  }
+
+  function startMeter(epoch) {
+    const python = path.join(asrDir, '.venv', 'Scripts', 'python.exe');
+    if (!onSignal || (spawnImpl === spawn && (process.platform !== 'win32' || !fs.existsSync(python)))) return;
+    const script = fileURLToPath(new URL('./audio-meter.py', import.meta.url));
+    const child = meter = spawnImpl(python, ['-I', script, state.targetProcess],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    child.on('error', () => {});
+    child.on('close', () => {
+      if (meter === child) {
+        meter = null;
+        traceHub?.record({ channel: 'direct', stage: 'info', level: 'warn', summary: '音量计已退出，保留转写事件检测' });
+      }
+    });
+    createInterface({ input: child.stdout }).on('line', line => {
+      if (generation !== epoch) return;
+      if (allowAudio && !allowAudio()) { previousLevel = undefined; return; }
+      const peak = Number(line);
+      if (!Number.isFinite(peak)) return;
+      if (peak > 0.35 && peak > 3 * previousLevel) onSignal?.({ audioSpike: true });
+      previousLevel = peak;
+    });
+  }
+  function dialogueDensity() {
+    const recent = transcriptRing.filter(x => Date.now() - x.at < 8000);
+    return recent.length >= 3 || recent.reduce((n,x) => n + x.text.length, 0) >= 36 ? 'high' : 'low';
+  }
 
   const state = {
     active: false,
@@ -104,27 +142,35 @@ export function createSystemAudioService({
     state.totalSpoken += 1;
     state.lastLine = clean;
     state.lastAt = new Date(now).toISOString();
-    transcriptRing.push({ text: clean, at: now });
+    transcriptRing.push({ text: clean, at: now, manual: Boolean(meta.manual) });
     while (transcriptRing.length > 30 || (transcriptRing.length && (now - transcriptRing[0].at) > 120_000)) {
       transcriptRing.shift();
     }
     traceHub?.record({ channel: 'direct', stage: 'watch_audio', summary: `听到台词：${clean}`, meta });
   }
 
-  async function pollOnce() {
+  async function pollOnce(epoch) {
     try {
       const res = await fetchImpl(`${resolveBaseUrl()}/v1/listen/poll?sinceId=${lastSeqId}`, { signal: AbortSignal.timeout(4000) });
       const j = await res.json().catch(() => ({}));
-      if (!res.ok || !j?.ok) return;
+      if (epoch !== generation || !running || !res.ok || !j?.ok) return;
       if (j.status) {
         state.gpuLoaded = Boolean(j.status.gpuLoaded);
         state.lastError = String(j.status.lastError || '');
       }
       const items = Array.isArray(j.items) ? j.items : [];
+      let spike = false;
       for (const it of items) {
-        if (Number(it.id) > lastSeqId) lastSeqId = Number(it.id);
+        if (Number(it.id) <= lastSeqId) continue;
+        lastSeqId = Number(it.id);
+        if (allowAudio && !allowAudio()) continue;
+        const timestamp = Date.parse(it.at);
+        if (!Number.isFinite(timestamp) || Date.now() - timestamp <= 1500) {
+          spike ||= it.audioSpike === true || /哈哈哈|哇塞|啊啊|笑声|惊呼|laughter|scream/i.test([it.eventLabel, it.text].join(' '));
+        }
         pushUtterance(it.text, { engine: it.engine, elapsedMs: it.elapsedMs });
       }
+      if (spike) onSignal?.({ audioSpike: true });
       if (Number(j.lastId) > lastSeqId) lastSeqId = Number(j.lastId);
     } catch {}
   }
@@ -133,14 +179,23 @@ export function createSystemAudioService({
     if (!running) return;
     pollTimer = setTimeout(async () => {
       if (!running) return;
-      await pollOnce();
-      schedulePoll();
-    }, 1200);
+      const epoch = generation;
+      await pollOnce(epoch);
+      if (epoch === generation) schedulePoll();
+    }, 500);
     pollTimer.unref?.();
   }
 
-  async function start({ engine = 'funasr-nano', targetProcess = '', hotwords = [], gpuIdleSec = 120 } = {}) {
+  async function start({ engine = 'funasr-nano', targetProcess = '', hotwords = [], gpuIdleSec = 120, onSignal: notify, allowAudio: permitted } = {}) {
+    const epoch = ++generation;
+    stopMeter();
+    running = false;
+    clearTimeout(pollTimer);
+    onSignal = notify;
+    allowAudio = permitted;
+    previousLevel = undefined;
     const h = await ensureLocalAsrRunning();
+    if (generation !== epoch) return getStatus();
     if (!h.ok || !h.ready) {
       state.active = false;
       return getStatus();
@@ -154,22 +209,29 @@ export function createSystemAudioService({
       signal: AbortSignal.timeout(8000),
     });
     const j = await res.json().catch(() => ({}));
+    if (generation !== epoch) return getStatus();
     if (!res.ok || !j?.ok) {
       state.lastError = String(j?.error || `HTTP ${res.status}`);
       state.active = false;
       return getStatus();
     }
-    lastSeqId = Number(j?.status?.utteranceCount || lastSeqId);
+    lastSeqId = Number(j?.status?.utteranceCount ?? 0);
     state.active = true;
     state.lastError = '';
     if (!running) {
       running = true;
       schedulePoll();
+      startMeter(epoch);
     }
     return getStatus();
   }
 
   function stop() {
+    stopMeter();
+    generation++;
+    onSignal = allowAudio = undefined;
+    transcriptRing.splice(0, transcriptRing.length, ...transcriptRing.filter(x => x.manual));
+    state.lastLine = '';
     running = false;
     state.active = false;
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
@@ -195,7 +257,7 @@ export function createSystemAudioService({
         signal: AbortSignal.timeout(15000),
       });
       const j = await res.json().catch(() => ({}));
-      if (res.ok && j?.ok && !j.silent && j.text) pushUtterance(j.text, { elapsedMs: j.elapsedMs || 0 });
+      if (res.ok && j?.ok && !j.silent && j.text) pushUtterance(j.text, { manual: true, elapsedMs: j.elapsedMs || 0 });
       return j;
     } catch (err) {
       return { ok: false, error: String(err?.message || err) };
@@ -212,6 +274,7 @@ export function createSystemAudioService({
   }
 
   return {
+    dialogueDensity,
     probeHealth,
     ensureLocalAsrRunning,
     listAudioProcesses,

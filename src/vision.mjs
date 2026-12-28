@@ -9,6 +9,8 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { AGY_AUTH_RE, resolveAgyBinary } from './agy-cli.mjs';
@@ -58,21 +60,81 @@ function sniffImageMagic(buf) {
 export function createVisionEngine({ configStore, traceHub = null, budgetLedger = null, fetchImpl = globalThis.fetch, spawnImpl = spawn, lookupImpl = undefined, sharedAgyAuthState = null }) {
   const agyAuthState = sharedAgyAuthState || { blockedUntil: 0 };
   const AGY_AUTH_COOLDOWN_MS = 30 * 60 * 1000;
+
+  function directGetBuffer(urlStr, headers = {}, timeoutMs = 12000) {
+    // Windows 下腾讯 NT 图床会拒绝 Node OpenSSL 3.5 的 ClientHello，优先用系统 curl.exe (Schannel TLS) 绕过代理直连
+    if (process.platform === 'win32') {
+      return new Promise((resolve, reject) => {
+        const args = ['--noproxy', '*', '-sS', '-L', '--max-time', String(Math.max(4, Math.ceil(timeoutMs / 1000))), '--max-filesize', String(MAX_IMAGE_BYTES)];
+        for (const [k, v] of Object.entries(headers || {})) {
+          if (v) args.push('-H', `${k}: ${String(v).replace(/[\r\n]/g, ' ')}`);
+        }
+        args.push('--', urlStr);
+        const child = spawnImpl('curl.exe', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        if (!child || !child.stdout) return reject(new Error('curl unavailable'));
+        const chunks = [];
+        let total = 0;
+        let errText = '';
+        const timer = setTimeout(() => { try { child.kill(); } catch {}; reject(new Error('curl image timeout')); }, timeoutMs + 2000);
+        child.stdout.on('data', (c) => {
+          total += c.length;
+          if (total > MAX_IMAGE_BYTES) { try { child.kill(); } catch {}; return; }
+          chunks.push(c);
+        });
+        child.stderr?.on('data', (c) => { errText += c.toString('utf8'); });
+        child.on('error', (e) => { clearTimeout(timer); reject(e); });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          if (code === 0 && chunks.length) resolve({ ct: '', buf: Buffer.concat(chunks) });
+          else reject(new Error(errText.trim().slice(0, 120) || `curl exit ${code}`));
+        });
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const u = new URL(urlStr);
+      const mod = u.protocol === 'http:' ? http : https;
+      const req = mod.get(u, { headers, timeout: timeoutMs }, (res) => {
+        if (res.statusCode < 200 || res.statusCode >= 300) { res.resume(); return reject(new Error(`HTTP ${res.statusCode}`)); }
+        const chunks = [];
+        let total = 0;
+        res.on('data', (c) => {
+          total += c.length;
+          if (total > MAX_IMAGE_BYTES) { req.destroy(new Error('image too large')); return; }
+          chunks.push(c);
+        });
+        res.on('end', () => resolve({ ct: String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase(), buf: Buffer.concat(chunks) }));
+        res.on('error', reject);
+      });
+      req.on('timeout', () => req.destroy(new Error('direct image download timeout')));
+      req.on('error', reject);
+    });
+  }
+
   async function downloadImageToDir(rawUrl, destDir, idx, headers = {}) {
     const cleanUrl = normalizeMediaUrl(rawUrl);
     if (!cleanUrl) return null;
     ensureDomesticNoProxy();
     await assertSafePublicUrl(cleanUrl, { lookupImpl });
+    const reqHeaders = {
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      ...headers,
+    };
+    const saveBuf = (buf, ct) => {
+      if (!buf.length) return null;
+      const magic = sniffImageMagic(buf);
+      if (!magic && ct && !ct.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(cleanUrl)) return null;
+      const ext = magic?.ext || EXT_BY_MIME[ct] || (ct.startsWith('image/') ? '.jpg' : guessExtFromUrl(cleanUrl));
+      const name = `img-${idx}${ext}`;
+      fs.writeFileSync(path.join(destDir, name), buf);
+      return { name, mime: magic?.mime || MIME_BY_EXT[ext] || 'image/jpeg', base64: buf.toString('base64') };
+    };
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         const { res } = await safeFetchPublic(cleanUrl, {
           fetchImpl,
           lookupImpl,
           timeoutMs: 12000,
-          headers: {
-            'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-            ...headers,
-          },
+          headers: reqHeaders,
         });
         if (!res.ok) {
           if (attempt === 0 && (res.status >= 500 || res.status === 429)) {
@@ -83,14 +145,16 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
         }
         const ct = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
         const buf = await readResponseBytesLimited(res, MAX_IMAGE_BYTES);
-        if (!buf.length) return null;
-        const magic = sniffImageMagic(buf);
-        if (!magic && ct && !ct.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(cleanUrl)) return null;
-        const ext = magic?.ext || EXT_BY_MIME[ct] || (ct.startsWith('image/') ? '.jpg' : guessExtFromUrl(cleanUrl));
-        const name = `img-${idx}${ext}`;
-        fs.writeFileSync(path.join(destDir, name), buf);
-        return { name, mime: magic?.mime || MIME_BY_EXT[ext] || 'image/jpeg', base64: buf.toString('base64') };
+        return saveBuf(buf, ct);
       } catch (err) {
+        // 腾讯/国内图床经由代理发生 TLS 断开时，自动用原生 node:https 绕过代理直连兜底
+        if (fetchImpl === globalThis.fetch && /qq\.com|qpic\.cn|hdslb\.com|TLS|socket disconnected/i.test(`${cleanUrl} ${err?.cause?.message || err?.message || ''}`)) {
+          try {
+            const direct = await directGetBuffer(cleanUrl, reqHeaders, 12000);
+            const saved = saveBuf(direct.buf, direct.ct);
+            if (saved) return saved;
+          } catch {}
+        }
         if (attempt === 0) {
           await new Promise((r) => setTimeout(r, 300));
           continue;
@@ -113,14 +177,14 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     return { name, mime, base64: cleanB64 };
   }
 
-  function callAgyVisionOnce({ bin, model, cwd, promptText, timeoutMs = 45000 }) {
+  function callAgyVisionOnce({ signal, bin, model, cwd, promptText, timeoutMs = 45000 }) {
     const sec = Math.max(15, Math.round(timeoutMs / 1000));
     const args = ['--model', model, '--disable-slash-commands', '--output-format', 'text', '--print-timeout', `${sec}s`, '-p', promptText];
     return new Promise((resolve, reject) => {
       let out = '';
       let errOut = '';
       let done = false;
-      const child = spawnImpl(bin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      const child = spawnImpl(bin, args, { signal, cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       const timer = setTimeout(() => {
         if (done) return;
         done = true;
@@ -164,7 +228,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     });
   }
 
-  async function callVisionTarget({ target, staged, stageDir, prompt, channel }) {
+  async function callVisionTarget({ signal, target, staged, stageDir, prompt, channel }) {
     const budgetChannel = channel === 'system' ? 'direct' : channel;
     const gate = budgetLedger?.checkGate?.(budgetChannel);
     if (gate?.blocked) {
@@ -182,7 +246,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
       const resolved = resolveAgyBinary(provider?.cliPath || '');
       if (!resolved.found && spawnImpl === spawn) throw new Error('agy_not_found');
       const fullPrompt = `请调用文件读取工具查看当前目录下的图片文件：${staged.map((s) => s.name).join('、')}。\n${prompt}\n要求：只输出你实际看到的客观描述，不要输出文件路径或链接，不要编造看不清的细节。`;
-      return callAgyVisionOnce({ bin: resolved.bin || 'agy', model: provider.model, cwd: stageDir, promptText: fullPrompt, timeoutMs: Number(provider.timeoutMs || 45000) });
+      return callAgyVisionOnce({ signal, bin: resolved.bin || 'agy', model: provider.model, cwd: stageDir, promptText: fullPrompt, timeoutMs: Number(provider.timeoutMs || 45000) });
     }
     const base = String(provider.baseURL || '').replace(/\/+$/, '');
     if (!/^https?:\/\//i.test(base)) throw new Error('识图外部 API baseURL 无效');
@@ -197,7 +261,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
       temperature: 0.2,
       maxTokens: Number(provider.maxTokens || 600),
       stream: false,
-      signal: AbortSignal.timeout(Math.max(5000, Number(provider.timeoutMs || 45000))),
+      signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(Math.max(5000, Number(provider.timeoutMs || 45000)))]),
       fetchImpl,
     });
     const pt = Number(out.usage?.prompt_tokens || 300);
@@ -216,6 +280,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     model = '',
     fallbackModel = '',
     role = 'vision',
+    signal,
     channel = 'system',
     correlationId = '',
   } = {}) {
@@ -274,10 +339,12 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
       let lastErr = null;
       for (const t of targets) {
         try {
+          signal?.throwIfAborted();
           usedModel = t.provider?.model || usedModel;
-          description = await callVisionTarget({ target: t, staged, stageDir, prompt, channel });
+          description = await callVisionTarget({ signal, target: t, staged, stageDir, prompt, channel });
           if (description) break;
         } catch (err) {
+          signal?.throwIfAborted();
           lastErr = err;
           if (err?.budgetBlocked) break;
         }

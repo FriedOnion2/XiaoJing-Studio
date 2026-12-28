@@ -69,6 +69,9 @@ export function createCompanionRoutes({
       const body = await readJsonBody(req);
       const status = watchTogether.start({
         mode: body.mode || 'watch',
+        userFocused: body.userFocused === true,
+        spoilerRisk: body.spoilerRisk === true,
+        dialogueDensity: body.dialogueDensity,
         targetWindow: body.targetWindow || '',
         withAudio: Boolean(body.withAudio),
         asrEngine: body.asrEngine || 'funasr-nano',

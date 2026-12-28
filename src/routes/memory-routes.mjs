@@ -1,3 +1,4 @@
+import { createRelationshipHistory } from '../relationship-history.mjs';
 import { importMemoriesIncremental } from '../memory-import.mjs';
 import { createDreamDiary, executeTargetedForget } from '../dream-and-forget.mjs';
 import { buildLegacyCapsule, publishLegacyCapsule } from '../legacy-capsule.mjs';
@@ -6,6 +7,7 @@ import { readJsonBody, sendJson } from './http.mjs';
 export function createMemoryRoutes({
   configStore, traceHub, memoryEngine, memoryVault, memoryLifecycle, personaAutonomy = null, personaEngine = null, stickerStore = null,
 }) {
+  const relationship = createRelationshipHistory({ dataDir: configStore.dataDir });
   const dreamDiary = createDreamDiary({
     dataDir: configStore.dataDir,
     memoryEngine,
@@ -13,6 +15,18 @@ export function createMemoryRoutes({
     traceHub,
   });
   return [
+    ['GET /api/memory/relationship', async (_req, res) => {
+      sendJson(res, 200, { ok: true, ...relationship.list() });
+    }],
+    ['PATCH /api/memory/relationship', async (req, res) => {
+      const body = await readJsonBody(req);
+      const ok = relationship.update(body.id, body);
+      sendJson(res, ok ? 200 : 400, { ok });
+    }],
+    ['DELETE /api/memory/relationship', async (_req, res, urlObj) => {
+      const ok = !!relationship.remove(urlObj.searchParams.get('id'));
+      sendJson(res, ok ? 200 : 404, { ok });
+    }],
     ['GET /api/memory/list', async (_req, res, urlObj) => {
       const status = urlObj.searchParams.get('status') || 'active';
       const scope = urlObj.searchParams.get('scope') || 'all';

@@ -1,3 +1,4 @@
+import { createTurnTrace } from './trace.mjs';
 /**
  * 独立 SnowLuma OneBot v11 直连模块（完全不依赖 DSH / SurfCore bridge）。
  *
@@ -30,9 +31,19 @@ import { prepareOutboundImages } from './outbound-image.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from './persona-autonomy.mjs';
 import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
-import { reconsiderMemoryContext } from './companion-cognition.mjs';
+import { createRelationshipHistory } from './relationship-history.mjs';
+import { gateChatMemory, reconsiderMemoryContext } from './companion-cognition.mjs';
 import { createVersionChecker, hasVersionQueryIntent } from './version-check.mjs';
 import { extractRecordRefs, transcribeQqVoiceRefs } from './qq-voice-asr.mjs';
+import { createPrivateTurns, planNaturalBubbles, waitForBubble } from './conversation-turn.mjs';
+
+import { chooseExpressionMedium, shanghaiHour } from './expression-medium.mjs';
+export { chooseExpressionMedium };
+
+// Whole-reply checks catch leaks spanning a split. Repeat on each wire payload.
+function guardOutboundReply(text, options) {
+  return findOutboundLeaks(text, options);
+}
 
 function readOneBotAccountFiles(homeDir) {
   const candidates = [];
@@ -103,6 +114,7 @@ export function createQqOneBotService({
   onOwnerReply = null,
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
+  debounceMs, bubbleDelayMs, now,
   WebSocketImpl = globalThis.WebSocket,
 }) {
   let ws = null;
@@ -121,6 +133,7 @@ export function createQqOneBotService({
   const recentVisionCache = new Map(); // convKey -> { key: string, description: string, model: string, at: number }
   const convQueues = new Map(); // 按 convKey 串行处理，防连续消息竞态乱序
   const stats = { received: 0, filtered: 0, replied: 0, blockedByGuard: 0, errors: 0 };
+  const turns = createPrivateTurns({ debounceMs, now });
 
   function pushHistory(convKey, role, content) {
     const list = recentHistory.get(convKey) || [];
@@ -150,7 +163,7 @@ export function createQqOneBotService({
     return { wsUrl, httpUrl: httpUrl.replace(/\/+$/, ''), wsToken, httpToken };
   }
 
-  async function callOneBotHttp(action, params = {}) {
+  async function callOneBotHttp(action, params = {}, signal) {
     const { httpUrl, httpToken } = resolveConnectionParams();
     const headers = { 'content-type': 'application/json' };
     if (httpToken) headers.authorization = `Bearer ${httpToken}`;
@@ -158,11 +171,12 @@ export function createQqOneBotService({
       method: 'POST',
       headers,
       body: JSON.stringify(params),
-      signal: AbortSignal.timeout(10000),
+      signal: signal ?? AbortSignal.timeout(['get_msg', 'get_group_msg_history', 'get_image'].includes(action) ? 2500 : 10000),
     });
     if (!res.ok) throw new Error(`OneBot HTTP ${action} 返回 ${res.status}`);
     const body = await res.json().catch(() => ({}));
-    if (body.status !== 'ok' && body.retcode !== 0) {
+    if ((body.status !== 'ok' && body.retcode !== 0)
+        || body.status === 'failed' || (body.retcode != null && Number(body.retcode) !== 0)) {
       throw new Error(`OneBot ${action} 失败：retcode=${body.retcode} ${body.wording || ''}`);
     }
     return body.data;
@@ -224,7 +238,7 @@ export function createQqOneBotService({
     return { urls: outUrls, localFiles };
   }
 
-  async function handleOneBotEvent(event, eventEpoch = sessionEpoch) {
+  async function handleOneBotEvent(event, eventEpoch = sessionEpoch, { live = false } = {}) {
     if (!event || typeof event !== 'object') return;
     lastEventAt = new Date().toISOString();
 
@@ -239,11 +253,25 @@ export function createQqOneBotService({
 
     const isGroupEvt = event.message_type === 'group';
     const queueKey = isGroupEvt ? `group:${String(event.group_id ?? '')}` : `private:${String(event.user_id ?? '')}`;
+    if (event.message_type === 'private') {
+      const inbound = prepareInboundMessage(event, eventEpoch);
+      if (!inbound) return;
+      return turns.receive(queueKey, { message_id: event.message_id, event, inbound }, inbound.plainText, inbound.hasAnyImage,
+        (batch) => enqueue(queueKey, () => processOneBotMessageEvent(batch, eventEpoch)),
+        { legacy: !live });
+    }
+    return enqueue(queueKey, () => {
+      const inbound = prepareInboundMessage(event, eventEpoch);
+      if (inbound) return processOneBotMessageEvent([{ event, inbound }], eventEpoch);
+    });
+  }
+
+  async function enqueue(queueKey, run) {
     const prev = convQueues.get(queueKey) || Promise.resolve();
-    const task = prev.catch(() => {}).then(() => processOneBotMessageEvent(event, eventEpoch));
+    const task = prev.catch(() => {}).then(run);
     convQueues.set(queueKey, task);
     try {
-      await task;
+      return await task;
     } finally {
       if (convQueues.get(queueKey) === task) convQueues.delete(queueKey);
     }
@@ -262,7 +290,7 @@ export function createQqOneBotService({
     const groupId = isGroup ? String(event.group_id ?? '') : '';
     const convKey = isGroup ? `group:${groupId}` : `private:${senderId}`;
     const corrId = traceHub.newCorrelationId('qq');
-    const plainText = extractPlainTextFromOneBotMessage(event.message, event.raw_message);
+    const plainText = extractPlainTextFromOneBotMessage(event.message, event.raw_message ?? event.message);
     const imageRefs = extractImageRefsFromOneBotMessage(event.message, event.raw_message);
     const hasAnyImage = imageRefs.urls.length > 0 || imageRefs.files.length > 0;
 
@@ -320,7 +348,6 @@ export function createQqOneBotService({
         });
         return;
       }
-      if (hasAnyImage) recentImages.set(convKey, { urls: imageRefs.urls, files: imageRefs.files, at: Date.now() });
     }
 
     const recordRefs = extractRecordRefs(event);
@@ -330,21 +357,32 @@ export function createQqOneBotService({
       channel: 'qq',
       stage: 'received',
       summary: `收到${isGroup ? `群(${groupId})` : '私聊'}消息（${plainText.length}字${hasAnyRecord ? ' · 含语音' : ''}）`,
-      meta: { convKey, senderId, messageType: event.message_type, hasAnyRecord },
+      meta: { convKey, senderId, messageType: event.message_type, hasAnyRecord, messageId: event.message_id },
     });
 
     if (!plainText && !hasAnyImage && !hasAnyRecord) return null;
     return { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage, recordRefs, hasAnyRecord };
   }
-  async function processOneBotMessageEvent(event, eventEpoch = sessionEpoch) {
-    const inbound = prepareInboundMessage(event, eventEpoch);
-    if (!inbound) return;
-    let { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage, recordRefs, hasAnyRecord } = inbound;
-
+  async function processOneBotMessageEvent(batch, eventEpoch) {
+    if (eventEpoch !== sessionEpoch) return;
+    const { event, inbound } = batch[0];
+    const { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId } = inbound;
+    const hasAnyImage = batch.some(({ inbound }) => inbound.hasAnyImage);
+    const hasAnyRecord = batch.some(({ inbound }) => inbound.hasAnyRecord);
+    const timing = createTurnTrace(traceHub, 'qq', corrId);
     try {
-      // 1.5 若收到 QQ 语音条（OneBot record），按需拉起本机 8096 ASR 模型转文字并并入本轮消息
-      let voiceContext = '';
-      if (hasAnyRecord) {
+      const historyTask = isGroup && groupAmbient?.getWindowCount?.(groupId) < 4
+        ? callOneBotHttp('get_group_msg_history', { group_id: Number(groupId), count: 10 }).catch(() => null)
+        : null;
+      const lines = [];
+      const voices = [];
+      let effectiveRefs = { urls: [], files: [] };
+      for (const { inbound: part } of batch) {
+        effectiveRefs.urls.push(...part.imageRefs.urls);
+        effectiveRefs.files.push(...part.imageRefs.files);
+        if (part.plainText) lines.push(part.plainText);
+        if (!part.hasAnyRecord) continue;
+        const { recordRefs } = part;
         const asrRes = await transcribeQqVoiceRefs({
           recordRefs,
           callOneBotHttp,
@@ -356,47 +394,61 @@ export function createQqOneBotService({
           correlationId: corrId,
         });
         if (asrRes.ok && asrRes.text) {
-          plainText = plainText ? `${plainText}\n${asrRes.text}` : asrRes.text;
+          lines.push(asrRes.text);
           const vocalHints = [
             asrRes.emotionLabel && asrRes.emotion !== 'NEUTRAL' ? `声音情绪：${asrRes.emotionLabel}` : '',
             asrRes.eventLabel ? `声学事件：${asrRes.eventLabel}` : '',
           ].filter(Boolean).join(' · ');
-          voiceContext = `【对方刚发来一条 QQ 语音消息${vocalHints ? `（${vocalHints}）` : ''}，已由本机语音识别模型转写为文字】：${asrRes.text}`;
-        } else if (!plainText && !hasAnyImage) {
-          plainText = '[发来一条语音消息，但本机语音识别暂时没听清]';
-          voiceContext = `【对方刚发来一条 QQ 语音消息，但本机语音识别失败（${asrRes.error || '未知原因'}），请自然简短提示对方语音没听清】`;
+          voices.push(`【对方刚发来一条 QQ 语音消息${vocalHints ? `（${vocalHints}）` : ''}，已由本机语音识别模型转写为文字】：${asrRes.text}`);
+        } else if (!part.plainText && !part.hasAnyImage) {
+          lines.push('[发来一条语音消息，但本机语音识别暂时没听清]');
+          voices.push(`【对方刚发来一条 QQ 语音消息，但本机语音识别失败（${asrRes.error || '未知原因'}），请自然简短提示对方语音没听清】`);
         }
       }
+      let plainText = lines.join('\n');
+      const voiceContext = voices.join('\n');
+      if (hasAnyImage) recentImages.set(convKey, { ...effectiveRefs, at: Date.now() });
       // 2. 先提取同作用域的 OneBot 引用消息文本与图片（使短指代如“这个/那篇”能带上被引用上下文参与记忆召回）
       const wantSource = Boolean(imageSourceFinder && hasImageSourceIntent(plainText));
       const wantLook = hasImageLookIntent(plainText);
-      let effectiveRefs = { urls: [...imageRefs.urls], files: [...imageRefs.files] };
+
       let replyQuoteText = '';
       let replyQuoteContext = '';
-      if (Array.isArray(event.message)) {
-        const replySeg = event.message.find((s) => s?.type === 'reply' && s?.data?.id);
-        if (replySeg) {
-          try {
-            const refMsg = await callOneBotHttp('get_msg', { message_id: Number(replySeg.data.id) || replySeg.data.id });
-            const sameScope = isGroup
-              ? (refMsg?.message_type !== 'private' && (refMsg?.group_id == null || String(refMsg.group_id) === groupId))
-              : (refMsg?.message_type !== 'group' && refMsg?.group_id == null && (!refMsg?.user_id || String(refMsg.user_id) === senderId || String(refMsg.user_id) === selfId || String(refMsg?.target_id ?? '') === senderId));
-            if (sameScope) {
-              const refText = extractPlainTextFromOneBotMessage(refMsg?.message, refMsg?.raw_message).replace(/\[图片\]/g, '').trim();
-              if (refText) {
-                replyQuoteText = refText;
-                const refWho = refMsg?.sender?.card || refMsg?.sender?.nickname || '';
-                replyQuoteContext = `【对方正在引用回复的一条消息${refWho ? `（来自 ${refWho}）` : ''}：${refText.slice(0, 180)}】`;
-              }
-              if (!effectiveRefs.urls.length && !effectiveRefs.files.length) {
-                const refRefs = extractImageRefsFromOneBotMessage(refMsg?.message, refMsg?.raw_message);
-                if (refRefs.urls.length || refRefs.files.length) {
-                  effectiveRefs = refRefs;
-                  recentImages.set(convKey, { urls: refRefs.urls, files: refRefs.files, at: Date.now() });
-                }
-              }
+      const quoteIds = new Set();
+      for (const { event: source } of batch) {
+        const replies = Array.isArray(source.message)
+          ? source.message.filter((s) => s?.type === 'reply' && s?.data?.id)
+          : [...String(source.raw_message ?? source.message).matchAll(/\[CQ:reply,id=(-?\d+)/g)].map((m) => ({ data: { id: m[1] } }));
+        for (const seg of replies) quoteIds.add(String(seg.data.id));
+      }
+      // Keep citation order and share one deadline across the entire batch.
+      const ids = [...quoteIds];
+      const deadline = ids.length ? AbortSignal.timeout(2500) : null;
+      for (let i = 0; i < ids.length && !deadline.aborted; i += 4) {
+        const quoted = await Promise.all(ids.slice(i, i + 4).map(id =>
+          callOneBotHttp('get_msg', { message_id: Number(id) || id }, deadline).catch(() => null)));
+        for (const refMsg of quoted) {
+          if (!refMsg) continue;
+          const sameScope = isGroup
+            ? (refMsg?.message_type !== 'private' && (refMsg?.group_id == null || String(refMsg.group_id) === groupId))
+            : (refMsg?.message_type !== 'group' && refMsg?.group_id == null
+              && (String(refMsg?.user_id) === senderId
+                || ((!refMsg?.user_id || String(refMsg.user_id) === selfId)
+                  && (refMsg?.target_id == null || String(refMsg.target_id) === senderId))));
+          if (sameScope) {
+            const refText = extractPlainTextFromOneBotMessage(refMsg?.message, refMsg?.raw_message).replace(/\[图片\]/g, '').trim();
+            if (refText) {
+              replyQuoteText = [replyQuoteText, refText].filter(Boolean).join('\n');
+              const refWho = refMsg?.sender?.card || refMsg?.sender?.nickname || '';
+              replyQuoteContext += `【对方正在引用回复的一条消息${refWho ? `（来自 ${refWho}）` : ''}：${refText.slice(0, 180)}】`;
             }
-          } catch {}
+            const refRefs = extractImageRefsFromOneBotMessage(refMsg?.message, refMsg?.raw_message);
+            if (refRefs.urls.length || refRefs.files.length) {
+              effectiveRefs.urls.push(...refRefs.urls);
+              effectiveRefs.files.push(...refRefs.files);
+              recentImages.set(convKey, { ...effectiveRefs, at: Date.now() });
+            }
+          }
         }
       }
 
@@ -423,12 +475,29 @@ export function createQqOneBotService({
         recallQuery = `${recallQuery} ${memberHints}`.trim();
       }
 
-      const recalled = await memoryEngine.recall({
-        query: recallQuery,
-        viewer,
-        maxChars: isGroup ? (cfg.memory?.maxCharsGroup ?? 1600) : (cfg.memory?.maxCharsPrivate ?? 2200),
-        limit: cfg.memory?.recallLimit ?? 8,
-      });
+      const [recalled, online] = await timing.context(
+        () => memoryEngine.recall({
+          deferHeatRecord: true,
+          query: recallQuery,
+          viewer,
+          maxChars: isGroup ? (cfg.memory?.maxCharsGroup ?? 1600) : (cfg.memory?.maxCharsPrivate ?? 2200),
+          limit: cfg.memory?.recallLimit ?? 8,
+        }),
+        () => cfg.explore?.enabled !== false
+          ? gatherAutoOnlineContext({
+            text: plainText,
+            webExplorer,
+            biliExplorer,
+            egoExplorer: isOwnerPrivate ? egoExplorer : null,
+            visionEngine: cfg.vision?.enabled !== false ? visionEngine : null,
+            allowBrowser: isOwnerPrivate,
+            fetchImpl,
+            traceHub,
+            channel: 'qq',
+            correlationId: corrId,
+          })
+          : { text: '', info: null },
+      );
 
       traceHub.record({
         correlationId: corrId,
@@ -515,24 +584,11 @@ export function createQqOneBotService({
       }
 
       // 2.5 自动联网/网页/B站只读感知（仅直达目标前置秒查；主人私聊才放行真实浏览器 egoExplorer）
-      const online = cfg.explore?.enabled !== false
-        ? await gatherAutoOnlineContext({
-          text: plainText,
-          webExplorer,
-          biliExplorer,
-          egoExplorer: isOwnerPrivate ? egoExplorer : null,
-          visionEngine: cfg.vision?.enabled !== false ? visionEngine : null,
-          allowBrowser: isOwnerPrivate,
-          fetchImpl,
-          traceHub,
-          channel: 'qq',
-          correlationId: corrId,
-        })
-        : { text: '', info: null };
+
       // 重启/冷启动后内存滑窗偏少时，自动通过 OneBot 补拉最近 10 条群消息作为前情提要
-      if (isGroup && groupAmbient?.getWindowCount && groupAmbient.getWindowCount(groupId) < 4) {
+      if (historyTask) {
         try {
-          const histData = await callOneBotHttp('get_group_msg_history', { group_id: Number(groupId), count: 10 });
+          const histData = await historyTask;
           const msgs = Array.isArray(histData?.messages) ? histData.messages : [];
           for (const m of msgs.slice(-10)) {
             const uid = String(m?.user_id || '');
@@ -607,16 +663,25 @@ export function createQqOneBotService({
       const rawOpenLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
       const curMood = isOwnerPrivate ? (personaAutonomy?.load?.()?.mood || '') : '';
       const gatedMem = isOwnerPrivate
-        ? reconsiderMemoryContext({ queryText: plainText, mood: curMood, recalledText: recalled.text, openLoopsBlock: rawOpenLoopsBlock, channel: 'qq_private' })
-        : { openLoopsBlock: '', recalledText: recalled.text };
+        ? reconsiderMemoryContext({ queryText: plainText, mood: curMood, openLoopsBlock: rawOpenLoopsBlock, channel: 'qq_private' })
+        : { openLoopsBlock: '' };
       const autonomyBlock = isOwnerPrivate ? (personaAutonomy?.buildPromptBlock?.({ queryText: plainText, includePrivate: true }) || '') : '';
       const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
-      const combinedMemoryBlock = [autonomyBlock, semanticObs?.text, interestSelf, browseDigest, gatedMem.openLoopsBlock, crossDigest, gatedMem.recalledText, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+      const gate = gateChatMemory(recalled, {
+        autonomyBlock, semanticObs, interestSelf, browseDigest, openLoops: gatedMem.openLoopsBlock, crossDigest, vaultBridge,
+      }, {
+        queryText: plainText, mood: curMood, recentMessages: earlyHist,
+        viewer, forbiddenTopics: cfg.memory?.forbiddenTopics, doNotMention: cfg.memory?.doNotMention,
+      });
+      const relationship = isOwnerPrivate && configStore.dataDir ? createRelationshipHistory({ dataDir: configStore.dataDir }) : null;
+      const relationshipBlock = relationship?.buildRelationshipPromptBlock({ ...gate.context, channel: 'qq_private', isOwnerPrivate });
+      const combinedMemoryBlock = [gate.text, relationshipBlock, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
 
       const allowGroupMcp = Boolean(isGroup && mcpClient?.getServers?.().some((s) => s.allowInGroup));
       const allowThisMcp = isOwnerPrivate || allowGroupMcp;
       if (eventEpoch !== sessionEpoch) return;
-      const { result } = await runChatWithProactiveSearch({
+      recalled.recordUsedHeat?.(gate.usedIds);
+      const { result } = await timing.measure('llmMs', () => runChatWithProactiveSearch({
         llmEngine,
         personaEngine,
         webExplorer,
@@ -643,11 +708,12 @@ export function createQqOneBotService({
           selfEvolution,
           videoWatcher,
           memoryEngine,
+          memoryGateContext: gate.context,
           memoryViewer: viewer,
         } : {}),
         memoryBlock: combinedMemoryBlock,
         initialOnline: initialOnlineMerged,
-        messages: [...history, { role: 'user', content: userLine }],
+        messages: [...gate.filterHistory(history), { role: 'user', content: userLine }],
         userText: plainText,
         stream: false,
         allowProactive: cfg.explore?.enabled !== false,
@@ -657,7 +723,7 @@ export function createQqOneBotService({
         correlationId: corrId,
         fetchImpl,
         lookupImpl,
-      });
+      }));
 
       const stkOut = extractStickerDirectives(result.text);
       const imgOut = await prepareOutboundImages(stkOut.cleanText, { dataDir: configStore.dataDir, fetchImpl, lookupImpl });
@@ -686,10 +752,10 @@ export function createQqOneBotService({
       const parsedQqIntents = parseIntentDirectives(rawWithoutVoiceTag);
       const parsedQqMemos = parseMemoDirectives(parsedQqIntents.cleanedText);
       const parsedQqMood = parseMoodDirectives(parsedQqMemos.cleanedText);
-      if (isOwnerPrivate) {
+      function commitDeliveredTurn(delivered) {
+        if (!isOwnerPrivate) return;
         try { onOwnerReply?.('qq_private'); } catch {}
-      }
-      if (isOwnerPrivate && personaAutonomy) {
+        if (!personaAutonomy) return;
         const preMatchedIntentIds = (personaAutonomy.matchTriggeredIntents?.({ queryText: plainText, markFired: false }) || [])
           .slice(0, 3)
           .map((x) => x.id)
@@ -706,7 +772,7 @@ export function createQqOneBotService({
         if (personaAutonomy.commitOwnerTurn) {
           personaAutonomy.commitOwnerTurn({
             text: plainText,
-            replyText: parsedQqMood.cleanedText,
+            replyText: delivered,
             moodDirective: parsedQqMood.moodDirective,
             channel: 'qq_private',
           });
@@ -740,12 +806,13 @@ export function createQqOneBotService({
       }
 
       // 4. 出站安全硬闸
+      const guardOptions = {
+        isPublicOrGroup: isGroup || !isOwnerPrivate,
+        protectedIds: [...(qq.protectedIds || []), ...(qq.ownerQQ ? [qq.ownerQQ] : [])],
+        protectedNames: qq.protectedNames || [],
+      };
       if (replyText) {
-        const leaks = findOutboundLeaks(replyText, {
-          isPublicOrGroup: isGroup || !isOwnerPrivate,
-          protectedIds: [...(qq.protectedIds || []), ...(qq.ownerQQ ? [qq.ownerQQ] : [])],
-          protectedNames: qq.protectedNames || [],
-        });
+        const leaks = guardOutboundReply(replyText, guardOptions);
         if (leaks.length > 0) {
           stats.blockedByGuard += 1;
           traceHub.record({
@@ -765,92 +832,108 @@ export function createQqOneBotService({
         traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'filtered', summary: 'QQ 通道已停止，取消发送已生成的回复', meta: { convKey } });
         return;
       }
-      const segments = replyText
-        ? (qq.splitLongReplies !== false ? splitMessageBySentences(replyText, qq.maxSingleMessageChars || 450) : [replyText])
-        : [];
-
-      let sentAnySegment = false;
-      let sentVoiceOk = false;
-      if (isOwnerPrivate && replyText && (wantsVoiceByUser || wantsVoiceByTag) && ttsClient?.synthesize && ttsClient?.readAudioWithMime && cfg.tts?.enabled && cfg.tts?.mode !== 'browser') {
-        try {
-          const prosody = personaAutonomy?.getProsody?.() || {};
-          const syn = await ttsClient.synthesize(replyText, prosody);
-          const audioObj = syn?.key ? ttsClient.readAudioWithMime(syn.key) : null;
-          if (audioObj?.bytes?.length > 44 && audioObj.bytes.length <= 3 * 1024 * 1024) {
-            await callOneBotHttp('send_private_msg', {
-              user_id: Number(senderId),
-              message: [{ type: 'record', data: { file: `base64://${audioObj.bytes.toString('base64')}` } }],
-            });
-            sentAnySegment = true;
-            sentVoiceOk = true;
-          }
-        } catch (err) {
-          traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'info', level: 'warn', summary: `QQ 语音条发送降级为文字：${String(err?.message || err).slice(0, 100)}` });
-        }
-      }
-      if (!sentVoiceOk) {
-        for (const seg of segments) {
-          if (eventEpoch !== sessionEpoch) {
-            traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'filtered', summary: 'QQ 通道已停止，中止后续分段发送', meta: { convKey } });
-            return;
-          }
-          if (isGroup) {
-            await callOneBotHttp('send_group_msg', { group_id: Number(groupId), message: seg });
-          } else {
-            await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: seg });
-          }
-          sentAnySegment = true;
-        }
-      }
+      const segments = isGroup
+        ? (replyText ? (qq.splitLongReplies !== false ? splitMessageBySentences(replyText, qq.maxSingleMessageChars || 450) : [replyText]) : [])
+          .map(text => ({ text, delayMs: 0 }))
+        : planNaturalBubbles(replyText, { bubbleDelayMs, maxChars: qq.maxSingleMessageChars });
+      const turn = isGroup ? null : turns.token(convKey);
+      const cancelled = () => eventEpoch !== sessionEpoch || turn?.controller.signal.aborted;
+      const sent = [];
       let sentImagesCount = 0;
-      for (const img of imgOut.images) {
-        if (eventEpoch !== sessionEpoch) return;
-        const imgSeg = [{ type: 'image', data: { file: `base64://${img.buffer.toString('base64')}` } }];
-        if (isGroup) {
-          await callOneBotHttp('send_group_msg', { group_id: Number(groupId), message: imgSeg });
-        } else {
-          await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: imgSeg });
+      try {
+        if (isOwnerPrivate && replyText && (wantsVoiceByUser || wantsVoiceByTag) && ttsClient?.synthesize && ttsClient?.readAudioWithMime && cfg.tts?.enabled && cfg.tts?.mode !== 'browser') {
+          try {
+            const prosody = personaAutonomy?.getProsody?.() || {};
+            const syn = await timing.measure('ttsMs', () => ttsClient.synthesize(replyText, prosody));
+            const audioObj = syn?.key ? ttsClient.readAudioWithMime(syn.key) : null;
+            if (audioObj?.bytes?.length > 44 && audioObj.bytes.length <= 3 * 1024 * 1024) {
+              if (cancelled()) return;
+              await callOneBotHttp('send_private_msg', {
+                user_id: Number(senderId),
+                message: [{ type: 'record', data: { file: `base64://${audioObj.bytes.toString('base64')}` } }],
+              });
+              sent.push(replyText);
+            }
+          } catch (err) {
+            traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'info', level: 'warn', summary: `QQ 语音条发送降级为文字：${String(err?.message || err).slice(0, 100)}` });
+          }
         }
-        sentAnySegment = true;
-        sentImagesCount += 1;
-      }
-      if (!sentAnySegment) return;
+        if (!sent.length) {
+          for (const { text: seg, delayMs } of segments) {
+            if (delayMs) await waitForBubble(delayMs, turn);
+            if (cancelled()) return;
+            const leaks = guardOutboundReply(seg, guardOptions);
+            if (leaks.length) {
+              stats.blockedByGuard++;
+              traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'guard_blocked', summary: '分段安全检查拦截', meta: { convKey, leaks } });
+              return;
+            }
+            if (isGroup) {
+              await callOneBotHttp('send_group_msg', { group_id: Number(groupId), message: seg });
+            } else {
+              await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: seg });
+            }
+            sent.push(seg);
+          }
+        }
+        for (const img of imgOut.images) {
+          if (cancelled()) return;
+          const imgSeg = [{ type: 'image', data: { file: `base64://${img.buffer.toString('base64')}` } }];
+          if (isGroup) {
+            await callOneBotHttp('send_group_msg', { group_id: Number(groupId), message: imgSeg });
+          } else {
+            await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: imgSeg });
+          }
+          sentImagesCount += 1;
+        }
+      } finally {
+        // The next queue entry must see exactly the acknowledged prefix, even on HTTP failure.
+        if (sent.length || sentImagesCount) {
+          const recordedReply = sent.join('\n') || `[发送了 ${sentImagesCount} 张图片]`;
+          if (memoryLifecycle) {
+            memoryLifecycle.appendConversationTurn(historyKey, {
+              userContent: userLine, assistantContent: recordedReply, keepRecent: 12,
+              ...(isOwnerPrivate ? { ownerChannel: 'qq_private' } : {}),
+            });
+            memoryLifecycle.ingestChatTurn({
+              title: isGroup
+                ? (isOwnerInGroup ? `群聊(${groupId})·${ownerTitle}` : `群聊(${groupId})·${senderNick.slice(0, 18)}`)
+                : 'QQ私聊',
+              userText: plainText,
+              replyText: recordedReply,
+              speakerLabel: isOwnerPrivate
+                ? '老爹'
+                : (isOwnerInGroup ? `${ownerTitle}(群内)` : `群友「${senderNick.slice(0, 20)}」`),
+              visibility: isGroup ? 'group' : 'private',
+              platform: 'qq',
+              scopeKey: isGroup ? groupId : convKey,
+              sourceKind: isGroup ? 'qq_group' : (isOwnerPrivate ? 'qq_owner_private' : 'qq_private_guest'),
+              importanceBoost: isOwnerPrivate ? 10 : 0,
+              tags: isGroup ? [`member:${senderId}`, senderNick.slice(0, 20)] : [],
+            });
+          } else {
+            pushHistory(convKey, 'user', userLine);
+            pushHistory(convKey, 'assistant', recordedReply);
+          }
 
-      const recordedReply = replyText || `[发送了 ${sentImagesCount} 张图片]`;
-      if (memoryLifecycle) {
-        memoryLifecycle.appendConversationTurn(historyKey, {
-          userContent: userLine, assistantContent: recordedReply, keepRecent: 12,
-          ...(isOwnerPrivate ? { ownerChannel: 'qq_private' } : {}),
-        });
-        memoryLifecycle.ingestChatTurn({
-          title: isGroup
-            ? (isOwnerInGroup ? `群聊(${groupId})·${ownerTitle}` : `群聊(${groupId})·${senderNick.slice(0, 18)}`)
-            : 'QQ私聊',
-          userText: plainText,
-          replyText: recordedReply,
-          speakerLabel: isOwnerPrivate
-            ? '老爹'
-            : (isOwnerInGroup ? `${ownerTitle}(群内)` : `群友「${senderNick.slice(0, 20)}」`),
-          visibility: isGroup ? 'group' : 'private',
-          platform: 'qq',
-          scopeKey: isGroup ? groupId : convKey,
-          sourceKind: isGroup ? 'qq_group' : (isOwnerPrivate ? 'qq_owner_private' : 'qq_private_guest'),
-          importanceBoost: isOwnerPrivate ? 10 : 0,
-          tags: isGroup ? [`member:${senderId}`, senderNick.slice(0, 20)] : [],
-        });
-      } else {
-        pushHistory(convKey, 'user', userLine);
-        pushHistory(convKey, 'assistant', recordedReply);
+          if (relationship) {
+            for (const { event, inbound } of batch) {
+              if (event.message_id != null && inbound.plainText) {
+                relationship.observeOwnerMessage(inbound.plainText, `qq:${senderId}:${event.message_id}`);
+              }
+            }
+          }
+          commitDeliveredTurn(recordedReply);
+          stats.replied += 1;
+          traceHub.record({
+            correlationId: corrId,
+            channel: 'qq',
+            stage: 'sent',
+            summary: `已发送 ${sent.length} 段回复${sentImagesCount ? ` + ${sentImagesCount} 张图片` : ''}到 ${convKey}`,
+            meta: { convKey, segments: sent.length, imagesSent: sentImagesCount, chars: recordedReply.length, messageIds: batch.map(item => item.event.message_id), turnEpoch: turn?.turnEpoch, model: result.model },
+          });
+        }
       }
-
-      stats.replied += 1;
-      traceHub.record({
-        correlationId: corrId,
-        channel: 'qq',
-        stage: 'sent',
-        summary: `已发送 ${segments.length} 段回复${sentImagesCount ? ` + ${sentImagesCount} 张图片` : ''}到 ${convKey}`,
-        meta: { convKey, segments: segments.length, imagesSent: sentImagesCount, chars: replyText.length, model: result.model },
-      });
     } catch (error) {
       stats.errors += 1;
       lastError = String(error?.message || error).slice(0, 200);
@@ -862,12 +945,13 @@ export function createQqOneBotService({
         summary: `处理 QQ 消息失败：${lastError}`,
         meta: { convKey },
       });
-    }
+    } finally { timing.finish(); }
   }
 
   async function start({ force = false } = {}) {
     if (running) return status();
     sessionEpoch += 1;
+    turns.reset();
     const startEpoch = sessionEpoch;
     running = true;
     lastError = '';
@@ -905,7 +989,7 @@ export function createQqOneBotService({
           ws.addEventListener('message', (evt) => {
             try {
               const parsed = JSON.parse(String(evt.data ?? ''));
-              void handleOneBotEvent(parsed, startEpoch);
+              void handleOneBotEvent(parsed, startEpoch, { live: true });
             } catch {}
           });
           ws.addEventListener('close', () => {
@@ -936,6 +1020,7 @@ export function createQqOneBotService({
     running = false;
     connected = false;
     sessionEpoch += 1;
+    turns.reset();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -1039,7 +1124,22 @@ export function createQqOneBotService({
     return { ok: true, messageId: j?.data?.message_id ?? null };
   }
 
-  async function sendOwnerMessage(text, { correlationId = '' } = {}) {
+  async function proactiveAudio(text, cfg) {
+    if (!cfg.tts?.enabled || !ttsClient?.synthesize || !ttsClient?.readAudioWithMime
+        || text.length > (cfg.tts.maxChars || 140)) return null;
+    let timer;
+    try {
+      const audio = await Promise.race([
+        ttsClient.synthesize(text, personaAutonomy?.getProsody?.() || {}),
+        new Promise(resolve => { timer = setTimeout(resolve, Math.min(8000, Number(cfg.tts.timeoutMs) || 8000)); }),
+      ]);
+      const bytes = audio?.key && ttsClient.readAudioWithMime(audio.key)?.bytes;
+      return bytes?.length > 44 && bytes.length <= 3 * 1024 * 1024 ? bytes : null;
+    } catch { return null; }
+    finally { clearTimeout(timer); }
+  }
+
+  async function sendOwnerMessage(text, { correlationId = '', preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
     const cfg = configStore.load();
     const target = String(cfg.qq?.ownerQQ || '').trim();
     if (!/^\d{5,15}$/.test(target)) throw new Error('未配置有效的老爹 QQ 号');
@@ -1061,27 +1161,56 @@ export function createQqOneBotService({
       });
       return { ok: false, reason: 'guard_blocked' };
     }
-    const segments = cfg.qq?.splitLongReplies !== false
-      ? splitMessageBySentences(clean, cfg.qq?.maxSingleMessageChars || 450)
-      : [clean];
-    const sendEpoch = sessionEpoch;
-    for (let i = 0; i < segments.length; i += 1) {
-      if (sendEpoch !== sessionEpoch) {
-        return { ok: false, reason: 'bridge_stopped_during_send' };
-      }
-      await callOneBotHttp('send_private_msg', { user_id: Number(target), message: segments[i] });
-      if (i + 1 < segments.length) await new Promise((r) => setTimeout(r, 350));
-    }
     const convKey = `private:${target}`;
-    pushHistory(convKey, 'assistant', clean);
-    traceHub.record({
-      correlationId,
-      channel: 'qq',
-      stage: 'sent',
-      summary: `小鲸主动给老爹发了 ${segments.length} 段 QQ 私信（${clean.length}字）`,
-      meta: { convKey, segments: segments.length, chars: clean.length, proactive: true },
+    const segments = planNaturalBubbles(clean, { bubbleDelayMs, maxChars: cfg.qq?.maxSingleMessageChars });
+    const sendEpoch = sessionEpoch;
+    const turn = turns.token(convKey);
+    return enqueue(convKey, async () => {
+      const sent = [];
+      try {
+        const voiceAllowed = () => preferVoice && chooseExpressionMedium({
+          mood: mood || personaAutonomy?.load?.()?.mood, text: clean, channel: 'qq_owner_private',
+          isProactive: true, hour: shanghaiHour(new Date(now?.() ?? Date.now())), dailyProactiveVoiceCount, config: cfg,
+        }) === 'voice';
+        const audio = voiceAllowed() && await proactiveAudio(clean, cfg);
+        if (sendEpoch !== sessionEpoch || turn.controller.signal.aborted) return { ok: false, reason: 'interrupted' };
+        if (audio && voiceAllowed()) {
+          await callOneBotHttp('send_private_msg', {
+            user_id: Number(target),
+            message: [{ type: 'record', data: { file: 'base64://' + audio.toString('base64') } }],
+          });
+          sent.push(clean);
+          return { ok: true, medium: 'voice', segments: 1, chars: clean.length };
+        }
+        for (const { text: message, delayMs } of segments) {
+          if (delayMs) await waitForBubble(delayMs, turn);
+          if (sendEpoch !== sessionEpoch) return { ok: false, reason: 'bridge_stopped_during_send' };
+          if (turn.controller.signal.aborted) break;
+          if (guardOutboundReply(message, { isPublicOrGroup: false }).length) {
+            stats.blockedByGuard++;
+            return { ok: false, reason: 'guard_blocked' };
+          }
+          await callOneBotHttp('send_private_msg', { user_id: Number(target), message });
+          sent.push(message);
+        }
+      } finally {
+        if (sent.length) {
+          const delivered = sent.join('\n');
+          pushHistory(convKey, 'assistant', delivered);
+          memoryLifecycle?.appendConversationTurn('qq:' + convKey, {
+            assistantContent: delivered, keepRecent: 12, ownerChannel: 'qq_private',
+          });
+          traceHub.record({
+            correlationId, channel: 'qq', stage: 'sent',
+            summary: `小鲸主动给老爹发了 ${sent.length} 段 QQ 私信`,
+            meta: { convKey, segments: sent.length, chars: delivered.length, proactive: true },
+          });
+        }
+      }
+      if (!sent.length) return { ok: false, reason: 'interrupted' };
+      return { ok: true, medium: 'text', segments: sent.length, chars: sent.join('\n').length,
+        ...(sent.length < segments.length ? { interrupted: true } : {}) };
     });
-    return { ok: true, segments: segments.length, chars: clean.length };
   }
 
   /** 主动向已授权白名单 QQ 群发言（仅限主人私聊 / 独立舱显式指令触发，严守群聊出站隐私闸） */

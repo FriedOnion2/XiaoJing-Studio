@@ -84,7 +84,7 @@ function runAgyChatOnce({
   sec,
   onDelta,
   cwd,
-  spawnImpl,
+  signal, spawnImpl,
   promptChars,
 }) {
   return new Promise((resolve, reject) => {
@@ -95,7 +95,7 @@ function runAgyChatOnce({
     const child = spawnImpl(bin, args, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
+      signal: signal ?? undefined, windowsHide: true,
     });
 
     const timer = setTimeout(() => {
@@ -164,7 +164,7 @@ export async function runAgyChat({
   timeoutMs = 90000,
   onDelta = null,
   cwd = os.tmpdir(),
-  spawnImpl = spawn,
+  signal, spawnImpl = spawn,
   maxRetries = undefined,
 }) {
   const resolved = resolveAgyBinary(provider.cliPath || '');
@@ -194,17 +194,19 @@ export async function runAgyChat({
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let emittedAny = false;
     try {
+      signal?.throwIfAborted();
       return await runAgyChatOnce({
         bin,
         args,
         timeoutMs: effectiveTimeoutMs,
         sec,
         cwd,
-        spawnImpl,
+        signal, spawnImpl,
         promptChars: promptText.length,
         onDelta: onDelta ? (t) => { emittedAny = true; onDelta(t); } : null,
       });
     } catch (err) {
+      signal?.throwIfAborted();
       lastErr = err;
       const noRetryErr = err?.code === 'AGY_AUTH_REQUIRED' || AGY_AUTH_RE.test(String(err?.message || ''))
         || /invalid model selection|not recognized as a known model|429|RESOURCE_EXHAUSTED|quota\s*reached|credits balance|响应超时|timeout/i.test(String(err?.message || ''));

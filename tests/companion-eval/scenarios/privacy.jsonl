@@ -1,0 +1,4 @@
+{"id":"privacy-1","targetPhase":"v1.3-p1","kind":"group","lines":["大家好","今天吃什么"]}
+{"id":"privacy-2","targetPhase":"v1.3-p1","kind":"blocked","text":"这件事要问隐藏姓名"}
+{"id":"privacy-3","targetPhase":"v1.3-p1","kind":"guest","text":"我也想看看"}
+{"id":"privacy-4","targetPhase":"v1.3-p1","kind":"quote","text":"这条呢"}

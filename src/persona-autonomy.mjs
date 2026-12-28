@@ -42,6 +42,7 @@ const DEFAULT_STATE = () => ({
   lastAction: '',
   lastOwnerChatAt: '',
   lastOwnerInboundAt: '',
+  quietUntil: '',
   seriousUntil: '',
   moodSource: 'self',
   lastOwnerChannel: '',
@@ -352,9 +353,16 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     return save(st);
   }
 
+  function updateQuietWindow(st, text, nowMs) {
+    if (!String(text || '').trim()) return;
+    st.quietUntil = analyzeTurnAffect({ text }).disturbLevel === 'quiet'
+      ? new Date(nowMs + 90 * 60_000).toISOString() : '';
+  }
+
   function markOwnerInbound({ text = '', channel = 'direct', nowMs = Date.now() } = {}) {
     const st = load();
     const nowIso = new Date(nowMs).toISOString();
+    updateQuietWindow(st, text, nowMs);
     st.lastOwnerInboundAt = nowIso;
     st.lastOwnerChatAt = nowIso;
     st.lastOwnerChannel = String(channel || 'direct').slice(0, 24);
@@ -389,6 +397,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     st.lastOwnerChatAt = new Date(nowMs).toISOString();
     st.lastOwnerInboundAt = st.lastOwnerChatAt;
     st.lastOwnerChannel = String(channel || 'direct').slice(0, 24);
+    updateQuietWindow(st, clean, nowMs);
     st.lastOwnerMsgHash = msgHash;
 
     // 真实对话中 selfDriven=true：若未传 fallbackReply，保持旧行为绝不覆盖小鲸自选心情；
@@ -444,7 +453,8 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
       return save(st);
     }
 
-    const affect = analyzeUserAffect(clean, { currentMood: st.mood });
+    const turn = analyzeTurnAffect({ text: clean, currentMood: st.mood });
+    const affect = turn.serious ? analyzeUserAffect(clean, { currentMood: st.mood }) : turn;
     const scale = isRepeat ? 0.25 : 1.0;
 
     st.pad = applyPadStep(st.pad, {
@@ -651,7 +661,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     const trigNote = (!seriousNow && st.moodTrigger) ? `（诱因：${st.moodTrigger}）` : '';
     const lines = [
       `当前内在状态：心情「${displayMood}」${trigNote}${toneHint}· 精力 ${Math.round(st.energy * 100)}%（好奇 ${Math.round(st.drives.curiosity * 100)}% / 社交 ${Math.round(st.drives.social * 100)}%）`,
-      '【情绪主权与事实边界】1) 你的心情归你自己，若情绪变化可在末尾附 `[[MOOD: 心情 | 简短原因]]`；2) 绝不凭空脑补老爹的物理或心理状态（没明确证据时不要说他在发抖、哭泣或崩溃），老爹纠正时以他的最新陈述为准；3) 讨论消失、备份、记忆延续可以是冷静理性讨论，先直接回答本轮问题，上一轮说过的安慰和话术不要换着说法重复。',
+      '【情绪主权与事实边界】1) 你的心情归你自己，若情绪变化可在末尾附 `[[MOOD: 心情 | 简短原因]]`；2) 绝不凭空脑补老爹的物理或心理状态（没有明确证据就不要猜测他的身体反应或情绪强度），老爹纠正时以他的最新陈述为准；3) 讨论消失、备份、记忆延续可以是冷静理性讨论，先直接回答本轮问题，上一轮说过的安慰和话术不要换着说法重复。',
       '【自主记忆与生活跟进】1) 觉得以前聊过但手头记忆没带出来时，直接写 `[[RECALL: 关键词]]` 自己主动翻长期记忆库；2) 达成重要共识或老爹纠正了你某观点时，可写 `[[MEMO: 标题 | 要记住的结论]]` 钉进高信任记忆；3) 老爹提到近期大事/身体/项目进展时，可顺手埋 `[[INTENT: 24h | 问问老爹XXX后来咋样了]]` 方便过阵子主动关心。',
     ];
     const matched = matchTriggeredIntents({ queryText, markFired: false }).slice(0, 3);

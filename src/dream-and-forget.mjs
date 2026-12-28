@@ -4,6 +4,7 @@
  * 1. createDreamDiary：安静时段将近期高信任私域片段、情绪转折与内心念头整理为带证据锚点的小鲸视角日记；
  * 2. executeTargetedForget：联动清除主记忆库（含图谱/缓存）、短期工作记忆与摘要、暂存区（对象结构）、念头池与日记，并落盘遗忘墓碑防整合回写。
  */
+import { createRelationshipHistory } from './relationship-history.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -94,6 +95,25 @@ export function createDreamDiary({ dataDir, memoryEngine = null, personaAutonomy
   return { list, consolidateNightly, file };
 }
 
+function* scanMemories(engine, viewer) {
+  const options = { viewer, status: 'all' };
+  if (engine.memoryBatches) {
+    for (const batch of engine.memoryBatches(options)) yield* batch;
+    return;
+  }
+  // Compatibility with list-only adapters. Collect IDs before mutating the result set.
+  const seen = new Set();
+  for (let offset = 0; ; ) {
+    const page = engine.listItems({ ...options, offset, limit: 500 });
+    if (!page.length || page.every(it => seen.has(it.id))) break;
+    for (const it of page) {
+      if (!seen.has(it.id)) yield it;
+      seen.add(it.id);
+    }
+    offset += page.length;
+  }
+}
+
 export function executeTargetedForget({ topic = '', dataDir, memoryEngine = null, ownerQQ = '', traceHub = null, dryRun = false } = {}) {
   const kw = String(topic || '').trim().toLowerCase();
   if (kw.length < 2) return { ok: false, error: '遗忘关键词至少需要 2 个字' };
@@ -103,18 +123,25 @@ export function executeTargetedForget({ topic = '', dataDir, memoryEngine = null
   let forgottenMemories = 0;
   const forgottenIds = [];
   const failedIds = [];
-  if (memoryEngine?.listItems && memoryEngine?.updateMemoryAction) {
-    const items = memoryEngine.listItems({ viewer: { includeGlobal: true, privateKeys, includeAllGroups: true }, status: 'all', limit: 5000 });
-    for (const it of items) {
-      const hay = `${it.payload?.title || ''} ${it.payload?.text || ''} ${(it.payload?.tags || []).join(' ')}`.toLowerCase();
-      if (!hay.includes(kw)) continue;
-      matchedMemories += 1;
-      if (dryRun) { forgottenIds.push(it.id); continue; }
+  const evidenceIds = [];
+  if ((memoryEngine?.memoryBatches || memoryEngine?.listItems) && memoryEngine?.updateMemoryAction) {
+    const matches = [];
+    for (const it of scanMemories(memoryEngine, { includeGlobal: true, privateKeys, includeAllGroups: true })) {
+      const p = it.payload || {};
+      const values = [p.title, p.text, p.detail, p.claim, p.quote, ...(p.tags || []),
+        ...(p.evidenceAnchors || []).map(a => a.quote), ...(p.contextNotes || [])];
+      if (!values.some(x => String(x || '').toLowerCase().includes(kw))) continue;
+      matches.push(it.id);
+      evidenceIds.push(it.id, ...(it.eventIds || []), ...(it.payload?.evidenceAnchors || []).map(a => a.id || a.eventId).filter(Boolean));
+    }
+    matchedMemories = matches.length;
+    for (const id of matches) {
+      if (dryRun) { forgottenIds.push(id); continue; }
       try {
-        memoryEngine.updateMemoryAction(it.id, 'forget');
+        if (memoryEngine.updateMemoryAction(id, 'forget')?.ok === false) throw Error('forget failed');
         forgottenMemories += 1;
-        forgottenIds.push(it.id);
-      } catch { failedIds.push(it.id); }
+        forgottenIds.push(id);
+      } catch { failedIds.push(id); }
     }
     if (!dryRun) memoryEngine.invalidateCache?.();
   }
@@ -151,13 +178,35 @@ export function executeTargetedForget({ topic = '', dataDir, memoryEngine = null
     }
   }
 
+  // Direct chat falls back to this file when the short-term context is empty.
+  const directFile = path.join(dataDir, 'direct-chat-history.json');
+  if (fs.existsSync(directFile)) {
+    const history = readJsonSafe(directFile, null);
+    if (!Array.isArray(history)) failedIds.push('direct-chat-history');
+    else {
+      const kept = history.filter(message => {
+        if (!String(message.content || '').toLowerCase().includes(kw)) return true;
+        if (message.id) evidenceIds.push(message.id);
+        return false;
+      });
+      purgedShortTerm += history.length - kept.length;
+      if (!dryRun && history.length !== kept.length) atomicWriteFile(directFile, JSON.stringify(kept, null, 2), { mode: 0o600 });
+    }
+  }
+
   let purgedStaging = 0;
   const stagingFile = path.join(dataDir, 'memory-staging.json');
   if (fs.existsSync(stagingFile)) {
     const raw = readJsonSafe(stagingFile, null);
     const items = Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : null);
+    if (!items) failedIds.push('memory-staging');
     if (items) {
-      const next = items.filter((x) => !`${x?.title || ''} ${x?.text || ''} ${x?.userText || ''} ${x?.quote || ''}`.toLowerCase().includes(kw));
+      const next = items.filter(x => {
+        if (![x?.title, x?.text, x?.userText, x?.quote, ...(x?.tags || [])]
+          .some(v => String(v || '').toLowerCase().includes(kw))) return true;
+        if (x.id) evidenceIds.push(x.id);
+        return false;
+      });
       purgedStaging = items.length - next.length;
       if (!dryRun && purgedStaging > 0) {
         const out = Array.isArray(raw) ? next : { ...raw, items: next };
@@ -188,17 +237,23 @@ export function executeTargetedForget({ topic = '', dataDir, memoryEngine = null
     }
   }
 
+  let relationshipCleaned = 0;
+  try {
+    relationshipCleaned = createRelationshipHistory({ dataDir }).forgetTopic(kw, { evidenceIds, dryRun });
+  } catch {
+    failedIds.push('relationship-history');
+  }
   const partial = failedIds.length > 0;
   if (!dryRun) {
     traceHub?.record?.({
       channel: 'memory', stage: partial ? 'warn' : 'info',
-      summary: `定向逻辑遗忘「${topic}」${partial ? '（部分失败）' : ''}：主库 ${forgottenMemories}/${matchedMemories} · 短期 ${purgedShortTerm} · 暂存 ${purgedStaging} · 念头 ${purgedThoughts} · 日记 ${purgedDiaries}`,
+      summary: `定向逻辑遗忘「${topic}」${partial ? '（部分失败）' : ''}：主库 ${forgottenMemories}/${matchedMemories} · 短期 ${purgedShortTerm} · 暂存 ${purgedStaging} · 念头 ${purgedThoughts} · 日记 ${purgedDiaries} · 关系史 ${relationshipCleaned}`,
     });
   }
   return {
     ok: !partial, partial, dryRun: Boolean(dryRun),
     topic: String(topic || '').trim(),
     matchedMemories, forgottenMemories, forgottenIds, failedIds,
-    purgedShortTerm, purgedStaging, purgedThoughts, purgedDiaries,
+    relationshipCleaned, purgedShortTerm, purgedStaging, purgedThoughts, purgedDiaries,
   };
 }

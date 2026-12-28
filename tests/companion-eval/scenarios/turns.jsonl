@@ -1,0 +1,15 @@
+{"id":"turns-1","targetPhase":"v1.3-p1","kind":"window","text":"今天去公园散步了","ms":750}
+{"id":"turns-2","targetPhase":"v1.3-p1","kind":"window","text":"等我","ms":1400}
+{"id":"turns-3","targetPhase":"v1.3-p1","kind":"window","text":"我想告诉你一件事，","ms":1400}
+{"id":"turns-4","targetPhase":"v1.3-p1","kind":"window","text":"我刚才去买咖啡然后","ms":1400}
+{"id":"turns-5","targetPhase":"v1.3-p1","kind":"window","text":"停止","ms":0}
+{"id":"turns-6","targetPhase":"v1.3-p1","kind":"window","text":"取消那个提醒","ms":0}
+{"id":"turns-7","targetPhase":"v1.3-p1","kind":"window","text":"马上过来","ms":0}
+{"id":"turns-8","targetPhase":"v1.3-p1","kind":"window","text":"帮我查一下天气","ms":0}
+{"id":"turns-9","targetPhase":"v1.3-p1","kind":"deadline","times":[0,1100,2200,2900],"flush":3000}
+{"id":"turns-10","targetPhase":"v1.3-p1","kind":"merge","lines":["我刚发现","楼下","开了家书店"]}
+{"id":"turns-11","targetPhase":"v1.3-p1","kind":"media","lines":["[图片]","快看这只猫","毛茸茸的"]}
+{"id":"turns-12","targetPhase":"v1.3-p1","kind":"isolation","lines":["我想喝茶","我想喝水"]}
+{"id":"turns-13","targetPhase":"v1.3-p1","kind":"duplicate","text":"明天八点提醒我出门"}
+{"id":"turns-14","targetPhase":"v1.3-p1","kind":"merge","defaults":true,"lines":["刚才","听我说","我在楼下看见了一只猫"]}
+{"id":"turns-15","targetPhase":"v1.3-p1","kind":"replay","text":"明早提醒我去取包裹","reply":"记好啦！不过你记得带钥匙。对了，明天有雨。","expected":["记好啦！","不过你记得带钥匙。","对了，明天有雨。"]}

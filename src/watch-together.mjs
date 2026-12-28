@@ -5,7 +5,7 @@
  *   - 安全边界：仅主人显式开启，所有临时截屏/拼图均在 _private-screen 中阅后即焚
  */
 import fs from 'node:fs';
-import { computeFrameDiff } from './screen-watch.mjs';
+import { computeFrameDiff, isSensitiveWindowTitle } from './screen-watch.mjs';
 import { normalizeHumanReply } from './guards.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 
@@ -15,7 +15,17 @@ const MODE_PRESETS = {
   code: { label: '陪写代码/排查', intervalSec: 105, sampleSec: 25, cooldownSec: 150, diffThreshold: 0.07 },
 };
 
-const SENSITIVE_TITLE_RE = /(?:密码|password|1password|bitwarden|keepass|银行|网银|支付宝|微信支付|alipay|wechat pay|付款|收银台|inprivate|无痕|incognito|私钥|助记词|wallet)/i;
+export function shouldStaySilent({ mode, dialogueDensity, userFocused, recentSpeakCount = 0, spoilerRisk, explicitRequest } = {}) {
+  if (explicitRequest === true) return false;
+  return mode === 'coding' || mode === 'code' || dialogueDensity === 'high' ||
+    userFocused === true || spoilerRisk === true || recentSpeakCount >= 2;
+}
+
+function restricted(frame) {
+  const title = String(frame?.windowTitle || '').trim();
+  return frame?.blocked || !title || isSensitiveWindowTitle(title) || SELF_TITLE_RE.test(title);
+}
+
 const SELF_TITLE_RE = /(?:小鲸独立舱|XiaoJing Studio|小鲸伴侣浮窗)/i;
 
 export function createWatchTogetherService({
@@ -27,12 +37,59 @@ export function createWatchTogetherService({
   stickerStore = null,
   ttsClient = null,
   systemAudio = null,
+  clock = Date.now, ttlMs = 15000,
   traceHub = null,
 } = {}) {
   let sampleTimer = null;
   let commentTimer = null;
-  let ticking = false;
-  let sampling = false;
+  let sessionEpoch = 0;
+  let session, ticking, sampling, previous, context;
+  let reactions = [];
+
+  function silent(hints = {}) {
+    reactions = reactions.filter(at => clock() - at < 30000);
+    return shouldStaySilent({
+      mode: state.mode,
+      dialogueDensity: state.withAudio && systemAudio?.dialogueDensity?.() === 'high'
+        ? 'high' : hints.dialogueDensity ?? context.dialogueDensity,
+      userFocused: context.userFocused || hints.userFocused,
+      spoilerRisk: clock() < context.quietUntil || context.spoilerRisk || hints.spoilerRisk,
+      recentSpeakCount: reactions.length,
+      explicitRequest: hints.explicitRequest,
+    });
+  }
+
+  function audioAllowed() {
+    return state.active && (!screenWatcher.observeFrames || (previous && clock() - previous.at < 1500));
+  }
+
+  function react({ audioSpike = false, frameDelta = 0, at = clock() }) {
+    if (!state.active || clock() - at > 1500 || (!audioSpike && frameDelta < 0.32) ||
+        silent() || clock() - reactions.at(-1) < 8000) return;
+    reactions.push(clock());
+    traceHub?.record({ channel: 'direct', stage: 'overlayExpression', summary: '哎？！',
+      meta: { sessionEpoch, frameDelta, audioSpike, expiresAt: at + 1500 } });
+  }
+
+  function observe(frame) {
+    if (restricted(frame) || !matchesTargetWindow(frame.windowTitle)) {
+      previous = null;
+      clearRing();
+      ticking?.abort();
+      return;
+    }
+    const at = frame.at ?? clock();
+    const before = previous;
+    previous = { ...frame, at };
+    if (before && before.windowTitle !== frame.windowTitle) {
+      clearRing();
+      ticking?.abort();
+    }
+    if (before?.windowTitle === frame.windowTitle && at - before.at <= 1500 &&
+        before.fingerprint?.length && before.fingerprint.length === frame.fingerprint?.length) {
+      react({ at, frameDelta: computeFrameDiff(before.fingerprint, frame.fingerprint) });
+    }
+  }
   const frameRing = [];
 
   const state = {
@@ -77,6 +134,7 @@ export function createWatchTogetherService({
   function getStatus() {
     const preset = MODE_PRESETS[state.mode] || MODE_PRESETS.watch;
     return {
+      sessionEpoch,
       active: state.active,
       mode: state.mode,
       modeLabel: preset.label,
@@ -105,13 +163,15 @@ export function createWatchTogetherService({
   }
 
   async function sampleFrameOnce(nowMs = Date.now()) {
-    if (!state.active || sampling || ticking) return;
-    sampling = true;
+    if (!state.active || sampling || ticking || silent()) return;
+    const epoch = sessionEpoch;
+    sampling = epoch;
     let frame = null;
     try {
-      frame = await screenWatcher.captureFrameWithMeta();
+      frame = await screenWatcher.captureFrameWithMeta({ signal: session.signal });
       const title = String(frame.windowTitle || '').trim();
-      if (SENSITIVE_TITLE_RE.test(title) || SELF_TITLE_RE.test(title) || !matchesTargetWindow(title)) {
+      if (epoch !== sessionEpoch || restricted(frame) || !matchesTargetWindow(title)) {
+        if (epoch === sessionEpoch) clearRing();
         if (frame.filePath) { try { fs.rmSync(frame.filePath, { force: true }); } catch {} }
         return;
       }
@@ -129,13 +189,15 @@ export function createWatchTogetherService({
     } catch {
       if (frame?.filePath) { try { fs.rmSync(frame.filePath, { force: true }); } catch {} }
     } finally {
-      sampling = false;
+      if (sampling === epoch) sampling = null;
     }
   }
 
-  async function runOneTick({ force = false, nowMs = Date.now() } = {}) {
+  async function runOneTick({ force = false, nowMs = clock(), ...hints } = {}) {
     if (ticking) return { ok: false, skipped: 'busy' };
-    if (!force && !state.active) return { ok: false, skipped: 'inactive' };
+    if (!state.active) return { ok: false, skipped: 'inactive' };
+    const policy = { ...hints, explicitRequest: force || hints.explicitRequest === true };
+    if (silent(policy)) return { ok: true, skipped: 'silent' };
     const cfg = configStore?.load?.() || {};
     if (cfg.vision?.enabled === false || !visionEngine?.describeImages) {
       state.lastError = '视觉识图未启用';
@@ -145,19 +207,29 @@ export function createWatchTogetherService({
       return { ok: true, skipped: 'cooldown' };
     }
 
-    ticking = true;
+    const epoch = sessionEpoch;
+    const job = ticking = new AbortController();
+    const expiresAt = clock() + ttlMs;
+    const signal = AbortSignal.any([session.signal, job.signal, AbortSignal.timeout(ttlMs)]);
+    function check() {
+      if (epoch !== sessionEpoch || !state.active) throw Error('cancelled');
+      if (signal.aborted || clock() >= expiresAt) throw Error('stale');
+      if (silent(policy)) throw Error('silent');
+    }
     state.ticks += 1;
     state.lastTickAt = new Date(nowMs).toISOString();
     let frame = null;
     let boardPath = '';
     try {
-      frame = await screenWatcher.captureFrameWithMeta();
+      frame = await screenWatcher.captureFrameWithMeta({ signal });
+      check();
       const title = String(frame.windowTitle || '').trim();
-      if (SENSITIVE_TITLE_RE.test(title) || (!force && SELF_TITLE_RE.test(title))) {
+      if (restricted(frame)) {
+        clearRing();
         state.skippedPrivacy += 1;
-        return { ok: true, skipped: 'privacy_or_self', windowTitle: title };
+        return { ok: true, skipped: 'privacy_or_self' };
       }
-      if (!force && !matchesTargetWindow(title)) {
+      if (!matchesTargetWindow(title)) {
         state.skippedTargetMismatch += 1;
         return { ok: true, skipped: 'target_mismatch', windowTitle: title };
       }
@@ -176,7 +248,8 @@ export function createWatchTogetherService({
       });
       let visionTargetPath = frame.filePath;
       if (seqFrames.length > 1 && screenWatcher.composeStoryboardPng) {
-        boardPath = await screenWatcher.composeStoryboardPng(seqFrames);
+        boardPath = await screenWatcher.composeStoryboardPng(seqFrames, { signal });
+        check();
         if (boardPath) visionTargetPath = boardPath;
       }
 
@@ -184,7 +257,8 @@ export function createWatchTogetherService({
       const visPrompt = seqFrames.length > 1
         ? `老爹正在开着「${preset.label}」陪伴模式（窗口：${title || '未知'}）。这张图是按时间顺序拼成的 ${seqFrames.length} 格连环画（左上到右下直到“此刻”）。请用 150 字以内客观概括刚才发生了什么变化、剧情推进、团战/操作起伏或报错重点（纯文本）。`
         : `老爹正在开着「${preset.label}」陪伴模式（窗口：${title || '未知'}）。请用 120 字以内客观概括此刻画面最抓眼球的事件、剧情、游戏局势或代码报错重点（纯文本）。`;
-      const vis = await visionEngine.describeImages({ localFiles: [visionTargetPath], prompt: visPrompt, channel: 'direct' });
+      const vis = await visionEngine.describeImages({ signal, localFiles: [visionTargetPath], prompt: visPrompt, channel: 'direct' });
+      check();
       if (!vis?.ok || !vis.description) {
         state.lastError = vis?.error || '识图未返回内容';
         return { ok: false, error: state.lastError };
@@ -192,22 +266,38 @@ export function createWatchTogetherService({
 
       const audioLines = state.withAudio && systemAudio?.getRecentTranscript ? systemAudio.getRecentTranscript(45_000) : '';
       const audioSection = audioLines ? `\n【刚才听到的电脑/番剧/游戏台词（最近45秒）】\n${audioLines}` : '';
+      if (state.mode === 'watch' && /高潮|关键对白|剧透|结局揭晓|密集对话/.test(vis.description + audioLines)) {
+        context.quietUntil = clock() + 15000;
+        policy.spoilerRisk = true;
+        check();
+      }
       const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
       const promptPack = personaEngine.buildSystemPrompt({
         channel: 'direct',
         memoryBlock: stickerHint,
-        extraContext: `【一起看 / 陪玩 2.0：${preset.label}】\n你正坐在老爹旁边陪他看屏幕（窗口：${title || '桌面'}）。\n此刻画面轨迹：${vis.description}${audioSection}\n要求：只用 1~2 句简短自然口语随口搭一句（≤ 60 字），像真闺女在旁边看热闹/吐槽/加油；情绪贴合时可末尾带 1 个 [[STICKER: 情绪]]，不要长篇大论，不要复述清单。`,
+        extraContext: `【一起看 / 陪玩 2.0：${preset.label}】\n你正坐在老爹旁边陪他看屏幕（窗口：${title || '桌面'}）。\n此刻画面轨迹：${vis.description}${audioSection}\n要求：仅限已看到的内容，不提前解说、不剧透，不确定时只用中性语气，不猜输赢。只用 1~2 句简短自然口语随口搭一句（≤ 60 字），像真闺女在旁边看热闹/吐槽/加油；情绪贴合时可末尾带 1 个 [[STICKER: 情绪]]，不要长篇大论，不要复述清单。`,
         queryText: vis.description,
       });
       const llm = await llmEngine.chat({
+        signal,
         system: promptPack.prompt || promptPack.system || '',
         messages: [{ role: 'user', content: '（看了一眼刚才的画面变化，自然搭一句话）' }],
         channel: 'direct',
         role: 'chat',
         maxTokens: 150,
       });
+      check();
       const stk = extractStickerDirectives(llm?.text || '');
-      const text = normalizeHumanReply(stk.cleanText) || stk.cleanText.trim();
+      let text = normalizeHumanReply(stk.cleanText) || stk.cleanText.trim();
+      if (/接下来会|最后会|结局是|凶手是|下一集/.test(text)) return { ok: true, skipped: 'silent' };
+      const outcome = /赢了|获胜|胜利|赢下|拿下这局|大获全胜/;
+      const loss = /输了|败北|落败|失败/;
+      if ((outcome.test(text) && !outcome.test(vis.description)) ||
+          (loss.test(text) && !loss.test(vis.description)) ||
+          /看不清|不确定|无法确认|无法判断/.test(vis.description)) {
+        text = '哎？！';
+        stk.tags.length = 0;
+      }
       if (!text) return { ok: false, error: '模型未生成搭话内容' };
       let sticker = null;
       if (stickerStore && stk.tags.length) {
@@ -216,9 +306,11 @@ export function createWatchTogetherService({
       }
       let audio = null;
       if (state.speakOut && ttsClient?.synthesize) {
-        try { audio = await ttsClient.synthesize(text); } catch {}
+        try { audio = await ttsClient.synthesize(text, { signal }); } catch {}
+        check();
       }
 
+      reactions.push(clock());
       state.lastCommentAt = nowMs;
       state.lastCommentText = text;
       state.commentsCount += 1;
@@ -229,6 +321,7 @@ export function createWatchTogetherService({
         stage: 'watch_comment',
         summary: text,
         meta: {
+          sessionEpoch, expiresAt,
           mode: state.mode,
           modeLabel: preset.label,
           windowTitle: title,
@@ -242,20 +335,26 @@ export function createWatchTogetherService({
       });
       return { ok: true, text, sticker, audio, frameCount: seqFrames.length, hasAudioContext: Boolean(audioLines), mode: state.mode, windowTitle: title };
     } catch (err) {
+      if (epoch !== sessionEpoch || !state.active) return { ok: false, skipped: 'cancelled' };
+      if (signal.aborted || clock() >= expiresAt) return { ok: true, skipped: 'stale' };
+      if (err?.message === 'silent') return { ok: true, skipped: 'silent' };
       state.lastError = String(err?.message || err).slice(0, 140);
       return { ok: false, error: state.lastError };
     } finally {
       if (boardPath && boardPath !== frame?.filePath) { try { fs.rmSync(boardPath, { force: true }); } catch {} }
       if (frame?.filePath) { try { fs.rmSync(frame.filePath, { force: true }); } catch {} }
-      ticking = false;
+      if (ticking === job) ticking = null;
     }
   }
 
-  function start({ mode = 'watch', targetWindow = '', withAudio = false, asrEngine = 'funasr-nano', audioProcess = '', hotwords = [], speakOut = false, intervalSec = null, cooldownSec = null } = {}) {
-    const cleanMode = MODE_PRESETS[mode] ? mode : 'watch';
+  function start({ mode = 'watch', userFocused, dialogueDensity, spoilerRisk, targetWindow = '', withAudio = false, asrEngine = 'funasr-nano', audioProcess = '', hotwords = [], speakOut = false, intervalSec = null, cooldownSec = null } = {}) {
+    const cleanMode = mode === 'coding' ? 'code' : Object.hasOwn(MODE_PRESETS, mode) ? mode : 'watch';
     const preset = MODE_PRESETS[cleanMode];
     stop();
-    state.active = true;
+    session = new AbortController();
+    const epoch = sessionEpoch;
+    context = { userFocused, dialogueDensity, spoilerRisk, quietUntil: 0 };
+    Object.assign(state, { active: true, lastWindowTitle: '', lastCommentAt: 0, lastCommentText: '', ticks: 0 });
     state.mode = cleanMode;
     state.targetWindow = String(targetWindow || '').trim().slice(0, 120);
     state.withAudio = Boolean(withAudio);
@@ -267,33 +366,43 @@ export function createWatchTogetherService({
     state.cooldownSec = Math.max(35, Math.min(900, Number(cooldownSec) || preset.cooldownSec));
     state.diffThreshold = preset.diffThreshold;
     state.startedAt = new Date().toISOString();
+    screenWatcher.observeFrames?.(frame => {
+      if (state.active && epoch === sessionEpoch) observe(frame);
+    }, session.signal);
     state.lastError = '';
     sampleTimer = setInterval(() => { void sampleFrameOnce().catch(() => {}); }, state.sampleSec * 1000);
     sampleTimer.unref?.();
     commentTimer = setInterval(() => { void runOneTick().catch(() => {}); }, state.intervalSec * 1000);
     commentTimer.unref?.();
     if (state.withAudio && systemAudio?.start) {
-      void systemAudio.start({ engine: state.asrEngine, targetProcess: state.audioProcess, hotwords });
+      void Promise.resolve(systemAudio.start({ engine: state.asrEngine, targetProcess: state.audioProcess, hotwords,
+        allowAudio: audioAllowed, onSignal: event => {
+          if (epoch === sessionEpoch && audioAllowed()) react(event);
+        } })).catch(err => { if (epoch === sessionEpoch) state.lastError = String(err); });
     }
     traceHub?.record({
       channel: 'direct',
       stage: 'watch_state',
       summary: `已开启「${preset.label}」2.0 陪伴模式（多帧采样 ${state.sampleSec}s · 搭话 ${state.intervalSec}s${state.targetWindow ? ` · 锁定窗口「${state.targetWindow}」` : ''}${state.withAudio ? ' · 眼耳同步' : ''}）`,
-      meta: { active: true, mode: cleanMode, targetWindow: state.targetWindow, withAudio: state.withAudio, speakOut: state.speakOut },
+      meta: { sessionEpoch, active: true, mode: cleanMode, targetWindow: state.targetWindow, withAudio: state.withAudio, speakOut: state.speakOut },
     });
     return getStatus();
   }
 
   function stop() {
+    sessionEpoch++;
+    session?.abort();
+    previous = ticking = sampling = null;
+    reactions = [];
     if (sampleTimer) { clearInterval(sampleTimer); sampleTimer = null; }
     if (commentTimer) { clearInterval(commentTimer); commentTimer = null; }
     clearRing();
-    if (systemAudio?.stop) systemAudio.stop();
+    if (state.active && state.withAudio) systemAudio?.stop?.();
     const wasActive = state.active;
     state.active = false;
     state.lastFingerprint = null;
     if (wasActive) {
-      traceHub?.record({ channel: 'direct', stage: 'watch_state', summary: '已关闭「一起看 / 陪玩」陪伴模式', meta: { active: false } });
+      traceHub?.record({ channel: 'direct', stage: 'watch_state', summary: '已关闭「一起看 / 陪玩」陪伴模式', meta: { sessionEpoch, active: false } });
     }
     return getStatus();
   }
@@ -301,6 +410,12 @@ export function createWatchTogetherService({
   return {
     start,
     stop,
+    noteOwnerText(text) {
+      if (!state.active) return;
+      if (/别.{0,4}剧透|不要.{0,4}剧透|不许剧透|别说结局/.test(text)) context.spoilerRisk = true;
+      if (/别打扰|让我专心|先安静/.test(text)) context.userFocused = true;
+      if (silent()) ticking?.abort();
+    },
     sampleFrameOnce,
     peekOnce: (opts = {}) => runOneTick({ ...opts, force: true }),
     runOneTick,

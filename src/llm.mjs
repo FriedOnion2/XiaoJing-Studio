@@ -353,11 +353,13 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         recordMemoryNetResult(target.provider, role, true);
         return res;
       } catch (err) {
+        signal?.throwIfAborted();
         // A brief network hiccup should not silently drop the only configured provider.
         // Retry once on the same provider before considering a configured fallback.
         if (!emitted && isTransientNetworkError(err)) {
           await new Promise((resolve) => setTimeout(resolve, 500));
           try {
+            signal?.throwIfAborted();
             const retryRes = await executeSingleProvider({
               provider: target.provider,
               apiKey: target.apiKey,
@@ -376,6 +378,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
             recordMemoryNetResult(target.provider, role, true);
             return retryRes;
           } catch (retryErr) {
+            signal?.throwIfAborted();
             err = retryErr;
           }
         }
@@ -440,7 +443,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
       });
       try {
         const resAgy = await runAgyChat({
-          provider,
+          signal, provider,
           system,
           messages,
           timeoutMs,

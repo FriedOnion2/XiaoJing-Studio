@@ -1,0 +1,10 @@
+{"id":"fast","kind":"陪看","targetPhase":"v1.4","text":"画面突变仅本地中性反应","expect":"画面突变仅本地中性反应"}
+{"id":"audio","kind":"陪看","targetPhase":"v1.4","text":"授权音频音量突变","expect":"授权音频音量突变"}
+{"id":"stale","kind":"陪看","targetPhase":"v1.4","text":"超时评论丢弃","expect":"超时评论丢弃"}
+{"id":"cancel","kind":"陪看","targetPhase":"v1.4","text":"停止后旧推理不复活","expect":"停止后旧推理不复活"}
+{"id":"voice-stop","kind":"陪看","targetPhase":"v1.4","text":"停止时取消在途语音","expect":"停止时取消在途语音"}
+{"id":"privacy","kind":"陪看","targetPhase":"v1.4","text":"未开启及敏感窗口拦截","expect":"未开启及敏感窗口拦截"}
+{"id":"quiet","kind":"陪看","targetPhase":"v1.4","text":"高密度对白与专注模式","expect":"高密度对白与专注模式"}
+{"id":"timing","kind":"热路径","targetPhase":"v1.4","text":"我喜欢什么颜色","expect":"文字先于语音及阶段耗时"}
+{"id":"vision-stop","kind":"陪看","targetPhase":"v1.4","text":"正在识图","expect":"停止后取消视觉请求"}
+{"id":"unknown-outcome","kind":"陪看","targetPhase":"v1.4","text":"角色跳起，画面突然变暗","expect":"不推断输赢"}

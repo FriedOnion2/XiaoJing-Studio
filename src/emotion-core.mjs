@@ -141,11 +141,24 @@ export function classifySeriousContext(text = '', replyText = '') {
 }
 
 /** 双向对话兜底情绪分析：仅当模型漏写 [[MOOD:]] 时启用，兼顾用户消息与小鲸回复，避免情绪冻结或误判 joy */
-export function analyzeTurnAffect({ text = '', replyText = '', currentMood = '轻松' } = {}) {
+export function analyzeTurnAffect({ text = '', replyText = '', currentMood = '轻松', context = '', recentMessages = [] } = {}) {
+  const previous = [context, ...recentMessages.slice(-4).map(m => m.content || m)].join(' ');
+  const hardship = /白忙|白干|加班|熬夜|搞砸|返工|失败|倒霉|被拒|失落|难过|失眠|崩溃|被骂|分手|失业|裁员|好累|委屈|糟糕|心烦|哭了|失望/;
+  const quiet = /不想(?:再|多)?(?:说话|说了|聊|讲话|开口)|别(?:再)?(?:打扰|烦我)|(?:想|让我|我先)(?:一个人)?静静|想安静一会|好累|累了.{0,5}静静/.test(text);
+  const masked = /没事|挺好的|我很好|不用管我/.test(text) && hardship.test(previous + ' ' + text);
+  const sarcasmDetected = hardship.test(text) && /哈哈|呵呵|真棒|太好了|太棒了|真好|真不错|可真行|真开心|苦笑/.test(text);
+  const subdued = masked || sarcasmDetected || quiet;
+  const signals = {
+    sarcasmDetected,
+    userMood: quiet ? 'tired' : sarcasmDetected ? 'frustrated' : masked ? 'down' : 'neutral',
+    intent: quiet ? 'exit' : masked ? 'give_space' : sarcasmDetected ? 'vent' : 'chat',
+    disturbLevel: quiet ? 'quiet' : subdued ? 'low' : 'normal',
+  };
   const ctx = classifySeriousContext(text, replyText);
   if (ctx.serious) {
     const isCalmCorrection = CALM_CORRECTION_RE.test(String(text || ''));
     return {
+      ...signals,
       tag: isCalmCorrection ? 'serious_calm' : 'serious',
       serious: true,
       confidence: 0.88,
@@ -156,8 +169,12 @@ export function analyzeTurnAffect({ text = '', replyText = '', currentMood = '�
     };
   }
   const base = analyzeUserAffect(text, { currentMood });
+  if (!subdued) signals.userMood = base.tag;
   return {
-    ...base,
+    ...base, ...signals,
+    ...(subdued && base.tag !== 'care' ? { tag: 'care', confidence: 0.9, isRepair: false, strong: false,
+      trigger: quiet ? '老爹想休息' : '听出老爹的失落', padDelta: { p: -0.12, a: -0.1, d: 0 },
+      driveDelta: { reflection: 0.12 } } : {}),
     serious: false,
     targetMood: '',
     targetPad: null,

@@ -1,0 +1,8 @@
+{"id":"history-1","targetPhase":"v1.3-p1","kind":"history","text":"啊？","push":"刚看到一条鲸鱼潜水的视频"}
+{"id":"history-2","targetPhase":"v1.3-p1","kind":"history","text":"哪个视频？","push":"刚看到一条鲸鱼潜水的视频"}
+{"id":"history-3","targetPhase":"v1.3-p1","kind":"fallback","text":"哪家店？","push":"街角的书店开门了"}
+{"id":"history-4","targetPhase":"v1.3-p1","kind":"interrupt","text":"等一下","reply":"我找到了！不过还得等一会儿。对了，晚点再看吧。","first":"我找到了！"}
+{"id":"history-5","targetPhase":"v1.3-p1","kind":"pushInterrupt","text":"等一下","reply":"我找到了！不过还得等一会儿。对了，晚点再看吧。","first":"我找到了！"}
+{"id":"history-6","targetPhase":"v1.3-p1","kind":"partial","text":"等一下","reply":"我找到了！不过还得等一会儿。对了，晚点再看吧。","first":"我找到了！"}
+{"id":"history-7","targetPhase":"v1.3-p1","kind":"pushPartial","text":"等一下","reply":"我找到了！不过还得等一会儿。对了，晚点再看吧。","first":"我找到了！"}
+{"id":"history-8","targetPhase":"v1.3-p1","kind":"firstFailure","text":"等一下","reply":"我找到了！不过还得等一会儿。对了，晚点再看吧。","first":"我找到了！"}

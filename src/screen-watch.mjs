@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const SENSITIVE_WINDOW_RE = /(?:1password|bitwarden|keepass|lastpass|keychain|密码|登录|sign\s*in|log\s*in|支付宝|微信支付|网银|银行|收银台|付款|无痕|inprivate|incognito|秘钥|api\s*key)/i;
+export const SENSITIVE_WINDOW_RE = /(?:password|banking|alipay|wechat pay|私钥|助记词|wallet|密钥|1password|bitwarden|keepass|lastpass|keychain|密码|登录|sign\s*in|log\s*in|支付宝|微信支付|网银|银行|收银台|付款|无痕|inprivate|incognito|秘钥|api\s*key)/i;
 
 export function isSensitiveWindowTitle(title = '') {
   return SENSITIVE_WINDOW_RE.test(String(title || '').trim());
@@ -24,45 +24,82 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
   const privateDir = path.join(dataDir, '_private-screen');
   fs.mkdirSync(privateDir, { recursive: true });
 
-  async function captureFrameWithMeta() {
+  const init = [
+      '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $ErrorActionPreference="Stop";',
+      'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
+      'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count);\' -Name XjFg -Namespace Win32 -ErrorAction SilentlyContinue;',
+  ].join(' ');
+  const capture = [
+      '$sb = New-Object System.Text.StringBuilder 2048; $h = [Win32.XjFg]::GetForegroundWindow(); [void][Win32.XjFg]::GetWindowText($h, $sb, 2048); $title = $sb.ToString();',
+      "$blocked = !$title -or $title -match '" + SENSITIVE_WINDOW_RE.source + "';",
+      'if (!$blocked) {',
+      '$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;',
+      '$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height);',
+      '$g = [System.Drawing.Graphics]::FromImage($bmp);',
+      '$g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size);',
+      '[void]$sb.Clear(); [void][Win32.XjFg]::GetWindowText($h, $sb, 2048);',
+      '$blocked = $h -ne [Win32.XjFg]::GetForegroundWindow() -or $title -ne $sb.ToString();',
+  ].join(' ');
+  const fingerprint = [
+      '$small = New-Object System.Drawing.Bitmap($bmp, 12, 8);',
+      '$fp = New-Object System.Collections.Generic.List[int];',
+      'for ($y=0; $y -lt 8; $y++) { for ($x=0; $x -lt 12; $x++) { $c = $small.GetPixel($x, $y); $fp.Add([int](0.299*$c.R + 0.587*$c.G + 0.114*$c.B)); } }',
+      '$small.Dispose(); $g.Dispose(); $bmp.Dispose();',
+      '}; if ($blocked) { $title = ""; $fp = @() };',
+      'Write-Output ("__XJ_META__" + (@{ title=$title; fp=$fp; blocked=$blocked; at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() } | ConvertTo-Json -Compress));',
+  ].join(' ');
+
+  // No frame files or network requests in the local observer.
+  function observeFrames(onFrame, signal) {
+    if (process.platform !== 'win32' || signal.aborted) return;
+    const script = [init, 'while (Get-Process -Id ' + process.pid + ' -ErrorAction SilentlyContinue) {',
+      capture, fingerprint, 'Start-Sleep -Milliseconds 600; }'].join(' ');
+    const child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+      { windowsHide: true, signal, stdio: ['ignore', 'pipe', 'ignore'] });
+    let pending = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      const rows = (pending + chunk).split(/\r?\n/);
+      pending = rows.pop();
+      for (const row of rows) {
+        if (signal.aborted || !row.startsWith('__XJ_META__')) continue;
+        try {
+          const { title, fp, blocked, at } = JSON.parse(row.slice('__XJ_META__'.length));
+          onFrame({ windowTitle: title, fingerprint: fp, blocked, at });
+        } catch { onFrame({ blocked: true }); }
+      }
+    });
+    child.on('error', () => {});
+    child.on('close', () => { if (!signal.aborted) onFrame({ blocked: true }); });
+  }
+
+  async function captureFrameWithMeta({ signal } = {}) {
     if (process.platform !== 'win32') {
       throw new Error('当前桌面截屏仅支持 Windows 本机环境');
     }
     const outPath = path.join(privateDir, `screen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
     const psScript = [
-      'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
-      'Add-Type -MemberDefinition \'[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int count);\' -Name XjFg -Namespace Win32 -ErrorAction SilentlyContinue;',
-      '$sb = New-Object System.Text.StringBuilder 256; $h = [Win32.XjFg]::GetForegroundWindow(); [void][Win32.XjFg]::GetWindowText($h, $sb, 256); $title = $sb.ToString();',
-      '$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;',
-      '$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height);',
-      '$g = [System.Drawing.Graphics]::FromImage($bmp);',
-      '$g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size);',
-      `$bmp.Save('${outPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png);`,
-      '$small = New-Object System.Drawing.Bitmap($bmp, 12, 8);',
-      '$fp = New-Object System.Collections.Generic.List[int];',
-      'for ($y=0; $y -lt 8; $y++) { for ($x=0; $x -lt 12; $x++) { $c = $small.GetPixel($x, $y); $fp.Add([int](0.299*$c.R + 0.587*$c.G + 0.114*$c.B)); } }',
-      '$small.Dispose(); $g.Dispose(); $bmp.Dispose();',
-      'Write-Output ("__XJ_META__" + (@{ title=$title; fp=$fp } | ConvertTo-Json -Compress));',
+      init, capture,
+      `if (!$blocked) { $bmp.Save('${outPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png); }`,
+      fingerprint,
     ].join(' ');
 
     const rawOut = await new Promise((resolve, reject) => {
       let stdOut = '';
-      let errOut = '';
       const child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        signal, windowsHide: true,
       });
       const timer = setTimeout(() => {
         try { child.kill(); } catch {}
         reject(new Error('屏幕抓取超时'));
       }, 12000);
+      child.stdout?.setEncoding?.('utf8');
       child.stdout?.on('data', (c) => { stdOut += c.toString('utf8'); });
-      child.stderr?.on('data', (c) => { errOut += c.toString('utf8'); });
       child.on('error', (err) => { clearTimeout(timer); reject(err); });
       child.on('close', (code) => {
         clearTimeout(timer);
-        if (code === 0 && fs.existsSync(outPath)) resolve(stdOut);
-        else reject(new Error(`屏幕抓取失败 (${code})：${errOut.trim().slice(0, 140)}`));
+        if (code === 0 && stdOut.includes('__XJ_META__')) resolve(stdOut);
+        else { try { fs.rmSync(outPath, { force: true }); } catch {} reject(new Error('屏幕抓取失败 ' + code)); }
       });
     });
 
@@ -72,11 +109,11 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
     if (idx >= 0) {
       try {
         const parsed = JSON.parse(rawOut.slice(idx + '__XJ_META__'.length).split(/\r?\n/)[0]);
-        windowTitle = String(parsed?.title || '').trim().slice(0, 120);
+        windowTitle = parsed?.blocked ? '' : String(parsed?.title || '').trim();
         if (Array.isArray(parsed?.fp)) fingerprint = parsed.fp.map((n) => Number(n) || 0);
       } catch {}
     }
-    if (isSensitiveWindowTitle(windowTitle)) {
+    if (!windowTitle || !fingerprint.length || isSensitiveWindowTitle(windowTitle)) {
       try { fs.rmSync(outPath, { force: true }); } catch {}
       return { filePath: '', windowTitle, fingerprint: [], blocked: true, reason: 'privacy_window' };
     }
@@ -180,7 +217,7 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
     }
   }
 
-  async function composeStoryboardPng(frames = []) {
+  async function composeStoryboardPng(frames = [], { signal } = {}) {
     const valid = frames.filter((f) => f?.filePath && fs.existsSync(f.filePath)).slice(-4);
     if (!valid.length) return '';
     if (valid.length === 1 || process.platform !== 'win32') return valid[valid.length - 1].filePath;
@@ -219,13 +256,14 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
       let errOut = '';
       const child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', lines.join(' ')], {
         stdio: ['ignore', 'ignore', 'pipe'],
-        windowsHide: true,
+        signal, windowsHide: true,
       });
       const timer = setTimeout(() => { try { child.kill(); } catch {}; reject(new Error('连环画拼图超时')); }, 12000);
       child.stderr?.on('data', (c) => { errOut += c.toString('utf8'); });
       child.on('error', (e) => { clearTimeout(timer); reject(e); });
       child.on('close', (code) => {
         clearTimeout(timer);
+        if (signal?.aborted || code !== 0) { try { fs.rmSync(outPath, { force: true }); } catch {} }
         if (code === 0 && fs.existsSync(outPath)) resolve();
         else reject(new Error(`连环画拼图失败 (${code})：${errOut.trim().slice(0, 120)}`));
       });
@@ -276,6 +314,7 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
   }
 
   return {
+    observeFrames,
     captureScreenPng,
     captureFrameWithMeta,
     listVisibleWindows,

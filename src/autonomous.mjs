@@ -12,7 +12,8 @@ import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { computeReplySimilarity, normalizeHumanReply } from './guards.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseNextWakeDirective } from './persona-autonomy.mjs';
-import { createInnerThoughtsPool, reconsiderMemoryContext } from './companion-cognition.mjs';
+import { chooseExpressionMedium, shanghaiHour } from './expression-medium.mjs';
+import { createInnerThoughtsPool, gateChatMemory, reconsiderMemoryContext, reconsiderMemoryItems } from './companion-cognition.mjs';
 import { createDreamDiary } from './dream-and-forget.mjs';
 import { buildLegacyCapsule, publishLegacyCapsule } from './legacy-capsule.mjs';
 import { createContinuitySurvival } from './continuity-survival.mjs';
@@ -82,6 +83,7 @@ export function createAutonomousLoop({
   selfSkills = null,
   humanVerify = null,
   personaAutonomy = null,
+  clock = () => new Date(),
   traceHub,
 }) {
   const morningBriefInFlight = new Map();
@@ -210,6 +212,8 @@ export function createAutonomousLoop({
     return { autoDir, wakeCard, nowTail, dailyBrowse, today };
   }
 
+  const ownerQuiet = (now = Date.now()) => Date.parse(personaAutonomy?.load?.()?.quietUntil) > now;
+
   async function runWakeOnce(opts = {}) {
     if (inFlight) return inFlight;
     inFlight = executeWakeOnce(opts).finally(() => { inFlight = null; });
@@ -218,6 +222,7 @@ export function createAutonomousLoop({
 
   async function executeWakeOnce({ withLlm = null, withBrowse = null, withBili = null, forcePush = false, forceReflect = false, fromTimer = false, consolidate = false } = {}) {
     const cfg = configStore.load();
+    if (!forcePush && ownerQuiet()) return { ok: true, skipped: true, reason: 'owner_quiet', qqPushed: false };
     const corrId = traceHub.newCorrelationId('auto');
     const local = inspectLocalState();
     lastWakeAt = new Date().toISOString();
@@ -413,7 +418,9 @@ export function createAutonomousLoop({
         limit: 1,
         highTrustOnly: true,
       }).catch(() => []);
-      if (echoes.length > 0) {
+      if (echoes.length > 0 && reconsiderMemoryItems([echoes[0]], {
+        tone: 'light', forbiddenTopics: cfg.memory?.forbiddenTopics, doNotMention: cfg.memory?.doNotMention,
+      })[0].decision === 'mention') {
         const ec = echoes[0];
         const addedEcho = innerThoughts.addThought({
           topic: ec.title || echoSeedTitle.slice(0, 30),
@@ -472,7 +479,7 @@ export function createAutonomousLoop({
               if (codeBugNote) {
                 try {
                   const notifyOwner = qqService?.sendOwnerMessage
-                    ? (msg) => qqService.sendOwnerMessage(msg, { correlationId: corrId })
+                    ? (msg) => ownerQuiet() ? { ok: false, reason: 'owner_quiet' } : qqService.sendOwnerMessage(msg, { correlationId: corrId })
                     : null;
                   result.selfHeal = await selfEvolution.runSelfHeal({
                     goal: codeBugNote.slice(0, 260),
@@ -626,7 +633,7 @@ export function createAutonomousLoop({
     ].filter(Boolean).join(' ').slice(0, 320) || '最近在做什么';
 
     const recalled = await memoryEngine.recall({
-      query: autoRecallQuery,
+      query: autoRecallQuery, deferHeatRecord: true,
       viewer: { includeGlobal: true, privateKeys: ownerPrivateKeys },
       maxChars: 2200,
     });
@@ -640,9 +647,15 @@ export function createAutonomousLoop({
       : [];
     // 用抽象结构体检替代旧原文回灌，避免模型照着上下文里的旧分享继续复刻句式
     const recentSentBlock = isProactiveBiliShare ? summarizeRecentStylePatterns(recentBiliTexts) : '';
-    const filteredRecalledText = isProactiveBiliShare && recalled.text
-      ? recalled.text.split('\n').filter((line) => !line.includes('逛 B 站并在 B 站私信分享给老爹')).join('\n').trim()
-      : recalled.text;
+    const gateContext = {
+      viewer: { includeGlobal: true, privateKeys: ownerPrivateKeys }, tone: 'light',
+      forbiddenTopics: cfg.memory?.forbiddenTopics, doNotMention: cfg.memory?.doNotMention,
+    };
+    const gate = gateChatMemory({
+      ...recalled, text: recalled.items?.length ? '' : recalled.text,
+      items: recalled.items?.filter(it => !isProactiveBiliShare || !it.line?.includes('逛 B 站并在 B 站私信分享给老爹')),
+    }, {}, gateContext);
+    const filteredRecalledText = gate.text;
     const hasStrongMemory = Boolean(filteredRecalledText && filteredRecalledText.length >= 120);
     const shareMode = isProactiveBiliShare
       ? pickBiliShareMode({ recentModes: seenSnap.recentShareModes, hasStrongMemory })
@@ -655,9 +668,10 @@ export function createAutonomousLoop({
     const thoughtsBlock = innerThoughts.buildThoughtsPromptBlock();
     const skillSeed = [biliVideos[0]?.title, browseResult?.topic, local.wakeCard.slice(0, 200)].filter(Boolean).join(' ');
     const skillCtx = selfSkills?.buildSkillContextForText?.(skillSeed) || { text: '' };
+    const aux = gateChatMemory({ forbiddenTopics: recalled.forbiddenTopics }, { autonomyBlock, thoughtsBlock, openLoopsBlock }, gateContext);
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'autonomous',
-      memoryBlock: [autonomyBlock, thoughtsBlock, openLoopsBlock, filteredRecalledText, skillCtx.text].filter(Boolean).join('\n\n'),
+      memoryBlock: [aux.text, filteredRecalledText, skillCtx.text].filter(Boolean).join('\n\n'),
       extraContext: [
         biliDmBlock,
         biliBlock,
@@ -698,6 +712,7 @@ export function createAutonomousLoop({
 
     // 随口 B 站私信分享/接茬优先走日常 chat 通道（活人感更强、不易过度思考成豆瓣影评腔），深度探索/早报/复盘仍走 thinking
     const isBiliCasual = Boolean(biliVideos.length > 0 || newOwnerDmKeys.length > 0);
+    recalled.recordUsedHeat?.(gate.usedIds);
     const llmRes = await llmEngine.chat({
       channel: 'autonomous',
       role: (!isBiliCasual && cfg.thinking?.applyToAutonomous !== false) ? 'thinking' : 'chat',
@@ -779,7 +794,8 @@ export function createAutonomousLoop({
     const canSendQq = !canSendBiliDm && cfg.autonomous?.pushToOwnerQQ !== false && Boolean(cfg.qq?.ownerQQ) && Boolean(qqService?.sendOwnerMessage);
 
     if (!wantsSilence && (canSendBiliDm || canSendQq)) {
-      const todayKey = local.today;
+      const sendTime = clock();
+      const todayKey = sendTime.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
       const maxDaily = Math.max(1, Math.min(20, Number(cfg.autonomous?.maxDailyQqPush) || 5));
       const minGapMs = Math.max(10, Number(cfg.autonomous?.minPushIntervalMinutes) || 120) * 60 * 1000;
       const effStreak = newOwnerDmKeys.length > 0 ? 0 : (seenState.unrepliedStreak || 0);
@@ -799,7 +815,9 @@ export function createAutonomousLoop({
       const ownerActiveNow = !forcePush && !newOwnerDmKeys.length && Number.isFinite(lastInboundMs) && (Date.now() - lastInboundMs) < 5 * 60_000;
       const seriousHoldUntilMs = livePersona?.seriousUntil ? Date.parse(livePersona.seriousUntil) : 0;
       const inSeriousHoldNow = !forcePush && !newOwnerDmKeys.length && Number.isFinite(seriousHoldUntilMs) && Date.now() < seriousHoldUntilMs;
-      if (ownerActiveNow) {
+      if (!forcePush && ownerQuiet()) {
+        pushSkipReason = '老爹想静静，暂不主动打扰';
+      } else if (ownerActiveNow) {
         pushSkipReason = '老爹正在活跃私聊中（5分钟保护窗，暂不插播自主外发）';
         traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'filtered', summary: pushSkipReason });
       } else if (inSeriousHoldNow) {
@@ -851,13 +869,16 @@ export function createAutonomousLoop({
         }
       } else if (canSendQq) {
         try {
-          const sent = await qqService.sendOwnerMessage(replyText, { correlationId: corrId });
+          const dailyProactiveVoiceCount = todayPushes.filter(p => p.medium === 'voice').length;
+          const mood = livePersona?.mood || '';
+          const preferVoice = chooseExpressionMedium({
+            mood, text: replyText, channel: 'qq_owner_private', isProactive: true, hour: shanghaiHour(sendTime), dailyProactiveVoiceCount, config: cfg,
+          }) === 'voice';
+          const sent = await qqService.sendOwnerMessage(replyText, { correlationId: corrId, preferVoice, mood, dailyProactiveVoiceCount });
           if (sent?.ok) {
             qqPushed = true;
             seenState.unrepliedStreak = newOwnerDmKeys.length > 0 ? 1 : (Number(seenState.unrepliedStreak) || 0) + 1;
-            seenState.pushes.push({ at: lastWakeAt, day: todayKey, channel: 'qq_private', bvid: '' });
-            const qqConvKey = cfg.qq?.ownerQQ ? `qq:private:${String(cfg.qq.ownerQQ)}` : '';
-            if (qqConvKey) memoryLifecycle?.appendConversationTurn?.(qqConvKey, { assistantContent: replyText, keepRecent: 12 });
+            seenState.pushes.push({ at: lastWakeAt, day: todayKey, channel: 'qq_private', medium: sent.medium || 'text', bvid: '' });
             memoryLifecycle?.recordCrossChannelNote?.('qq_private', `小鲸(QQ私信): ${replyText}`);
             try {
               memoryEngine.addMemory({
@@ -934,6 +955,7 @@ export function createAutonomousLoop({
 
   async function sendMorningBriefCore({ force = false, useLlm = null, now = Date.now() } = {}) {
     const cfg = configStore.load();
+    if (!force && ownerQuiet(now)) return { ok: false, reason: 'owner_quiet' };
     if (!force && cfg.autonomous?.morningBriefEnabled === false) return { ok: false, reason: 'disabled' };
     if (!qqService?.sendOwnerMessage || !cfg.qq?.ownerQQ) return { ok: false, reason: 'qq_unavailable' };
     const shParts = new Intl.DateTimeFormat('en-US', {
@@ -998,14 +1020,13 @@ export function createAutonomousLoop({
         ? `早啊老爹，昨晚到今早看了几篇有意思的：${titles}。详细摘录都存好笔记了，想展开哪篇直接跟我说。`
         : '早啊老爹，昨晚我在后台做了夜间整理，有几条近况记在笔记里了，醒来慢点聊。';
     }
+    if (!force && ownerQuiet(Math.max(now, Date.now()))) return { ok: false, reason: 'owner_quiet' };
     const sent = await qqService.sendOwnerMessage(briefText, { correlationId: corrId });
     if (!sent?.ok) return { ok: false, reason: sent?.reason || 'qq_send_failed' };
 
     const curSeen = readBiliSeen();
     curSeen.lastMorningBriefDay = today;
     writeBiliSeen(curSeen);
-    const qqConvKey = `qq:private:${String(cfg.qq.ownerQQ)}`;
-    memoryLifecycle?.appendConversationTurn?.(qqConvKey, { assistantContent: briefText, keepRecent: 12 });
     memoryLifecycle?.recordCrossChannelNote?.('qq_private', `小鲸(QQ早报): ${briefText}`);
     const box = readOutbox();
     box.push({ id: corrId, at: new Date(now).toISOString(), text: briefText, model: shouldUseLlm ? 'morning-brief-llm' : 'morning-brief-local', qqPushed: true, read: true, mode: 'morning_brief' });

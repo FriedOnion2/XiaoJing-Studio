@@ -51,7 +51,8 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
   }
 
   const inFlight = new Map();
-  async function synthesize(text, { emotion = '', rate = '', pitch = '' } = {}) {
+  const legacyVoxd = new Set();
+  async function synthesize(text, { signal: parentSignal, emotion = '', rate = '', pitch = '' } = {}) {
     const cfg = configStore.load();
     const tts = cfg.tts || {};
     const mode = String(tts.mode || 'voxd').trim();
@@ -61,23 +62,23 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
       return { ok: true, mode: 'browser', clientSide: true, audioUrl: '', text: spoken };
     }
     fs.mkdirSync(voiceDir, { recursive: true });
+    const emo = String(emotion || '').trim().slice(0, 24);
+    const r = String(rate || '').trim().slice(0, 12);
+    const p = String(pitch || '').trim().slice(0, 12);
 
     if (mode === 'openai-speech') {
       const base = String(tts.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
       const model = String(tts.model || 'tts-1').trim();
       const voice = String(tts.voice || 'alloy').trim();
-      const emo = String(emotion || '').trim().slice(0, 24);
-      const r = String(rate || '').trim().slice(0, 12);
-      const p = String(pitch || '').trim().slice(0, 12);
       const apiKey = configStore.getSecret?.('tts:apiKey', tts.apiKeyEnv || '') || '';
-      const key = crypto.createHash('sha1').update(`openai-speech|${base}|${model}|${voice}|${emo}|${r}|${p}|${spoken}`).digest('hex');
+      const key = crypto.createHash('sha1').update(`openai-speech-v2|${base}|${model}|${voice}|${emo}|${r}|${p}|${spoken}`).digest('hex');
       for (const ext of ['.mp3', '.wav']) {
         const f = path.join(voiceDir, `${key}${ext}`);
         if (fs.existsSync(f) && fs.statSync(f).size > 44) {
           return { ok: true, mode, key, audioUrl: `/api/tts/audio/${key}`, cached: true, text: spoken, mimeType: ext === '.wav' ? 'audio/wav' : 'audio/mpeg' };
         }
       }
-      if (inFlight.has(key)) return inFlight.get(key);
+      if (!parentSignal && inFlight.has(key)) return inFlight.get(key);
       const task = (async () => {
         const out = await callSpeechAdapter({
           baseURL: base,
@@ -90,44 +91,52 @@ export function createTtsClient(configStore, { fetchImpl = globalThis.fetch } = 
           rate: r,
           pitch: p,
           timeoutMs: Number(tts.timeoutMs) || 45000,
-          fetchImpl,
+          signal: parentSignal, fetchImpl,
         });
         if (!out.buf?.length || out.buf.length <= 44) throw new Error('云端 TTS 返回了空音频');
         fs.writeFileSync(path.join(voiceDir, `${key}${out.ext}`), out.buf);
         return { ok: true, mode, key, audioUrl: `/api/tts/audio/${key}`, cached: false, text: spoken, mimeType: out.contentType };
       })();
-      inFlight.set(key, task);
+      if (!parentSignal) inFlight.set(key, task);
       try { return await task; } finally { if (inFlight.get(key) === task) inFlight.delete(key); }
     }
 
     const base = String(tts.baseUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
-    const key = crypto.createHash('sha1').update(`${base}|${tts.character || ''}|${spoken}`).digest('hex');
+    const key = crypto.createHash('sha1').update(JSON.stringify(['voxd', base, tts.character, tts.prosodyEnabled !== false, emo, r, p, spoken])).digest('hex');
     const wavFile = path.join(voiceDir, `${key}.wav`);
     if (fs.existsSync(wavFile) && fs.statSync(wavFile).size > 44) {
       return { ok: true, mode: 'voxd', key, audioUrl: `/api/tts/audio/${key}`, cached: true, text: spoken };
     }
 
-    if (inFlight.has(key)) return inFlight.get(key);
+    if (!parentSignal && inFlight.has(key)) return inFlight.get(key);
     const task = (async () => {
-    const body = { text: spoken, format: 'wav', sr: 24000, cache: true };
-    if (tts.character) body.character = String(tts.character);
+      const body = { text: spoken, format: 'wav', sr: 24000, cache: true };
+      if (tts.character) body.character = String(tts.character);
 
-    const res = await fetchImpl(`${base}/v1/speak/file`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(Number(tts.timeoutMs) || 45000),
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`本地 TTS 返回 ${res.status}：${detail.slice(0, 160)}`);
-    }
-    const buf = await readResponseBytesLimited(res, 16 * 1024 * 1024);
-    if (buf.length <= 44) throw new Error('本地 TTS 返回了空音频');
-    fs.writeFileSync(wavFile, buf);
-    return { ok: true, mode: 'voxd', key, audioUrl: `/api/tts/audio/${key}`, cached: false, text: spoken };
+      const timeout = AbortSignal.timeout(Number(tts.timeoutMs) || 45000);
+      const signal = parentSignal ? AbortSignal.any([parentSignal, timeout]) : timeout;
+      const request = payload => fetchImpl(`${base}/v1/speak/file`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload), signal,
+      });
+      const prosody = { ...(emo && { emotion: emo }), ...(r && { rate: r }), ...(p && { pitch: p }) };
+      const probe = (emo || r || p) && tts.prosodyEnabled !== false && !legacyVoxd.has(base);
+      let res = await request(probe ? { ...body, ...prosody } : body);
+      if (probe && [400, 422].includes(res.status)) {
+        await res.body?.cancel?.();
+        res = await request(body);
+        if (res.ok) legacyVoxd.add(base);
+      }
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(`本地 TTS 返回 ${res.status}：${detail.slice(0, 160)}`);
+      }
+      const buf = await readResponseBytesLimited(res, 16 * 1024 * 1024);
+      if (buf.length <= 44) throw new Error('本地 TTS 返回了空音频');
+      fs.writeFileSync(wavFile, buf);
+      return { ok: true, mode: 'voxd', key, audioUrl: `/api/tts/audio/${key}`, cached: false, text: spoken };
     })();
-    inFlight.set(key, task);
+    if (!parentSignal) inFlight.set(key, task);
     try { return await task; } finally { if (inFlight.get(key) === task) inFlight.delete(key); }
   }
 

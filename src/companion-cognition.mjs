@@ -5,13 +5,15 @@
  *   3. Inner Thoughts Pool（Proactive Inner Thoughts）：后台隐式念头池（热度随时间衰减，攒够想说的话才开口）
  */
 import crypto from 'node:crypto';
+import { analyzeTurnAffect } from './emotion-core.mjs';
+import { matchesViewerScope } from './memory-cache.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 
 const CASUAL_RE = /^(?:早安|早啊|早上好|午安|晚安|哈哈+|笑死|摸摸|抱抱|在吗|干嘛呢|吃了吗|下班了|周末快乐|圣诞快乐)/i;
 const TECH_LOOP_RE = /核查|排查|报错|retcode|熔断|退避|机制|源码|归档|模板噪声|token|脚本|日志|bug/i;
-const NEGATIVE_MEM_RE = /死机|崩溃|被封|失败|报错|烦躁|难过|委屈|吵架|发烧|住院|失眠/;
+const NEGATIVE_MEM_RE = /死机|崩溃|被封|失败|报错|烦躁|难过|委屈|吵架|发烧|住院|失眠|痛苦|白忙|加班|被拒|失落|故障|受伤|去世|离世|创伤|伤疤|抑郁|焦虑|倒霉|生气|烦心|伤心|分手|失业|被裁/;
 const CHEERFUL_RE = /开心|哈哈|笑死|好玩|不错|太爽|庆祝|续费|搞定|成功|礼物|圣诞|周末/;
 
 export function classifyConversationTone(queryText = '', mood = '') {
@@ -23,7 +25,85 @@ export function classifyConversationTone(queryText = '', mood = '') {
   return 'normal';
 }
 
-/** Reconsider Gate：过滤不合时宜的技术待办，并为情绪错配的召回记忆附加“仅作背景不点破”提示 */
+// 同一主题的常见不同说法同时受禁提和用户主动点题规则约束。
+const topicGroups = [
+  /住院|入院|病房|出院|医院|住进医院|手术|病床|生病/,
+  /失业|被裁|裁员|丢了工作|被辞退/, /分手|失恋|前任/, /吵架|争吵|闹矛盾/,
+  /报错|故障|死机|崩溃/, /失眠|睡不着/, /失败|挫败/, /痛苦|伤心|难过/,
+];
+const sharedTopic = (a, b) => topicGroups.some(re => re.test(a) && re.test(b))
+  || (a.match(NEGATIVE_MEM_RE) || []).some(word => b.includes(word));
+const asList = value => Array.isArray(value) ? value : value ? [value] : [];
+const itemBody = it => [it.title, it.body, it.text, it.quote, it.topic, it.payload?.text, it.line, ...asList(it.tags)].filter(Boolean).join(' ');
+function banned(body, context) {
+  return [...asList(context.forbiddenTopics), ...asList(context.doNotMention)].some(topic =>
+    topic === true || (typeof topic === 'string' && topic.trim() && (body.includes(topic.trim()) || sharedTopic(topic, body))));
+}
+
+function outsideScope(it, { viewer, scopeKey, scope, allowedScopes, channel }) {
+  const visibility = it.scope?.visibility ?? it.visibility;
+  const key = it.scope?.key ?? it.scopeKey ?? (typeof it.scope === 'string' ? it.scope : '');
+  const expected = scopeKey ?? scope?.key ?? scope;
+  if (it.crossScope || it.scopeAllowed === false || (expected && key && key !== expected)
+      || (allowedScopes && key && !allowedScopes.includes(key))) return true;
+  if (!viewer) return channel === 'qq_group' && visibility === 'private';
+  if (visibility) return !matchesViewerScope({ visibility, key }, viewer);
+  return !!key && !viewer.privateKeys?.includes(key) && key !== viewer.groupId;
+}
+
+export function reconsiderMemoryItems(items = [], context = {}) {
+  const { queryText = '', mood = '' } = context;
+  const tone = context.tone || classifyConversationTone(queryText, mood);
+  const affect = context.affect || analyzeTurnAffect({ text: queryText, recentMessages: context.recentMessages });
+  const light = ['cheerful', 'casual_greeting', 'casual', 'light'].includes(tone) || /轻松|闲聊|今天过得怎么样|随便聊/.test(queryText)
+    || /开心|轻松/.test(mood);
+  return items.map(it => {
+    const body = itemBody(it);
+    const decide = (decision, text = '') => ({ id: it.id, decision, text });
+    if (it.doNotMention || it.payload?.doNotMention || banned(body, context)
+        || asList(context.doNotMention).includes(it.id) || outsideScope(it, context)
+        || it.forgotten || it.payload?.tombstone || ['forgotten','deleted','superseded'].includes(it.status)
+        || it.trusted === false || ['low','untrusted'].includes(it.trustLevel)) return decide('reject');
+    const negative = NEGATIVE_MEM_RE.test(body) || topicGroups.some(re => re.test(body)) || it.negative || it.valence === 'negative';
+    const requested = sharedTopic(queryText, body) || [it.title, it.topic, it.body, it.text].some(t => t?.length >= 2 && queryText.includes(t));
+    if (affect.disturbLevel === 'quiet' || context.disturbLevel === 'quiet') return decide('defer');
+    if (!requested && negative && (light || affect.disturbLevel === 'low')) return decide('defer');
+    if (!requested && (it.sensitive || negative)) return decide('ask_first', '若要谈及过往，先征询意愿，勿透露细节。');
+    if (!requested && (it.backgroundOnly || affect.disturbLevel === 'low'
+        || (/今天|暂时|这会/.test(queryText) && /不想|不要/.test(queryText) && /喜欢|偏好/.test(body)))) {
+      return decide('background', '尊重当下意愿，不追问、不提及过往细节，不改变长期偏好。');
+    }
+    return decide('mention', it.line || body);
+  });
+}
+
+export function reconsiderContextBlocks(blocks, context = {}) {
+  return Object.fromEntries(Object.entries(blocks).map(([key, value]) => {
+    const text = typeof value === 'string' ? value : value?.text || '';
+    // 摘要可能跨行叙述同一事件，整块裁决，避免残留相邻行的暗示。
+    const [result] = reconsiderMemoryItems([{ ...(typeof value === 'object' ? value : {}), text }], context);
+    return [key, result.decision === 'mention' ? text : ''];
+  }));
+}
+
+export function gateChatMemory(recalled, blocks, context) {
+  const items = recalled.items || [];
+  const forbiddenTopics = [...asList(context.forbiddenTopics), ...asList(recalled.forbiddenTopics),
+    ...items.filter(it => it.doNotMention || it.payload?.doNotMention).flatMap(it => [it.title, it.body, it.text, it.topic, it.payload?.text]).filter(Boolean)];
+  const affect = analyzeTurnAffect({ text: context.queryText, recentMessages: context.recentMessages });
+  const ctx = { ...context, forbiddenTopics, affect };
+  const decisions = reconsiderMemoryItems(items, ctx);
+  const usedIds = decisions.filter(d => d.text && ['mention','background'].includes(d.decision)).map(d => d.id);
+  const gated = reconsiderContextBlocks({ ...blocks,
+    resources: recalled.resources?.join('\n') || (!items.length ? recalled.text : ''),
+  }, ctx);
+  const guidance = affect.disturbLevel === 'quiet' ? '老爹想静静，简短回应后留空间，不追问。'
+    : affect.disturbLevel === 'low' ? '可能在苦笑或隐忍，温和接住情绪，不庆祝、不追问。' : '';
+  const text = [...new Set([guidance, ...Object.values(gated), ...decisions.map(d => d.text)].filter(Boolean))].join('\n\n');
+  return { text, usedIds, context: ctx, filterHistory: messages => messages.filter(m => !banned(String(m.content), ctx)) };
+}
+
+/** 兼容旧版纯文本召回及待办过滤。 */
 export function reconsiderMemoryContext({ queryText = '', mood = '', recalledText = '', openLoopsBlock = '', channel = 'direct' } = {}) {
   const tone = classifyConversationTone(queryText, mood);
   let filteredOpenLoops = String(openLoopsBlock || '');
@@ -47,7 +127,7 @@ export function reconsiderMemoryContext({ queryText = '', mood = '', recalledTex
   let memoryUsageHint = 'mention_ok';
   if (annotatedRecall && (tone === 'cheerful' || tone === 'casual_greeting') && NEGATIVE_MEM_RE.test(annotatedRecall) && !NEGATIVE_MEM_RE.test(queryText)) {
     memoryUsageHint = 'background_only';
-    annotatedRecall = `【记忆时机门控（Reconsider）：当前氛围轻松，下列记忆中若含旧故障/烦心事仅作隐性背景参考，不要扫兴主动翻旧账】\n${annotatedRecall}`;
+    annotatedRecall = '【Reconsider】保持轻松，不主动翻旧账。';
   }
 
   return {

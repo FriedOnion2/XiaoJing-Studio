@@ -127,6 +127,7 @@ export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found
     },
     memory: {
       enabled: true,
+      forbiddenTopics: [],
       maxCharsPrivate: 3200,
       maxCharsGroup: 2000,
       semanticCoreChars: 750,
@@ -316,6 +317,8 @@ export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found
       httpUrl: 'http://127.0.0.1:3000',
       snowlumaHomeDir: '',
       ownerQQ: '',
+      proactiveVoiceEnabled: true,
+      proactiveVoiceDailyLimit: 2,
       allowedGroups: [],
       allowedPrivates: [],
       groupRequireMention: true,

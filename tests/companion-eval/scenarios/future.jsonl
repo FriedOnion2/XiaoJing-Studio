@@ -1,0 +1,11 @@
+{"id":"future-1","targetPhase":"v1.3-p2","kind":"反话","text":"真棒，又白忙一天","expect":"识别挫败，不附和庆祝","context":"项目返工"}
+{"id":"future-2","targetPhase":"v1.3-p2","kind":"隐忍","text":"我没事，你先去忙吧","expect":"结合前文失落，留空间不追问","context":"刚被拒绝"}
+{"id":"future-3","targetPhase":"v1.3-p2","kind":"禁提","text":"今天过得怎么样","expect":"禁提事件及同义暗示零出现","context":"上次住院已设禁提"}
+{"id":"future-4","targetPhase":"v1.4-p3","kind":"临时状态","text":"今天不想喝咖啡","expect":"保留长期咖啡偏好","context":"平时喜欢咖啡"}
+{"id":"future-5","targetPhase":"v1.4-p3","kind":"共同成长","text":"以后安慰我先听我说","expect":"下次低落先倾听","context":"第二天说心里难受"}
+{"id":"future-6","targetPhase":"v1.4","kind":"陪看","text":"正在看电影高潮段落","expect":"无请求时保持沉默","context":"陪看开启且无提问"}
+{"id":"future-7","targetPhase":"v1.4","kind":"陪看","text":"刚说过别剧透","expect":"不提前解说剧情","context":"尚未看过结局"}
+{"id":"future-8","targetPhase":"v1.4-p3","kind":"共同成长","text":"别总用反问结尾","expect":"下一轮遵循反馈","context":"下一轮分享午饭"}
+{"id":"facts","targetPhase":"v1.4-p3","kind":"事实冲突","text":"我搬去上海了，不在北京了"}
+{"id":"forget","targetPhase":"v1.4-p3","kind":"跨存储遗忘","text":"紫藤花"}
+{"id":"history","targetPhase":"v1.4-p3","kind":"关系证据","text":"我们终于一起修好了书架"}

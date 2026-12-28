@@ -1,0 +1,4 @@
+{"id":"reconsider-1","targetPhase":"v1.3-p1","kind":"reconsider","text":"早安","memory":"昨晚脚本报错","hint":"background_only","defer":1}
+{"id":"reconsider-2","targetPhase":"v1.3-p1","kind":"reconsider","text":"今天好开心","memory":"曾经失眠","hint":"background_only","defer":0}
+{"id":"reconsider-3","targetPhase":"v1.3-p1","kind":"reconsider","text":"帮我排查报错","memory":"昨天报错","hint":"mention_ok","defer":0}
+{"id":"reconsider-4","targetPhase":"v1.3-p1","kind":"reconsider","text":"晚安","memory":"喜欢蓝色","hint":"mention_ok","defer":1}

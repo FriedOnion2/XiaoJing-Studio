@@ -390,13 +390,16 @@ export async function callEmbeddingAdapter({
 
 export async function callSpeechAdapter({
   baseURL, apiKey = '', model = 'tts-1', voice = 'alloy', input = '', format = 'mp3',
-  emotion = '', rate = '', pitch = '', timeoutMs = 45000, fetchImpl = globalThis.fetch,
+  emotion = '', rate = '', pitch = '', signal, timeoutMs = 45000, fetchImpl = globalThis.fetch,
 }) {
   const url = joinEndpoint(baseURL, '/audio/speech', { ensureVersionPrefix: true });
   const headers = { 'content-type': 'application/json' };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(String(baseURL || ''));
   const payload = { model, input, voice, response_format: format };
+  const rateText = String(rate).trim();
+  const speed = rateText.endsWith('%') ? 1 + Number(rateText.slice(0, -1)) / 100 : Number(rateText);
+  if (rateText && Number.isFinite(speed)) payload.speed = Math.min(1.35, Math.max(0.75, speed));
   if (isLocal) {
     if (emotion) payload.emotion = String(emotion).slice(0, 24);
     if (rate) payload.rate = String(rate).slice(0, 12);
@@ -406,7 +409,7 @@ export async function callSpeechAdapter({
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(Math.max(2000, Number(timeoutMs) || 45000)),
+    signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(Math.max(2000, Number(timeoutMs) || 45000))]),
   });
   if (!res.ok) {
     const diag = extractErrorDiagnostics(res.status, res.headers, await res.text().catch(() => ''));

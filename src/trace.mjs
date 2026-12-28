@@ -99,3 +99,24 @@ export function createTraceHub({ dataDir }) {
 
   return { newCorrelationId, record, list, stats, subscribe };
 }
+
+// Durations overlap when independent context sources run concurrently.
+export function createTurnTrace(traceHub, channel, correlationId) {
+  const started = performance.now();
+  const meta = { recallMs: 0, llmMs: 0, ttsMs: 0 };
+  async function measure(key, run) {
+    const start = performance.now();
+    try { return await run(); }
+    finally { meta[key] = Math.round(performance.now() - start); }
+  }
+  return {
+    measure,
+    context(recall, online) {
+      return Promise.all([measure('recallMs', recall), online()]);
+    },
+    finish() {
+      traceHub.record?.({ channel, correlationId, stage: 'turn_timing',
+        meta: { ...meta, totalMs: Math.round(performance.now() - started) } });
+    },
+  };
+}

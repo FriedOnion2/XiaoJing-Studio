@@ -578,6 +578,44 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     }, { readonly: true });
   }
 
+  // Stream complete aggregates in a single read transaction. Cross-batch replacements
+  // can point to either the aggregate or one of its event IDs.
+  function* memoryBatches({ viewer }) {
+    const file = dbPath();
+    if (!fs.existsSync(file)) return;
+    const db = new sqlite.DatabaseSync(file, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 5000; BEGIN');
+      const { sql, params } = scopeWhereClause(viewer);
+      const replaced = new Map();
+      const refs = db.prepare(`SELECT * FROM events WHERE ${sql} AND supersedes_json <> '[]'`);
+      for (const row of refs.iterate(...params)) {
+        const e = decodeEventRow(row);
+        if (!['memory', 'belief', 'goal', 'commitment'].includes(e.aggregateType) || !Array.isArray(e.supersedes)) continue;
+        for (const ref of e.supersedes) {
+          const id = String(ref || '').trim();
+          if (id && replaced.get(id) !== 'high') replaced.set(id, e.trustLevel);
+        }
+      }
+      function project(batch) {
+        return projectMemoryEvents(batch).filter(it => ['active', 'archived'].includes(it.status)
+          && ![it.id, ...it.eventIds].some(id => replaced.has(id) && (it.trustLevel === 'low' || replaced.get(id) === 'high')));
+      }
+      const rows = db.prepare(`SELECT * FROM events WHERE ${sql} ORDER BY aggregate_id, seq`);
+      let batch = [];
+      for (const row of rows.iterate(...params)) {
+        if (batch.length >= 500 && row.aggregate_id !== batch.at(-1).aggregateId) {
+          yield project(batch);
+          batch = [];
+        }
+        batch.push(decodeEventRow(row));
+      }
+      if (batch.length) yield project(batch);
+    } finally {
+      db.close();
+    }
+  }
+
   function listItems({ viewer = { includeGlobal: true, privateKeys: ['direct', 'pet'], includeAllGroups: true }, status = 'active', limit = 80 } = {}) {
     return withDb((db) => {
       const where = scopeWhereClause(viewer);
@@ -589,7 +627,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     }, { readonly: true }) || [];
   }
 
-  async function recall({ query = '', viewer = {}, maxChars = 3200, limit = 8, reconsolidate = true, includeAnchors = true, adaptiveBudget = true } = {}) {
+  async function recall({ query = '', viewer = {}, maxChars = 3200, limit = 8, reconsolidate = true, deferHeatRecord = false, includeAnchors = true, adaptiveBudget = true } = {}) {
     const cfg = configStore.load();
     if (cfg.memory?.enabled === false) {
       return { text: '', items: [], mode: 'disabled', chars: 0, recoveredArchived: 0 };
@@ -795,6 +833,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     const lines = [];
     let used = 0;
     const pickedItems = [];
+    const resources = [];
 
     const tryPush = (sectionHeader, list, capChars, footerLine = '') => {
       let sectionAdded = false;
@@ -817,9 +856,10 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         const src = it.sourceChannel || it.source?.kind || it.scope?.platform || 'memory';
         const trustTag = isLow ? '低信任只读' : '高信任';
         const ev = inferEvidenceLevel(it.source?.kind || src, p.evidence);
-        const metaTag = [it.id.slice(0, 10), trustTag, ev || src, date].filter(Boolean).join('|');
+        const metaTag = [it.id.slice(0, 10), trustTag, ev || src, p.temporary ? `临时状态，始于${String(p.validFrom || it.occurredAt).slice(0, 10)}` : date].filter(Boolean).join('|');
         const quotePart = quote ? `「原话：${quote}」` : '';
-        const ctxNotes = Array.isArray(p.contextNotes) && p.contextNotes.length ? `（${String(p.contextNotes[p.contextNotes.length - 1]).slice(0, 70)}）` : '';
+        // 关联注释来自另一条记忆，不能借当前条目的权限和裁决注入。
+        const ctxNotes = !deferHeatRecord && Array.isArray(p.contextNotes) && p.contextNotes.length ? `（${String(p.contextNotes[p.contextNotes.length - 1]).slice(0, 70)}）` : '';
         const line = `- [${metaTag}] ${title ? `${title}：` : ''}${body}${quotePart}${ctxNotes}`;
         const addLen = line.length + (sectionAdded ? 1 : headerText.length + footerReserve + 3);
         if (used + addLen > effectiveMaxChars) continue;
@@ -836,6 +876,8 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         seen.add(it.id);
         pickedItems.push({
           id: it.id,
+          ...(deferHeatRecord ? { line, doNotMention: !!p.doNotMention, tags: p.tags } : {}),
+          ...(p.temporary ? { temporary: true, validFrom: p.validFrom } : {}),
           score: entry.score ?? 1,
           title,
           body,
@@ -885,13 +927,14 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           const need = vLine.length + (addedV ? 1 : vh.length + 2);
           if (used + need > effectiveMaxChars) break;
           if (!addedV) { lines.push(vh); used += vh.length + 1; addedV = true; }
+          resources.push(vLine);
           lines.push(vLine);
           used += vLine.length + 1;
         }
       }
     }
 
-    if (reconsolidate && pickedItems.length > 0) {
+    if (!deferHeatRecord && reconsolidate && pickedItems.length > 0) {
       recordRecallHeat(pickedItems.map((p) => p.id));
     }
 
@@ -900,6 +943,16 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     return {
       text,
       items: pickedItems,
+      ...(deferHeatRecord ? {
+        resources,
+        forbiddenTopics: candidatePool.filter(it => it.payload?.doNotMention)
+          .flatMap(it => [it.payload.title, it.payload.text]).filter(Boolean),
+        recordUsedHeat(usedIds) {
+          if (!reconsolidate) return;
+          const ids = new Set(usedIds);
+          recordRecallHeat(pickedItems.filter(it => ids.has(it.id)).map(it => it.id));
+        },
+      } : {}),
       trustedCount: pickedItems.filter((p) => p.trustLevel === 'high').length,
       untrustedCount: pickedItems.filter((p) => p.trustLevel !== 'high').length,
       mode: qVec ? 'hybrid_bge_actr' : 'keyword_actr',
@@ -1215,9 +1268,11 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     firstMet = false,
     anchor = false,
     emotional = false,
+    doNotMention = false,
     importance = 50,
     tags = [],
     evidenceAnchors = [],
+    temporary = false, validFrom = '',
     supersedes = [],
     sourceKind = 'manual',
     sourceChannel = '',
@@ -1238,6 +1293,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       ? (normImp > 0 && normImp <= 1 ? Math.round(normImp * 100) : Math.max(0, Math.min(100, Math.round(normImp))))
       : 50;
     const payload = {
+      ...(temporary ? { temporary: true, validFrom: validFrom || nowIso } : {}),
       title: String(title ?? '').trim().slice(0, 120),
       text: cleanText.slice(0, 1500),
       ...(quote ? { quote: String(quote).trim().slice(0, 200) } : {}),
@@ -1245,12 +1301,13 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       pinned: allowAnchor ? Boolean(pinned) : false,
       ...(allowAnchor && firstMet ? { firstMet: true } : {}),
       ...(allowAnchor && anchor ? { anchor: true } : {}),
+      ...(doNotMention ? { doNotMention: true } : {}),
       ...(emotional ? { emotional: true } : {}),
       importance: scaledImp,
       tags: Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 8) : [],
       ...(Array.isArray(evidenceAnchors) && evidenceAnchors.length ? { evidenceAnchors: evidenceAnchors.slice(0, 4) } : {}),
     };
-    const safeSupersedes = Array.isArray(supersedes)
+    const safeSupersedes = !temporary && Array.isArray(supersedes)
       ? [...new Set(supersedes.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 12)
       : [];
     const source = {
@@ -1291,7 +1348,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         try {
           // 仅通过 terms 倒排索引查同作用域最相关的最多 24 个候选聚合，彻底消除 O(N) 全表扫描投影
           const newTerms = [...new Set(tokenize(`${payload.title} ${payload.text} ${payload.quote || ''}`))].slice(0, 16);
-          if (newTerms.length > 0) {
+          if (!doNotMention && newTerms.length > 0) {
             const placeholders = newTerms.map(() => '?').join(',');
             const candAggRows = db.prepare(`
               SELECT e.aggregate_id, COUNT(*) AS hit_cnt
@@ -1562,7 +1619,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
 
     for (const it of snap.activeAndArchived) {
       if (it.status !== 'active' && it.status !== 'archived') continue;
-      if (highTrustOnly && it.trustLevel !== 'high') continue;
+      if (it.payload?.doNotMention || (highTrustOnly && it.trustLevel !== 'high')) continue;
       if (!matchesViewerScope(it.scope, viewer)) continue;
       const ts = Date.parse(it.occurredAt || it.updatedAt || '');
       if (!Number.isFinite(ts) || (nowMs - ts) < minAgeMs) continue;
@@ -1589,7 +1646,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
   return {
     dbPath,
     stats,
-    listItems,
+    listItems, memoryBatches,
     getTimeline,
     recall,
     findSemanticEchoes,

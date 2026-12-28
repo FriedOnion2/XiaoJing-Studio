@@ -5,6 +5,7 @@
  *   1. 模型自主指令：模型遇到答不上来的事，单独输出 [[SEARCH: 词]] / [[BILI: 词]] / [[READ_URL: 网址]]；
  *   2. 盲区兜底（非流式通道如 QQ）：若模型忘记发指令而直接说“不知道/查不到/没法上网”，自动反查一次并补答。
  */
+import { gateChatMemory, reconsiderContextBlocks } from './companion-cognition.mjs';
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
 import { searchPublicImages } from './outbound-image.mjs';
@@ -155,6 +156,7 @@ export async function executeProactiveLookup({
   videoWatcher = null,
   memoryEngine = null,
   memoryViewer = null,
+  memoryGateContext = null,
   queryText = '',
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
@@ -167,11 +169,14 @@ export async function executeProactiveLookup({
     if (!memoryEngine?.recall || channel === 'qq_group') return { text: '', info: null };
     try {
       const viewer = memoryViewer || { includeGlobal: true, privateKeys: ['direct', 'pet'] };
-      const rec = await memoryEngine.recall({ query: directive.query, viewer, maxChars: 2400, limit: 10, reconsolidate: false });
+      const raw = await memoryEngine.recall({ query: directive.query, viewer, maxChars: 2400, limit: 10,
+        reconsolidate: false, deferHeatRecord: Boolean(memoryGateContext) });
+      const rec = memoryGateContext ? gateChatMemory(raw, {}, memoryGateContext) : raw;
+      const count = rec?.usedIds?.length ?? rec?.items?.length ?? 0;
       const body = rec?.text
-        ? `【你刚主动翻查长期记忆库「${directive.query}」的结果（命中 ${rec.items?.length || 0} 条）】\n${rec.text}`
+        ? `【你刚主动翻查长期记忆库「${directive.query}」的结果（命中 ${count} 条）】\n${rec.text}`
         : `【你刚主动翻查长期记忆库「${directive.query}」】未找到直接匹配记录。`;
-      return { text: body, info: { engine: 'self_recall_memory', count: rec?.items?.length || 0 } };
+      return { text: body, info: { engine: 'self_recall_memory', count } };
     } catch (err) {
       return { text: `【自主翻查记忆库失败】${String(err?.message || err).slice(0, 100)}`, info: { engine: 'self_recall_err', count: 0 } };
     }
@@ -212,7 +217,8 @@ export async function executeProactiveLookup({
   if (directive.kind === 'archive_search') {
     if (!allowArchive || !memoryVault || channel === 'qq_group') return { text: '', info: null };
     const { text, count } = await memoryVault.searchArchive({ query: directive.query });
-    return { text, info: { engine: 'archive', count } };
+    const safe = memoryGateContext ? reconsiderContextBlocks({ text }, memoryGateContext).text : text;
+    return { text: safe, info: { engine: 'archive', count: safe ? count : 0 } };
   }
   if (directive.kind === 'send_qq_group') {
     if (!allowGroupSend || typeof sendGroupMessage !== 'function' || channel === 'qq_group') {
@@ -485,6 +491,7 @@ export async function runChatWithProactiveSearch({
   videoWatcher = null,
   memoryEngine = null,
   memoryViewer = null,
+  memoryGateContext = null,
   queryText = '',
   traceHub = null,
   channel = 'direct',
@@ -623,6 +630,7 @@ export async function runChatWithProactiveSearch({
       videoWatcher,
       memoryEngine,
       memoryViewer,
+      memoryGateContext,
       queryText: queryText || userText,
       webExplorer,
       biliExplorer,

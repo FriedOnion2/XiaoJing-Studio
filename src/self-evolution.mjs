@@ -5,6 +5,7 @@
  *   - 自动迭代（低风险）：复盘笔记 learnings.md、共享记忆沉淀、兴趣图谱主题/黑名单微调；
  *   - 沙盒测试 + 老爹一键批准（中高风险）：IDENTITY.md 成长提案、自建沙盒技能启用、客户端源码升级补丁。
  */
+import { classifyFactConflict } from './fact-conflict.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertAllowedCodeTarget, verifyCodeProposalInSandbox } from './evolution-guard.mjs';
@@ -183,7 +184,7 @@ export function createSelfEvolutionEngine({
         '{',
         '  "summary": "本次复盘一句话总结",',
         '  "learnings": ["沉淀的经验/新认知/老爹偏好/表达避坑（1~4条，简短具体）"],',
-        '  "supersededFacts": [0~2个对象，当旧事实/工具/偏好明显过时时：{ "oldQuery": "旧事实检索词", "title": "新事实标题", "newFact": "最新准确事实" }],',
+        '  "supersededFacts": [0~2个对象，更新事实、工具、偏好或记录短期状态时，保留原话中的时间和情境限定，不将暂时状态改写为长期变化：{ "oldQuery": "旧事实检索词", "title": "新事实标题", "newFact": "最新准确事实" }],',
         '  "resolvedLoops": ["已完成的未完待续关键词或id（0~3个）"],',
         '  "newLoops": ["需要继续记着跟进的新事项（0~2个）"],',
         '  "interestAddTopics": ["值得关注的新兴趣主题（0~2个）"],',
@@ -280,9 +281,10 @@ export function createSelfEvolutionEngine({
             includeAnchors: false,
             reconsolidate: false,
           });
-          const oldIds = (hits.items || [])
-            .filter((it) => it.status === 'active' && !it.isAnchor && !it.fromAnchorSection)
-            .map((it) => it.id);
+          const verdict = classifyFactConflict(newFact, hits.items || []);
+          const oldIds = verdict.decisions
+            .filter(d => d.confidence >= 0.9 && ['correction', 'preference_shift'].includes(d.type))
+            .map(d => d.id);
           memoryEngine.addMemory({
             title: String(sf.title || `事实更新：${oldQ.slice(0, 24)}`).slice(0, 60),
             text: newFact.slice(0, 400),
@@ -292,7 +294,8 @@ export function createSelfEvolutionEngine({
             sourceKind: 'self_reflection',
             visibility: 'private',
             supersedes: oldIds,
-            tags: ['self-evolution', 'supersede'],
+            temporary: verdict.temporary, validFrom: verdict.validFrom,
+            tags: ['self-evolution', oldIds.length ? 'supersede' : verdict.type],
           });
           if (oldIds.length) supersededCount += oldIds.length;
         } catch {}

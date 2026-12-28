@@ -164,6 +164,12 @@
       const $ = (id) => document.getElementById(id);
       const feed = $('feed');
       let watchActive = false;
+      let watchEpoch = 0;
+      function silenceWatch() {
+        voice.pause();
+        window.speechSynthesis?.cancel();
+        speaking(false);
+      }
       let duplexActive = false;
       let duplexSessionId = '';
       let duplexEpoch = 0;
@@ -199,8 +205,9 @@
         try {
           voice.pause();
           window.speechSynthesis?.cancel();
-          if (audio?.url) {
-            voice.src = `${audio.url}${audio.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`;
+          const url = audio?.audioUrl || audio?.url;
+          if (url) {
+            voice.src = `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`;
             voice.play().catch(() => {});
             return;
           }
@@ -236,6 +243,9 @@
       }
 
       function applyWatchStatus(st) {
+        if (st?.sessionEpoch < watchEpoch) return;
+        watchEpoch = st?.sessionEpoch ?? watchEpoch;
+        if (watchActive && !st?.active) silenceWatch();
         watchActive = Boolean(st?.active);
         if (st?.mode) $('selMode').value = st.mode;
         if (st?.asrEngine && $('selAsrEngine')) $('selAsrEngine').value = st.asrEngine;
@@ -316,6 +326,7 @@
 
       $('btnWatchToggle').addEventListener('click', async () => {
         try {
+          if (watchActive) { silenceWatch(); watchEpoch++; }
           const d = watchActive
             ? await api('/api/watch-together/stop', { method: 'POST', body: {} })
             : await api('/api/watch-together/start', {
@@ -330,12 +341,13 @@
               },
             });
           applyWatchStatus(d.status);
-        } catch (err) { pushMsg('assistant', `切换失败：${err.message}`, '系统'); }
+        } catch (err) { watchEpoch = 0; void syncStatus(); pushMsg('assistant', `切换失败：${err.message}`, '系统'); }
       });
 
       $('btnPeek').addEventListener('click', async () => {
         const btn = $('btnPeek');
         btn.disabled = true;
+        if (!watchActive) { btn.disabled = false; pushMsg('assistant', '请先开启陪看，再让我看一眼。', '陪看'); return; }
         try {
           const d = await api('/api/watch-together/peek', { method: 'POST', body: {} });
           if (!d.ok && d.result?.error) pushMsg('assistant', `没看清：${d.result.error}`, '陪看');
@@ -403,14 +415,21 @@
       es.onmessage = (evt) => {
         try {
           const entry = JSON.parse(evt.data);
-          if (entry?.stage === 'watch_comment' && entry.summary) {
-            const m = entry.meta || {};
+          const m = entry.meta || {};
+          if (['watch_comment', 'overlayExpression'].includes(entry.stage) &&
+              (!watchActive || m.sessionEpoch !== watchEpoch || Date.now() >= m.expiresAt)) return;
+          if (entry.stage === 'overlayExpression') {
+            pushMsg('watch', entry.summary, '小鲸');
+          } else if (entry?.stage === 'watch_comment' && entry.summary) {
             const tag = `小鲸 · ${m.modeLabel || '陪看'}${m.frameCount > 1 ? `(${m.frameCount}帧)` : ''}${m.hasAudioContext ? '+台词' : ''}`;
             pushMsg('watch', entry.summary, tag, m.sticker || null);
             if (m.speakOut || $('chkSpeak').checked) speakText(entry.summary, m.audio);
           } else if (entry?.stage === 'watch_audio' && entry.summary) {
             if (!$('subbar').classList.contains('ghost')) $('subbar').textContent = `🔊 ${entry.summary}`;
           } else if (entry?.stage === 'watch_state') {
+            if (m.active === false) silenceWatch();
+            watchEpoch = m.sessionEpoch;
+            watchActive = Boolean(m.active);
             void syncStatus();
           } else if (entry?.stage === 'reminder_due' && entry.summary) {
             pushMsg('watch', entry.summary, '⏰ 定时提醒');

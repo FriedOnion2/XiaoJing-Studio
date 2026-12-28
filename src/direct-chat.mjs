@@ -1,3 +1,4 @@
+import { createTurnTrace } from './trace.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
@@ -9,15 +10,17 @@ import { prepareOutboundImages } from './outbound-image.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from './persona-autonomy.mjs';
 import { expandCoreferenceRecallQuery } from './memory.mjs';
-import { reconsiderMemoryContext } from './companion-cognition.mjs';
+import { createRelationshipHistory } from './relationship-history.mjs';
+import { gateChatMemory, reconsiderMemoryContext } from './companion-cognition.mjs';
 import { parseForgetDirective, executeTargetedForget } from './dream-and-forget.mjs';
 import { createVersionChecker, hasVersionQueryIntent } from './version-check.mjs';
 
 export function createDirectChatService({
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
   memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
-  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, personaAutonomy = null, onOwnerReply = null, dataDir,
+  egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, personaAutonomy = null, onOwnerReply = null, watchTogether, dataDir,
 }) {
+  const relationship = createRelationshipHistory({ dataDir });
   const chatHistoryFile = path.join(dataDir, 'direct-chat-history.json');
   const versionChecker = createVersionChecker();
   let directHistoryEpoch = 0;
@@ -43,6 +46,7 @@ export function createDirectChatService({
   }
 
   async function send({ body, images, userText, turnHistoryEpoch, openStream }) {
+    watchTogether?.noteOwnerText(userText);
     try { onOwnerReply?.('direct'); } catch {}
     try { personaAutonomy?.markOwnerInbound?.({ text: userText, channel: 'direct' }); } catch {}
     const cfg = configStore.load();
@@ -57,30 +61,49 @@ export function createDirectChatService({
         traceHub,
       });
       const emit = openStream();
-      const total = (fRes.forgottenMemories || 0) + (fRes.purgedShortTerm || 0) + (fRes.purgedStaging || 0) + (fRes.purgedThoughts || 0) + (fRes.purgedDiaries || 0);
+      const total = (fRes.forgottenMemories || 0) + (fRes.purgedShortTerm || 0) + (fRes.purgedStaging || 0) + (fRes.purgedThoughts || 0) + (fRes.purgedDiaries || 0) + (fRes.relationshipCleaned || 0);
       const reply = fRes.partial
-        ? `关于「${fRes.topic}」的记忆我试着清了一遍，但有 ${fRes.failedIds.length} 条没清掉（已逻辑隐藏 ${fRes.forgottenMemories}/${fRes.matchedMemories} 条，清理短期/暂存/念头/日记共 ${total - fRes.forgottenMemories} 条）。`
+        ? `关于「${fRes.topic}」的记忆我试着清了一遍，但有 ${fRes.failedIds.length} 条没清掉（已逻辑隐藏 ${fRes.forgottenMemories}/${fRes.matchedMemories} 条，清理短期/暂存/念头/日记/关系史共 ${total - fRes.forgottenMemories} 条）。`
         : (total > 0
-          ? `好哒，关于「${fRes.topic}」的记忆已经按逻辑遗忘清干净啦（主库 ${fRes.forgottenMemories} 条 · 短期/暂存/念头/日记 ${total - fRes.forgottenMemories} 条），这条指令本身我也不会写进记忆里。`
+          ? `好哒，关于「${fRes.topic}」的记忆已经按逻辑遗忘清干净啦（主库 ${fRes.forgottenMemories} 条 · 短期/暂存/念头/日记/关系史 ${total - fRes.forgottenMemories} 条），这条指令本身我也不会写进记忆里。`
           : `我翻了一圈，记忆里本来就没留关于「${fRes.topic}」的内容啦，放心～`);
       emit('delta', { delta: reply });
       emit('done', { text: reply, forgetResult: fRes, skippedMemoryWrite: true });
       return;
     }
+    const timing = createTurnTrace(traceHub, 'direct', corrId);
     const ownerPrivateKeys = ['direct', 'pet', ...(cfg.qq?.ownerQQ ? [`private:${cfg.qq.ownerQQ}`] : [])];
     const earlyDirectHist = memoryLifecycle?.getConversationContext?.('direct', { keepRecent: 4 })?.messages || readDirectHistory().slice(-4);
     const directRecallQuery = expandCoreferenceRecallQuery(userText, earlyDirectHist);
-    const recalled = await memoryEngine.recall({
-      query: directRecallQuery,
-      viewer: { includeGlobal: true, privateKeys: ownerPrivateKeys },
-      maxChars: cfg.memory?.maxCharsPrivate ?? 2200,
-      limit: cfg.memory?.recallLimit ?? 8,
-    });
+    let versionBlock = '';
+    const [recalled, online] = await timing.context(
+      () => memoryEngine.recall({
+        deferHeatRecord: true,
+        query: directRecallQuery,
+        viewer: { includeGlobal: true, privateKeys: ownerPrivateKeys },
+        maxChars: cfg.memory?.maxCharsPrivate ?? 2200,
+        limit: cfg.memory?.recallLimit ?? 8,
+      }),
+      () => (body.withWebSearch || cfg.explore?.enabled !== false)
+        ? gatherAutoOnlineContext({
+          text: userText,
+          forceSearch: Boolean(body.withWebSearch),
+          webExplorer,
+          biliExplorer,
+          egoExplorer,
+          visionEngine: cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null,
+          allowBrowser: true,
+          traceHub,
+          channel: 'direct',
+          correlationId: corrId,
+        })
+        : { text: '', info: null },
+    );
     if (hasVersionQueryIntent(userText)) {
       const vInfo = await versionChecker.checkForUpdates({ force: /刷新|重查|最新/.test(userText) }).catch(() => null);
       if (vInfo) {
         const verCtx = `【本机版本与 GitHub 更新实查（可信事实）】${vInfo.summary}${vInfo.releaseUrl ? ` · 发布页：${vInfo.releaseUrl}` : ''}`;
-        recalled.text = `${verCtx}\n${recalled.text || ''}`.trim();
+        versionBlock = verCtx;
       }
     }
     let directImageContext = '';
@@ -111,20 +134,7 @@ export function createDirectChatService({
         directSourceContext = '【老爹想找图片来源，但当前消息及最近15分钟对话里没有图片。请提示老爹附上图片再来找。】';
       }
     }
-    const online = (body.withWebSearch || cfg.explore?.enabled !== false)
-      ? await gatherAutoOnlineContext({
-        text: userText,
-        forceSearch: Boolean(body.withWebSearch),
-        webExplorer,
-        biliExplorer,
-        egoExplorer,
-        visionEngine: cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null,
-        allowBrowser: true,
-        traceHub,
-        channel: 'direct',
-        correlationId: corrId,
-      })
-      : { text: '', info: null };
+
     let screenContext = '';
     if (body.includeScreen === true && cfg.vision?.enabled !== false && screenWatcher?.describeCurrentScreen) {
       try {
@@ -159,7 +169,6 @@ export function createDirectChatService({
     const gatedMem = reconsiderMemoryContext({
       queryText: userText,
       mood: curMood,
-      recalledText: recalled.text,
       openLoopsBlock: rawOpenLoopsBlock,
       channel: 'direct',
     });
@@ -169,7 +178,13 @@ export function createDirectChatService({
       ? `【老爹电脑正在播放】${nowPlaying.title}${nowPlaying.artist ? ` - ${nowPlaying.artist}` : ''}${nowPlaying.status ? ` (${nowPlaying.status})` : ''}（仅作自然背景线索，话题相关时可顺口聊，不要刻意复读）`
       : '';
     const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
-    const combinedMemory = [autonomyBlock, nowPlayingBlock, semanticObs.text, interestSelf, browseDigest, gatedMem.openLoopsBlock, crossDigest, gatedMem.recalledText, vaultBridge?.text, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+    const gate = gateChatMemory(recalled, {
+      autonomyBlock, semanticObs, interestSelf, browseDigest, openLoops: gatedMem.openLoopsBlock, crossDigest, vaultBridge,
+    }, {
+      queryText: userText, mood: curMood, recentMessages: earlyDirectHist,
+      viewer: { includeGlobal: true, privateKeys: ownerPrivateKeys }, forbiddenTopics: cfg.memory?.forbiddenTopics, doNotMention: cfg.memory?.doNotMention,
+    });
+    const combinedMemory = [gate.text, relationship.buildRelationshipPromptBlock({ ...gate.context, channel: 'direct' }), versionBlock, nowPlayingBlock, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'direct',
       memoryBlock: combinedMemory,
@@ -193,8 +208,10 @@ export function createDirectChatService({
       webSearch: webSearchInfo,
     });
 
+    let streamed = false;
     try {
-      const chatOut = await runChatWithProactiveSearch({
+      recalled.recordUsedHeat?.(gate.usedIds);
+    const chatOut = await timing.measure('llmMs', () => runChatWithProactiveSearch({
         llmEngine,
         personaEngine,
         memoryVault,
@@ -207,6 +224,7 @@ export function createDirectChatService({
         selfEvolution,
         videoWatcher,
         memoryEngine,
+        memoryGateContext: gate.context,
         memoryViewer: { includeGlobal: true, privateKeys: ownerPrivateKeys },
         webExplorer,
         biliExplorer,
@@ -223,7 +241,7 @@ export function createDirectChatService({
         providerId: body.deepThinking ? '' : (body.providerId || ''),
         memoryBlock: combinedMemory,
         initialOnline: mergedOnline,
-        messages: [...recent, { role: 'user', content: userText }],
+        messages: [...gate.filterHistory(recent), { role: 'user', content: userText }],
         userText,
         stream: true,
         allowProactive: cfg.explore?.enabled !== false,
@@ -231,12 +249,16 @@ export function createDirectChatService({
         maxDirectivesPerRound: cfg.explore?.maxDirectivesPerRound ?? 4,
         maxTotalLookups: cfg.explore?.maxTotalLookups ?? 24,
         correlationId: corrId,
-        onDelta: (delta) => emit('delta', { delta: String(delta || '').replace(/\*\*/g, '') }),
+        onDelta: delta => {
+          const part = String(delta || '').replace(/\*\*/g, '');
+          if (part.trim()) streamed = true;
+          emit('delta', { delta: part });
+        },
         onProactiveSearch: (directive) => emit('meta', {
           correlationId: corrId,
           proactiveSearch: directive,
         }),
-      });
+      }));
       const result = chatOut.result;
       const stkOut = extractStickerDirectives(result.text);
       const imgOut = await prepareOutboundImages(stkOut.cleanText, { dataDir });
@@ -288,11 +310,13 @@ export function createDirectChatService({
       const cleanReply = imgFailNote
         ? `${baseClean ? `${baseClean}\n` : ''}${imgFailNote}`
         : (baseClean || (imgOut.images.length ? `[发送了 ${imgOut.images.length} 张图片]` : ''));
+      if (!streamed && cleanReply) emit('delta', { delta: cleanReply });
       const outImages = imgOut.images.map((im) => ({ dataUrl: im.dataUrl, name: im.fileName, mime: im.mime }));
       const nowIso = new Date().toISOString();
       if (directHistoryEpoch === turnHistoryEpoch) {
         const latestHistory = readDirectHistory();
-        latestHistory.push({ id: `u-${Date.now()}`, role: 'user', content: userText, at: nowIso });
+        const userId = `u-${Date.now()}`;
+        latestHistory.push({ id: userId, role: 'user', content: userText, at: nowIso });
         latestHistory.push({
           id: `a-${Date.now()}`,
           role: 'assistant',
@@ -306,6 +330,7 @@ export function createDirectChatService({
           revision: promptPack.revision,
         });
         writeDirectHistory(latestHistory);
+        if (body.remember !== false) relationship.observeOwnerMessage(userText, userId);
         memoryLifecycle.appendConversationTurn('direct', { userContent: userText, assistantContent: cleanReply, keepRecent, ownerChannel: 'direct' });
       }
 
@@ -317,7 +342,7 @@ export function createDirectChatService({
       if (body.withVoice && (cfg.tts?.mode === 'browser' || cfg.tts?.enabled)) {
         try {
           const prosody = personaAutonomy?.getProsody?.() || {};
-          audio = await ttsClient.synthesize(cleanReply, prosody);
+          audio = await timing.measure('ttsMs', () => ttsClient.synthesize(cleanReply, prosody));
         } catch {}
       }
 
@@ -339,7 +364,7 @@ export function createDirectChatService({
         message: String(error?.message || error),
         diagnostics: error?.diagnostics || null,
       });
-    }
+    } finally { timing.finish(); }
   }
 
   return { readDirectHistory, clearHistory, captureEpoch: () => directHistoryEpoch, send };
