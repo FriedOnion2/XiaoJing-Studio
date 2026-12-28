@@ -236,9 +236,28 @@ export function createGroupAmbientStore({
       .sort((a, b) => Date.parse(b.lastSeenAt || 0) - Date.parse(a.lastSeenAt || 0));
   }
 
+  function getRecentByUser(groupId, userId, { withinMs = 90_000, limit = 3, now = Date.now() } = {}) {
+    const gid = String(groupId || '').trim();
+    const uid = String(userId || '').trim();
+    if (!gid || !uid) return [];
+    const list = windows.get(gid) || [];
+    return list
+      .filter((m) => String(m.userId) === uid && (now - m.at) <= withinMs && m.text)
+      .slice(-limit)
+      .map((m) => m.text);
+  }
+
+  function getWindowCount(groupId, now = Date.now()) {
+    const gid = String(groupId || '').trim();
+    if (!gid) return 0;
+    return (windows.get(gid) || []).filter((m) => (now - m.at) <= ttlMs).length;
+  }
+
   return {
     recordAmbientMessage,
     buildAmbientContext,
+    getRecentByUser,
+    getWindowCount,
     touchMemberProfile,
     getMemberProfile,
     findMentionedMembers,

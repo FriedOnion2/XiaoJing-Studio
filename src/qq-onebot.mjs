@@ -293,7 +293,8 @@ export function createQqOneBotService({
         selfNames,
       });
       if (!policy.allow) {
-        if (plainText) groupAmbient?.recordAmbientMessage({ groupId, userId: senderId, nickname: senderNick, text: plainText });
+        const ambientTxt = plainText || (hasAnyImage ? '[发了一张图片]' : (/\[CQ:forward/i.test(String(event.raw_message || '')) ? '[发了合并转发]' : ''));
+        if (ambientTxt) groupAmbient?.recordAmbientMessage({ groupId, userId: senderId, nickname: senderNick, text: ambientTxt, messageId: String(event.message_id || '') });
         stats.filtered += 1;
         if (policy.reason !== 'group_missing_real_at_mention') {
           traceHub.record({
@@ -528,6 +529,29 @@ export function createQqOneBotService({
           correlationId: corrId,
         })
         : { text: '', info: null };
+      // 重启/冷启动后内存滑窗偏少时，自动通过 OneBot 补拉最近 10 条群消息作为前情提要
+      if (isGroup && groupAmbient?.getWindowCount && groupAmbient.getWindowCount(groupId) < 4) {
+        try {
+          const histData = await callOneBotHttp('get_group_msg_history', { group_id: Number(groupId), count: 10 });
+          const msgs = Array.isArray(histData?.messages) ? histData.messages : [];
+          for (const m of msgs.slice(-10)) {
+            const uid = String(m?.user_id || '');
+            if (!uid || uid === selfId) continue;
+            const nick = m?.sender?.card || m?.sender?.nickname || uid;
+            const txt = extractPlainTextFromOneBotMessage(m) || (extractImageRefsFromOneBotMessage(m).hasAny ? '[发了一张图片]' : '');
+            const tsMs = Number(m?.time) > 1e9 ? Number(m.time) * 1000 : Date.now();
+            if (txt) groupAmbient.recordAmbientMessage({ groupId, userId: uid, nickname: nick, text: txt, messageId: String(m?.message_id || ''), at: tsMs });
+          }
+        } catch {}
+      }
+      // 若群友先连发 1~2 句话、紧接着单独发了一个空 @小鲸，自动把同一人 90 秒内刚说的话衔接进来
+      const strippedAtBody = plainText.replace(/@\S+/g, '').trim();
+      if (isGroup && !strippedAtBody && !hasAnyImage && !hasAnyRecord && groupAmbient?.getRecentByUser) {
+        const recentSameUser = groupAmbient.getRecentByUser(groupId, senderId, { withinMs: 90_000, limit: 3 });
+        if (recentSameUser.length > 0) {
+          plainText = `${plainText} （紧接我刚发的话：${recentSameUser.join(' / ')}）`.trim();
+        }
+      }
       const ambientCtx = isGroup ? (groupAmbient?.buildAmbientContext(groupId, { excludeText: plainText }) || '') : '';
       const memberCtx = isGroup
         ? (groupAmbient?.getMemberContext(groupId, senderId, { mentionText: plainText, skipSelf: isOwnerInGroup }) || '')
