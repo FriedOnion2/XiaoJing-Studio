@@ -223,7 +223,7 @@ export function createXiaoJingApp({
   const qqService = createQqOneBotService({
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
-    groupAmbient, stickerStore, personaAutonomy, ttsClient, getReminderService: () => reminderService,
+    groupAmbient, stickerStore, personaAutonomy, ttsClient, systemAudio, getReminderService: () => reminderService,
     onOwnerReply: (ch) => autonomousLoop?.recordOwnerReply?.(ch),
     fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });

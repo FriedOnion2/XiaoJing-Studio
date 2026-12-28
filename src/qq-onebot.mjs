@@ -32,6 +32,7 @@ import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
 import { reconsiderMemoryContext } from './companion-cognition.mjs';
 import { createVersionChecker, hasVersionQueryIntent } from './version-check.mjs';
+import { extractRecordRefs, transcribeQqVoiceRefs } from './qq-voice-asr.mjs';
 
 function readOneBotAccountFiles(homeDir) {
   const candidates = [];
@@ -97,6 +98,7 @@ export function createQqOneBotService({
   stickerStore = null,
   personaAutonomy = null,
   ttsClient = null,
+  systemAudio = null,
   getReminderService = null,
   onOwnerReply = null,
   fetchImpl = globalThis.fetch,
@@ -320,23 +322,46 @@ export function createQqOneBotService({
       if (hasAnyImage) recentImages.set(convKey, { urls: imageRefs.urls, files: imageRefs.files, at: Date.now() });
     }
 
+    const recordRefs = extractRecordRefs(event);
+    const hasAnyRecord = recordRefs.length > 0;
     traceHub.record({
       correlationId: corrId,
       channel: 'qq',
       stage: 'received',
-      summary: `收到${isGroup ? `群(${groupId})` : '私聊'}消息（${plainText.length}字）`,
-      meta: { convKey, senderId, messageType: event.message_type },
+      summary: `收到${isGroup ? `群(${groupId})` : '私聊'}消息（${plainText.length}字${hasAnyRecord ? ' · 含语音' : ''}）`,
+      meta: { convKey, senderId, messageType: event.message_type, hasAnyRecord },
     });
 
-    if (!plainText && !hasAnyImage) return null;
-    return { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage };
+    if (!plainText && !hasAnyImage && !hasAnyRecord) return null;
+    return { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage, recordRefs, hasAnyRecord };
   }
   async function processOneBotMessageEvent(event, eventEpoch = sessionEpoch) {
     const inbound = prepareInboundMessage(event, eventEpoch);
     if (!inbound) return;
-    const { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage } = inbound;
+    let { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage, recordRefs, hasAnyRecord } = inbound;
 
     try {
+      // 1.5 若收到 QQ 语音条（OneBot record），按需拉起本机 8096 ASR 模型转文字并并入本轮消息
+      let voiceContext = '';
+      if (hasAnyRecord) {
+        const asrRes = await transcribeQqVoiceRefs({
+          recordRefs,
+          callOneBotHttp,
+          systemAudio,
+          videoWatcher,
+          configStore,
+          fetchImpl,
+          traceHub,
+          correlationId: corrId,
+        });
+        if (asrRes.ok && asrRes.text) {
+          plainText = plainText ? `${plainText}\n${asrRes.text}` : asrRes.text;
+          voiceContext = `【对方刚发来一条 QQ 语音消息，已由本机语音识别模型转写为文字】：${asrRes.text}`;
+        } else if (!plainText && !hasAnyImage) {
+          plainText = '[发来一条语音消息，但本机语音识别暂时没听清]';
+          voiceContext = `【对方刚发来一条 QQ 语音消息，但本机语音识别失败（${asrRes.error || '未知原因'}），请自然简短提示对方语音没听清】`;
+        }
+      }
       // 2. 先提取同作用域的 OneBot 引用消息文本与图片（使短指代如“这个/那篇”能带上被引用上下文参与记忆召回）
       const wantSource = Boolean(imageSourceFinder && hasImageSourceIntent(plainText));
       const wantLook = hasImageLookIntent(plainText);
@@ -524,7 +549,7 @@ export function createQqOneBotService({
         ? `【群内身份核验：当前在群里发言的人就是你的${ownerTitle}本人（群昵称「${senderNick}」），请自然认出并称呼${ownerTitle}，切勿当成陌生路人或拒认；注意当前仍是公开群聊，严禁透露私聊隐私、真名、QQ号或本机路径】`
         : '';
       const initialOnlineMerged = {
-        text: [versionCtx, ownerInGroupCtx, ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
+        text: [voiceContext, versionCtx, ownerInGroupCtx, ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
         info: online.info,
       };
 

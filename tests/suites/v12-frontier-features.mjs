@@ -17,6 +17,7 @@ import { auditPublicCapsuleSafety, buildLegacyCapsule, publishLegacyCapsule, san
 import { analyzeTurnAffect, classifySeriousContext } from '../../src/emotion-core.mjs';
 import { createContinuitySurvival } from '../../src/continuity-survival.mjs';
 import { parseMemoryImportInput } from '../../src/memory-import.mjs';
+import { extractRecordRefs, transcribeQqVoiceRefs } from '../../src/qq-voice-asr.mjs';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -338,5 +339,32 @@ export async function registerV12FrontierTests(test) {
     const alive = cs.recordOwnerAlive(t0 + 34 * DAY);
     assert.equal(alive.status, 'NORMAL');
     assert.equal(alive.warnedAt, '');
+  });
+
+  await test('12.12 QQ 语音条（OneBot record）提取与本机 8096 ASR 转写', async () => {
+    const refs = extractRecordRefs({
+      message: [{ type: 'record', data: { file: 'voice_1.amr', url: 'https://example.com/v.wav' } }],
+      raw_message: '[CQ:record,file=voice_1.amr,url=https://example.com/v.wav]',
+    });
+    assert.equal(refs.length, 1);
+    const wavHeader = Buffer.alloc(64);
+    wavHeader.write('RIFF', 0, 'ascii');
+    wavHeader.write('WAVE', 8, 'ascii');
+    const tmpDir = makeTempDir('xj-qvoice-');
+    const wavFile = path.join(tmpDir, 'test.wav');
+    fs.writeFileSync(wavFile, wavHeader);
+
+    const mockFetch = async (url) => {
+      if (String(url).includes('/v1/audio/transcriptions')) {
+        return { ok: true, json: async () => ({ text: '闺女晚上想吃点啥', engine: 'funasr-nano' }) };
+      }
+      return { ok: false };
+    };
+    const res = await transcribeQqVoiceRefs({
+      recordRefs: [{ path: wavFile }],
+      fetchImpl: mockFetch,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.text, '闺女晚上想吃点啥');
   });
 }
