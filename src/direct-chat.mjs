@@ -150,8 +150,10 @@ export function createDirectChatService({
       ? memoryVault.searchArchiveByEntities?.({ entities: recalled.topBridgeEntities, limit: 2, maxChars: 480 })
       : null;
     const crossDigest = memoryLifecycle.buildCrossChannelDigest({ excludeChannel: 'direct' });
-    const interestSelf = interestLoop.getInterestSummaryText();
-    const browseDigest = humanVerify.buildBrowseAndVerifyDigest();
+    const isLightCasualDirect = recalled.recallTier === 'light'
+      && !/(?:那条|后来|记得|验证|上网|浏览|兴趣|待办|进度|刚看|上次)/.test(userText);
+    const interestSelf = isLightCasualDirect ? '' : interestLoop.getInterestSummaryText();
+    const browseDigest = isLightCasualDirect ? '' : humanVerify.buildBrowseAndVerifyDigest();
     const rawOpenLoopsBlock = memoryLifecycle.buildOpenLoopsBlock();
     const curMood = personaAutonomy?.load?.()?.mood || '';
     const gatedMem = reconsiderMemoryContext({
