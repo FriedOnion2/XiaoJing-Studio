@@ -496,7 +496,10 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
       const inSeriousHold = st.seriousUntil && Number.isFinite(Date.parse(st.seriousUntil)) && nowMs < Date.parse(st.seriousUntil);
       if (!(inSeriousHold && /兴奋|雀跃|开心|骄傲/.test(resolved.mood))) {
         st.mood = resolved.mood;
-        if (resolved.changed) st.moodChangedAt = new Date(nowMs).toISOString();
+        if (resolved.changed) {
+          st.moodChangedAt = new Date(nowMs).toISOString();
+          st.moodTrigger = '';
+        }
       }
     } else if (event === 'browsed') {
       d.curiosity = clamp01(d.curiosity - 0.18);

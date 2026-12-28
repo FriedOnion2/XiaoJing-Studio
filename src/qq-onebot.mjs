@@ -547,8 +547,10 @@ export function createQqOneBotService({
         ? memoryVault?.searchArchiveByEntities?.({ entities: recalled.topBridgeEntities, limit: 2, maxChars: 480 })
         : null;
       const crossDigest = isOwnerPrivate ? memoryLifecycle?.buildCrossChannelDigest({ excludeChannel: 'qq_private' }) : '';
-      const interestSelf = isOwnerPrivate ? (interestLoop?.getInterestSummaryText?.() || '') : '';
-      const browseDigest = isOwnerPrivate ? (humanVerify?.buildBrowseAndVerifyDigest?.() || '') : '';
+      const isLightCasualChat = recalled.recallTier === 'light'
+        && !/(?:那条|后来|记得|验证|上网|浏览|兴趣|待办|进度|刚看|上次)/.test(plainText);
+      const interestSelf = (isOwnerPrivate && !isLightCasualChat) ? (interestLoop?.getInterestSummaryText?.() || '') : '';
+      const browseDigest = (isOwnerPrivate && !isLightCasualChat) ? (humanVerify?.buildBrowseAndVerifyDigest?.() || '') : '';
       const rawOpenLoopsBlock = isOwnerPrivate ? (memoryLifecycle?.buildOpenLoopsBlock?.() || '') : '';
       const curMood = isOwnerPrivate ? (personaAutonomy?.load?.()?.mood || '') : '';
       const gatedMem = isOwnerPrivate

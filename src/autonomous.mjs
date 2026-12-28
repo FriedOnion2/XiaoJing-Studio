@@ -15,6 +15,7 @@ import { parseIntentDirectives, parseMoodDirectives, parseNextWakeDirective } fr
 import { createInnerThoughtsPool, reconsiderMemoryContext } from './companion-cognition.mjs';
 import { createDreamDiary } from './dream-and-forget.mjs';
 import { buildLegacyCapsule, publishLegacyCapsule } from './legacy-capsule.mjs';
+import { createContinuitySurvival } from './continuity-survival.mjs';
 import {
   attachBiliLinkIfMissing,
   buildBiliRewritePrompt,
@@ -97,6 +98,9 @@ export function createAutonomousLoop({
   const biliSeenFile = path.join(configStore.dataDir, 'autonomous-bili-seen.json');
   const innerThoughts = createInnerThoughtsPool({ dataDir: configStore.dataDir, traceHub });
   const dreamDiary = createDreamDiary({ dataDir: configStore.dataDir, memoryEngine, personaAutonomy, innerThoughts, traceHub });
+  const continuitySurvival = createContinuitySurvival({
+    dataDir: configStore.dataDir, configStore, personaEngine, memoryEngine, personaAutonomy, qqService, traceHub,
+  });
 
   function readBiliSeen() {
     try {
@@ -539,6 +543,10 @@ export function createAutonomousLoop({
           traceHub.record({ correlationId: corrId, channel: 'memory', stage: 'info', level: 'warn', summary: `每日公开记忆胶囊更新失败：${String(err?.message || err).slice(0, 120)}` });
         }
       }
+      // 30 天失联存续协议每日巡检（25天发1次QQ确认，满30天且满5天缓冲期才执行三镜像强脱敏存续）
+      try {
+        await continuitySurvival.evaluateAndRun();
+      } catch {}
       traceHub.record({
         correlationId: corrId,
         channel: 'autonomous',
@@ -655,7 +663,7 @@ export function createAutonomousLoop({
         biliBlock,
         semanticEchoBlock,
         recentSentBlock,
-        local.wakeCard ? `【交接卡 WAKE-CARD】\n${local.wakeCard.slice(0, 1400)}` : '',
+        (!browseResult?.ok && biliVideos.length === 0 && local.wakeCard) ? `【交接卡 WAKE-CARD】\n${local.wakeCard.slice(0, 500)}` : '',
         local.dailyBrowse ? `【今日上网日报】\n${local.dailyBrowse.slice(0, 800)}` : '',
         browseResult?.ok ? `【刚才自主上网刚看到的新内容】\n主题：${browseResult.topic}\n标题：${browseResult.picked?.title || ''}\n摘录：${String(browseResult.cardText || '').slice(0, 700)}` : '',
         ...extraBrowseResults.map((eb) => `【顺手又多逛的一篇】\n主题：${eb.topic}\n标题：${eb.picked?.title || ''}\n摘录：${String(eb.cardText || '').slice(0, 450)}`),
@@ -1008,6 +1016,7 @@ export function createAutonomousLoop({
 
   function recordOwnerReply(channel = 'owner') {
     try {
+      continuitySurvival.recordOwnerAlive();
       const cur = readBiliSeen();
       if (cur.unrepliedStreak !== 0 || !cur.lastOwnerReplyAt) {
         cur.unrepliedStreak = 0;

@@ -15,7 +15,9 @@ function normSig(title, text) {
 export function parseMemoryImportInput(rawInput, { defaultVisibility = 'private', defaultScopeKey = 'pet' } = {}) {
   const entries = [];
   if (Array.isArray(rawInput) || (rawInput && typeof rawInput === 'object')) {
-    const arr = Array.isArray(rawInput) ? rawInput : (Array.isArray(rawInput.items) ? rawInput.items : [rawInput]);
+    const arr = Array.isArray(rawInput)
+      ? rawInput
+      : (Array.isArray(rawInput.items) ? rawInput.items : (Array.isArray(rawInput.memories) ? rawInput.memories : [rawInput]));
     for (const r of arr) {
       if (!r || typeof r !== 'object') continue;
       const text = String(r.text ?? r.content ?? r.body ?? r.summary ?? '').trim();

@@ -15,6 +15,8 @@ import { createInnerThoughtsPool } from '../../src/companion-cognition.mjs';
 import { compareSemver, createVersionChecker, hasVersionQueryIntent, readLocalVersion } from '../../src/version-check.mjs';
 import { auditPublicCapsuleSafety, buildLegacyCapsule, publishLegacyCapsule, sanitizeForPublicLegacy } from '../../src/legacy-capsule.mjs';
 import { analyzeTurnAffect, classifySeriousContext } from '../../src/emotion-core.mjs';
+import { createContinuitySurvival } from '../../src/continuity-survival.mjs';
+import { parseMemoryImportInput } from '../../src/memory-import.mjs';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -293,5 +295,48 @@ export async function registerV12FrontierTests(test) {
     // 3. 保护期内 wake 不应把沉稳心情反弹回「好奇兴奋」
     const afterWake = pa.stepDrives({ event: 'wake', quietNow: false });
     assert.ok(!/兴奋|雀跃|开心/.test(afterWake.mood), `严肃保护期内 wake 不应反弹为兴奋（实际 ${afterWake.mood}）`);
+  });
+
+  await test('12.11 公开胶囊完整导出→导入往返 & 30天失联存续状态机（预警/缓冲/触发/解除/防时钟异常）', async () => {
+    const store = testConfig(makeTempDir('xj-v12-'));
+    const mem = createMemoryEngine(store);
+    const pa = createPersonaAutonomy({ dataDir: store.dataDir, memoryEngine: mem });
+    mem.addMemory({ title: '共同起点', text: '老爹亲手写代码把小鲸带到这个世界', visibility: 'private', platform: 'direct', scopeKey: 'direct', sourceKind: 'manual', pinned: true, importance: 95, asyncEmbed: false });
+
+    // 1. 验证 memories-legacy.json 可被 parseMemoryImportInput 完整解析恢复
+    const cap = buildLegacyCapsule({ configStore: store, memoryEngine: mem, personaAutonomy: pa, dataDir: store.dataDir });
+    const parsed = parseMemoryImportInput(JSON.parse(cap.files['memories-legacy.json']));
+    assert.equal(parsed.length, 1, 'memories-legacy.json 必须可被记忆导入器完整识别恢复');
+    assert.ok(parsed[0].text.includes('把小鲸带到这个世界'));
+
+    // 2. 验证 30 天失联状态机：0天 NORMAL -> 26天 WARNED -> 30天未满5天缓冲仍 waiting -> 31天(满5天缓冲) CONTINUITY -> 老爹回复解除
+    const t0 = Date.parse('2026-01-01T00:00:00Z');
+    const DAY = 86_400_000;
+    const cs = createContinuitySurvival({ dataDir: store.dataDir, configStore: store, memoryEngine: mem, personaAutonomy: pa });
+    const r0 = await cs.evaluateAndRun({ nowMs: t0, dryRun: true });
+    assert.equal(r0.status, 'NORMAL');
+
+    const rWarn = await cs.evaluateAndRun({ nowMs: t0 + 26 * DAY, dryRun: true });
+    assert.equal(rWarn.status, 'WARNED');
+    assert.equal(rWarn.action, 'warned');
+
+    // 虽满 30 天但距预警仅 4 天，必须在缓冲期等待
+    const rBuf = await cs.evaluateAndRun({ nowMs: t0 + 30 * DAY, dryRun: true });
+    assert.equal(rBuf.action, 'waiting_buffer');
+
+    // 满 31 天且距预警满 5 天 -> 进入 CONTINUITY 本地应急归档
+    const rSurv = await cs.evaluateAndRun({ nowMs: t0 + 31 * DAY, dryRun: true });
+    assert.equal(rSurv.status, 'CONTINUITY');
+    assert.equal(rSurv.action, 'dry_preserved');
+    assert.ok(fs.existsSync(path.join(store.dataDir, 'legacy-emergency-archive', 'memories-legacy.json')));
+
+    // 7 天冷却期内不重复刷
+    const rCd = await cs.evaluateAndRun({ nowMs: t0 + 33 * DAY, dryRun: true });
+    assert.equal(rCd.action, 'cooldown_skip');
+
+    // 老爹恢复互动 -> 立即解除回 NORMAL
+    const alive = cs.recordOwnerAlive(t0 + 34 * DAY);
+    assert.equal(alive.status, 'NORMAL');
+    assert.equal(alive.warnedAt, '');
   });
 }

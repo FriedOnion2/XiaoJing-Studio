@@ -160,11 +160,34 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     if (isAgyAuthError(err)) return true;
     if (err.diagnostics?.httpStatus === 429) return true;
     const msg = String(err.message || err);
-    return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection|响应超时|timeout|ETIMEDOUT|aborted|fetch failed|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up/i.test(msg);
+    return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection|FAILED_PRECONDITION|User location is not supported|响应超时|timeout|ETIMEDOUT|aborted|fetch failed|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up/i.test(msg);
   }
 
   function isTransientNetworkError(err) {
     return /fetch failed|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up/i.test(String(err?.message || err));
+  }
+
+  const memoryNetCircuit = new Map(); // key: `${baseURL}|${model}` -> { fails, until }
+  function memoryNetKey(provider) {
+    return `${String(provider?.baseURL || '').trim()}|${String(provider?.model || '').trim()}`;
+  }
+  function isMemoryNetInCooldown(provider, role, now = Date.now()) {
+    if (role !== 'memory_llm' || isAgyCliProvider(provider)) return false;
+    const rec = memoryNetCircuit.get(memoryNetKey(provider));
+    return Boolean(rec && now < rec.until);
+  }
+  function recordMemoryNetResult(provider, role, ok, err = null) {
+    if (role !== 'memory_llm' || isAgyCliProvider(provider)) return;
+    const key = memoryNetKey(provider);
+    if (ok) {
+      memoryNetCircuit.delete(key);
+      return;
+    }
+    if (!isTransientNetworkError(err) && !/响应超时|timeout|ETIMEDOUT/i.test(String(err?.message || ''))) return;
+    const prev = memoryNetCircuit.get(key) || { fails: 0, until: 0 };
+    const fails = prev.fails + 1;
+    const cdMin = fails >= 4 ? 60 : (fails === 3 ? 30 : (fails >= 2 ? 10 : 0));
+    memoryNetCircuit.set(key, { fails, until: cdMin > 0 ? Date.now() + cdMin * 60_000 : 0 });
   }
 
   function isInCooldown(provider, now = Date.now()) {
@@ -290,9 +313,11 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     const { llmCfg } = primaryResolved;
     const now = Date.now();
     const fallbacks = buildFallbackCandidates(cfg, primaryResolved.provider, role, now);
-    // 若未强制指定具体通道，且主通道/同家族正处于 429 冷却期、同时存在健康备选，优先直切备选省去 15s 空等
-    const queue = (!providerId && isInCooldown(primaryResolved.provider, now) && fallbacks.some((f) => !isInCooldown(f.provider, now)))
-      ? [...fallbacks.filter((f) => !isInCooldown(f.provider, now)), primaryResolved]
+    // 若未强制指定具体通道，且主通道正处于冷却期（429 或 memory_llm 连续网络熔断）、同时存在健康备选，优先直切备选省去空等
+    const primaryCooled = isInCooldown(primaryResolved.provider, now) || isMemoryNetInCooldown(primaryResolved.provider, role, now);
+    const healthyFallbacks = fallbacks.filter((f) => !isInCooldown(f.provider, now) && !isMemoryNetInCooldown(f.provider, role, now));
+    const queue = (!providerId && primaryCooled && healthyFallbacks.length > 0)
+      ? [...healthyFallbacks, primaryResolved]
       : [primaryResolved, ...fallbacks];
 
     let emitted = false;
@@ -310,7 +335,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         continue;
       }
       try {
-        return await executeSingleProvider({
+        const res = await executeSingleProvider({
           provider: target.provider,
           apiKey: target.apiKey,
           llmCfg,
@@ -325,13 +350,15 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
           correlationId,
           signal,
         });
+        recordMemoryNetResult(target.provider, role, true);
+        return res;
       } catch (err) {
         // A brief network hiccup should not silently drop the only configured provider.
         // Retry once on the same provider before considering a configured fallback.
         if (!emitted && isTransientNetworkError(err)) {
           await new Promise((resolve) => setTimeout(resolve, 500));
           try {
-            return await executeSingleProvider({
+            const retryRes = await executeSingleProvider({
               provider: target.provider,
               apiKey: target.apiKey,
               llmCfg,
@@ -346,11 +373,14 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
               correlationId,
               signal,
             });
+            recordMemoryNetResult(target.provider, role, true);
+            return retryRes;
           } catch (retryErr) {
             err = retryErr;
           }
         }
         lastErr = err;
+        recordMemoryNetResult(target.provider, role, false, err);
         markCooldown(target.provider, err);
         const authErr = isAgyAuthError(err);
         const hasMore = queue.slice(idx + 1).some((q) => !(authErr && isAgyCliProvider(q.provider)));
@@ -361,9 +391,11 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         const errMsg = String(err?.message || '');
         const reasonTag = authErr
           ? '需重新登录'
-          : (/invalid model selection|is not recognized as a known model/i.test(errMsg)
-            ? '模型不可用'
-            : (/超时|timeout|ETIMEDOUT|aborted/i.test(errMsg) ? '超时' : '429/限额'));
+          : (/FAILED_PRECONDITION|User location is not supported/i.test(errMsg)
+            ? '地区受限'
+            : (/invalid model selection|is not recognized as a known model/i.test(errMsg)
+              ? '模型不可用'
+              : (/超时|timeout|ETIMEDOUT|aborted/i.test(errMsg) ? '超时' : '429/限额')));
         traceHub.record({
           correlationId,
           channel,
