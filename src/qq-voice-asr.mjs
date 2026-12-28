@@ -19,10 +19,10 @@ export function extractRecordRefs(event = {}) {
   const seen = new Set();
   const pushRef = ({ file = '', url = '', filePath = '' } = {}) => {
     const f = String(file || '').trim();
-    const u = String(url || '').trim();
+    const u = String(url || '').replace(/&amp;/gi, '&').trim();
     const p = String(filePath || '').trim();
-    const key = `${f}|${u}|${p}`;
-    if ((!f && !u && !p) || seen.has(key)) return;
+    const key = f || p || u;
+    if (!key || seen.has(key)) return;
     seen.add(key);
     out.push({ file: f, url: u, path: p });
   };
@@ -61,7 +61,7 @@ async function resolveAudioToFile(ref, tmpDir, { callOneBotHttp = null, fetchImp
     for (const fmt of ['wav', 'mp3']) {
       try {
         const res = await callOneBotHttp('get_record', { file: ref.file, out_format: fmt });
-        const d = res?.data || {};
+        const d = (res && typeof res === 'object' && res.data && typeof res.data === 'object') ? res.data : (res || {});
         if (d.file && fs.existsSync(d.file)) return d.file;
         if (d.base64) {
           const buf = Buffer.from(String(d.base64), 'base64');
@@ -135,7 +135,7 @@ export async function transcribeQqVoiceRefs({
             method: 'POST',
             headers: { 'content-type': 'audio/wav' },
             body: rawBuf,
-            signal: AbortSignal.timeout(25000),
+            signal: AbortSignal.timeout(45000),
           });
           if (res.ok) {
             const j = await res.json().catch(() => ({}));
