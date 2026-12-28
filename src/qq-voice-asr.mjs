@@ -122,6 +122,10 @@ export async function transcribeQqVoiceRefs({
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xj-qq-voice-'));
   try {
     const texts = [];
+    let emotion = '';
+    let emotionLabel = '';
+    let event = '';
+    let eventLabel = '';
     for (const ref of recordRefs.slice(0, 2)) {
       const audioFile = await resolveAudioToFile(ref, tmpDir, { callOneBotHttp, fetchImpl });
       if (!audioFile || !fs.existsSync(audioFile)) continue;
@@ -140,6 +144,10 @@ export async function transcribeQqVoiceRefs({
           if (res.ok) {
             const j = await res.json().catch(() => ({}));
             transcribed = String(j?.text || '').replace(/\s+/g, ' ').trim();
+            if (!emotion && j?.emotion) emotion = String(j.emotion);
+            if (!emotionLabel && j?.emotionLabel) emotionLabel = String(j.emotionLabel);
+            if (!event && j?.event) event = String(j.event);
+            if (!eventLabel && j?.eventLabel) eventLabel = String(j.eventLabel);
           }
         } catch {}
       }
@@ -154,8 +162,9 @@ export async function transcribeQqVoiceRefs({
     }
     const merged = texts.join(' ').trim();
     if (merged) {
-      traceHub?.record?.({ correlationId, channel: 'qq', stage: 'info', summary: `QQ 语音识别成功（${merged.length}字）：${merged.slice(0, 48)}` });
-      return { ok: true, text: merged };
+      const toneTag = [emotionLabel && emotion !== 'NEUTRAL' ? `情绪:${emotionLabel}` : '', eventLabel ? `事件:${eventLabel}` : ''].filter(Boolean).join(' · ');
+      traceHub?.record?.({ correlationId, channel: 'qq', stage: 'info', summary: `QQ 语音识别成功（${merged.length}字${toneTag ? ` · ${toneTag}` : ''}）：${merged.slice(0, 48)}` });
+      return { ok: true, text: merged, emotion, emotionLabel, event, eventLabel };
     }
     return { ok: false, text: '', error: '本机语音模型未能转写出有效文字（请确认 8096 ASR 服务或 ffmpeg 可用）' };
   } catch (err) {

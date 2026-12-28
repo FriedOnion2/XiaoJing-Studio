@@ -356,7 +356,11 @@ export function createQqOneBotService({
         });
         if (asrRes.ok && asrRes.text) {
           plainText = plainText ? `${plainText}\n${asrRes.text}` : asrRes.text;
-          voiceContext = `【对方刚发来一条 QQ 语音消息，已由本机语音识别模型转写为文字】：${asrRes.text}`;
+          const vocalHints = [
+            asrRes.emotionLabel && asrRes.emotion !== 'NEUTRAL' ? `声音情绪：${asrRes.emotionLabel}` : '',
+            asrRes.eventLabel ? `声学事件：${asrRes.eventLabel}` : '',
+          ].filter(Boolean).join(' · ');
+          voiceContext = `【对方刚发来一条 QQ 语音消息${vocalHints ? `（${vocalHints}）` : ''}，已由本机语音识别模型转写为文字】：${asrRes.text}`;
         } else if (!plainText && !hasAnyImage) {
           plainText = '[发来一条语音消息，但本机语音识别暂时没听清]';
           voiceContext = `【对方刚发来一条 QQ 语音消息，但本机语音识别失败（${asrRes.error || '未知原因'}），请自然简短提示对方语音没听清】`;
