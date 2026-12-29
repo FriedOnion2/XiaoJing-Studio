@@ -46,7 +46,7 @@ function parseCalls(text, limit) {
 }
 
 export function createAgentToolbox({
-  stickerStore, visionEngine,
+  stickerStore, visionEngine, creativeStudio = null,
   desk, selfSkills, egoExplorer, webExplorer, biliExplorer, memory, reminders, mcpClient,
   personaAutonomy, configStore, traceHub, scheduleWake, onGoalsChange,
 } = {}) {
@@ -78,6 +78,11 @@ export function createAgentToolbox({
       prompt: String(a.question || '请检查这幅作品的布局、色彩、文字可读性和可改进之处。') });
   });
   register('sticker_save', 'path,name,tags?,emotions?,keywords?', a => stickerStore.saveDeskSticker(desk, a));
+  if (creativeStudio) {
+    register('blender_run', 'scriptPath(书桌内.py),timeoutMs?', a => creativeStudio.runBlender(a));
+    register('godot_run', 'projectDir(书桌内目录),scriptPath?,checkOnly?,timeoutMs?', a => creativeStudio.runGodot(a));
+    register('zotero_manage', 'action:status|list|search|add|export_bib,query?,item?({title,authors?,year?,url?,arxivId?,doi?,tags?,summary?,notes?}),limit?', a => creativeStudio.manageZotero(a));
+  }
   register('project_manage', 'action:list|create|update,title?,goal?,id?,progressNote?,artifacts?,nextStep?,status?', a => {
     if (a.action === 'list') return desk.listProjects();
     if (a.action === 'create') return desk.createProject(a);

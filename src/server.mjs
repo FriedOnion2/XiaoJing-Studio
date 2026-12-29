@@ -31,6 +31,7 @@ import { createEgoExplorer } from './ego-explorer.mjs';
 import { createInterestLoop } from './interest-loop.mjs';
 import { createSelfSkillsStore } from './self-skills.mjs';
 import { createXiaojingDesk } from './xiaojing-desk.mjs';
+import { createCreativeStudio } from './creative-studio.mjs';
 import { createSelfEvolutionEngine } from './self-evolution.mjs';
 import { createHumanVerifyService } from './human-verify.mjs';
 import { createVisionEngine } from './vision.mjs';
@@ -223,8 +224,9 @@ export function createXiaoJingApp({
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
+  const creativeStudio = createCreativeStudio({ desk: xiaojingDesk, fetchImpl, traceHub });
   const agentToolbox = createAgentToolbox({
-    desk: xiaojingDesk, visionEngine, stickerStore, selfSkills, webExplorer, egoExplorer, biliExplorer, memory: memoryEngine,
+    desk: xiaojingDesk, creativeStudio, visionEngine, stickerStore, selfSkills, webExplorer, egoExplorer, biliExplorer, memory: memoryEngine,
     reminders: { addReminder: args => reminderService.addReminder(args) },
     onGoalsChange: () => autonomousLoop.refreshSchedule(),
     scheduleWake: args => autonomousLoop.scheduleWake(args),

@@ -792,9 +792,9 @@ export function createAutonomousLoop({
       const context = [
         '【自主生活时间（非汇报打卡，请勿回复“无须打扰”）】',
         '这是完全属于你自己的自由时间！你可以用 [[TOOL:{"name":"工具名","args":{...}}]] 连续调用多步工具真正去创造和探索，比如：',
-        '- 在书桌用 Python(已装 Pillow/matplotlib) 画一张小插画/表情包 PNG，再用 desk_inspect_image 自己看看效果，满意可 sticker_save 或带 imagePath 发给老爹；',
-        '- 在书桌写一个有趣的小网页/互动玩具/随笔/研究笔记，并用 project_manage 或 goal_manage 立一个自己想持续折腾的长期项目；',
-        '- 用 web_search / browser_explore / bili_explore 去逛逛你真正好奇的领域，整理成书桌笔记；',
+        '- 在书桌用 Python(已装 Pillow/matplotlib) 画一张小插画/表情包 PNG，或用 blender_run 写 bpy 脚本做 3D 建模与渲染，再用 desk_inspect_image 自己看看效果，满意可 sticker_save 或带 imagePath 发给老爹；',
+        '- 在书桌用 godot_run 折腾 2D/3D 独立小游戏，或写一个有趣的小网页/互动玩具/随笔，并用 project_manage / goal_manage 立长期项目；',
+        '- 用 web_search / browser_explore / bili_explore 逛好奇领域，并用 zotero_manage 整理搜到的论文、写阅读笔记并导出 BibTeX；',
         '- 用 space_update 布置你的个人主页（简介、当下签名、自选深海主题色、写一篇博客随笔、置顶你的得意作品）。',
         '除非精力极低，否则请至少真正动手调用工具做点有意思的事，把成果留在书桌、个人空间或记忆里；最后一段纯文本回复只作为你的内心记录。',
         '当前心情与驱力：' + JSON.stringify({ mood: state.mood, energy: state.energy, drives: state.drives, focus: autonomyDecision?.focus }),
