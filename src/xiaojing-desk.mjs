@@ -267,6 +267,7 @@ export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nod
         if (Buffer.isBuffer(content)) writeBinaryFile(rel, content);
         else writeFile(rel, content);
       }
+      result.writtenFiles = entries.map(([rel]) => rel);
       traceHub?.record({ channel: 'system', stage: 'info', summary: '书桌脚本' + (result.ok ? '完成' : '失败'),
         meta: { lang, durationMs: result.durationMs, timedOut: result.timedOut } });
       return result;

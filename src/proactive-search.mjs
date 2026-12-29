@@ -515,7 +515,7 @@ export async function runChatWithProactiveSearch({
   lookupImpl = undefined,
   onDelta = null,
   onProactiveSearch = null,
-  onProgressText = null,
+  onProgressText = null, signal,
 }) {
   const isGroupCtx = personaChannel === 'qq_group' || channel === 'qq_group';
   const privateAgent = channel === 'direct' || (channel === 'qq' && personaChannel === 'qq_private');
@@ -536,7 +536,7 @@ export async function runChatWithProactiveSearch({
     const result = await agentToolbox.runToolLoop({
       messages, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
       systemPrompt: promptPack.prompt,
-      onProgressText,
+      onProgressText, signal,
       llmChat: opts => {
         const useWorkRole = isExplicitWork || toolCallRound > 0;
         toolCallRound += 1;

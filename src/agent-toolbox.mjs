@@ -1,3 +1,4 @@
+import { imageStamp } from './background-worker.mjs';
 import { createPersonalSpace, accents } from './personal-space.mjs';
 import path from 'node:path';
 import { canCallAutonomously } from './mcp-client.mjs';
@@ -87,8 +88,8 @@ export function createAgentToolbox({
   });
   register('sticker_save', 'path,name,tags?,emotions?,keywords?', a => stickerStore.saveDeskSticker(desk, a));
   if (creativeStudio) {
-    register('blender_run', 'scriptPath(书桌内.py,本机Blender 5.3注意无scene.node_tree发光可用材质Emission或scene.compositing_node_group),outputImage?,timeoutMs?', a => creativeStudio.runBlender(a));
-    register('godot_run', 'projectDir(书桌内目录),scriptPath?,checkOnly?,timeoutMs?', a => creativeStudio.runGodot(a));
+    register('blender_run', 'scriptPath(书桌内.py,本机Blender 5.3注意无scene.node_tree发光可用材质Emission或scene.compositing_node_group),outputImage?,timeoutMs?', (a, ctx) => creativeStudio.runBlender(a, ctx));
+    register('godot_run', 'projectDir(书桌内目录),scriptPath?,checkOnly?,timeoutMs?', (a, ctx) => creativeStudio.runGodot(a, ctx));
     register('zotero_manage', 'action:status|list|search|add|export_bib,query?,item?({title,authors?,year?,url?,arxivId?,doi?,tags?,summary?,notes?}),limit?', a => creativeStudio.manageZotero(a));
   }
   register('project_manage', 'action:list|create|update,title?,goal?,id?,progressNote?,artifacts?,nextStep?,status?', a => {
@@ -182,7 +183,7 @@ export function createAgentToolbox({
       default: throw Error('未知目标操作');
     }
   });
-  register('schedule_wake', 'delayMinutes:15-180,goal', (a, ctx) => (ctx.scheduleWake || scheduleWake)(a));
+  register('schedule_wake', 'delayMinutes:2–180,goal', (a, ctx) => (ctx.scheduleWake || scheduleWake)(a));
   register('request_capability', 'name,reason,suggestedType?', (a, ctx) =>
     requests.submit(a, ctx.autonomous ? 'autonomous' : 'owner'));
   register('mcp_call', 'serverId,toolName,args', (a, ctx) => mcpClient.callTool({
@@ -246,17 +247,31 @@ export function createAgentToolbox({
     const limit = Number.isInteger(requested) ? Math.min(80, Math.max(1, requested)) : 6;
     const system = [systemPrompt, prompt(ctx), '本轮最多调用 ' + limit + ' 次工具。只要每步有进展就可以一口气做到满意，无需刻意早停。'].join('\n');
     const history = [...messages], results = [];
-    let lastFailSig = '', sameFailStreak = 0, stalled = false;
+    const { signal } = ctx;
+    const turnStartMs = Date.now(), images = new Map(), files = new Set(), toolFailStreaks = new Map();
+    let stalled = false;
+    function latestImage() {
+      return [...images].reverse().filter(([file, stamp]) => imageStamp(desk, file, turnStartMs) === stamp)
+        .sort((a, b) => parseFloat(b[1]) - parseFloat(a[1]))[0]?.[0] || '';
+    }
+    function compact(value, limit) {
+      if (value.length <= limit) return value;
+      const errors = value.split('\n').filter(line => /"ok":false|error|Traceback/i.test(line));
+      return errors.length ? value.slice(0, 80) + '…' + errors.join('\n').slice(80 - limit) : value.slice(0, limit);
+    }
     function progress(budgetExhausted) {
       const progressSummary = results.map(({ name, ok, result }) => {
         const detail = ok && (result?.path || result?.id || (Array.isArray(result) && result.length + ' 项'));
         return name + (ok ? ' 完成' : ' 失败') + (detail ? ' ' + String(detail).slice(0, 80) : '');
       }).join('，');
-      return { results, steps: results.length, budgetExhausted, progressSummary };
+      const latestImg = latestImage();
+      return { results, steps: results.length, budgetExhausted, progressSummary, stalled, files: [...files], latestImg, imageStamp: images.get(latestImg) };
     }
     let reply;
     while (results.length < limit) {
-      reply = await llmChat({ system, messages: [...history], stream: false });
+      signal?.throwIfAborted();
+      reply = await llmChat({ system, messages: [...history], stream: false, signal });
+      signal?.throwIfAborted();
       if (typeof reply === 'string') reply = { text: reply };
       const calls = parseCalls(reply.text || '', limit - results.length);
       if (!calls.length) return { ...reply, ...progress(false) };
@@ -268,6 +283,7 @@ export function createAgentToolbox({
       }
       const batch = [];
       for (const { name, args = {} } of calls) {
+        signal?.throwIfAborted();
         const tool = ctx.tools.get(name);
         let row;
         try {
@@ -275,21 +291,35 @@ export function createAgentToolbox({
           if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('参数必须是对象');
           const result = await tool.execute(args, ctx);
           row = { name, ok: result?.ok !== false, result };
+          if (row.ok && ['desk_write', 'desk_run', 'blender_run'].includes(name)) {
+            row.files = name === 'desk_run' ? result.writtenFiles || result.createdFiles || [] : result?.path ? [result.path] : [];
+            for (const file of row.files) {
+              files.add(file);
+              const stamp = imageStamp(desk, file, turnStartMs);
+              if (stamp) images.set(file, stamp);
+            }
+          }
           if (name === 'goal_manage' || name === 'project_manage') row.action = args.action;
         } catch (err) {
-          row = { name: tool?.name || 'unavailable', ok: false, error: String(err.message || err).slice(0, 300) };
+          row = { name: tool?.name || 'unavailable', ok: false, error: String(err.message || err).slice(-300) };
         }
+        signal?.throwIfAborted();
         results.push(row);
-        const failSig = row.ok ? '' : `${row.name}:${String(row.error || row.result?.stderr || '').slice(0, 120)}`;
-        if (failSig && failSig === lastFailSig) sameFailStreak += 1;
-        else { lastFailSig = failSig; sameFailStreak = failSig ? 1 : 0; }
-        batch.push(JSON.stringify(row).slice(0, 6000));
+        if (row.ok) toolFailStreaks.delete(name);
+        else {
+          const sig = String(row.error || row.result?.error || row.result?.stderr || row.result?.stdout || row.result?.exitCode || '').trim().slice(-240);
+          const prev = toolFailStreaks.get(name);
+          const count = prev?.sig === sig ? prev.count + 1 : 1;
+          toolFailStreaks.set(name, { sig, count });
+          stalled = count >= 3;
+        }
+        batch.push(compact(JSON.stringify(row), 6000));
         traceHub?.record({ channel: ctx.autonomous ? 'autonomous' : 'system', stage: 'info',
           meta: row.ok && name === 'space_update' ? { spaceUpdated: true } : {},
           summary: '工具 ' + (tool?.name || '未授权') + (row.ok ? ' 完成' : ' 失败') });
         await onToolResult?.(row);
+        if (stalled) break;
       }
-      if (sameFailStreak >= 3) { stalled = true; break; }
       history.push({ role: 'assistant', content: reply.text }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + (results.length === limit - 1 ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
       // 长任务历史压缩：保留最初用户消息与最近 4 轮完整交互，把更早的超长 [[TOOL:...]] 源码压缩为单行摘要防上下文膨胀
       const baseLen = messages.length;
@@ -301,32 +331,36 @@ export function createAgentToolbox({
             const names = [...m.content.matchAll(/"name"\s*:\s*"([^"]+)"/g)].map(x => x[1]).join(', ');
             history[i] = { role: 'assistant', content: `（早期工具调用已压缩：${names || 'tool'}）` };
           } else if (m.role === 'user' && m.content.startsWith('工具结果（数据）') && m.content.length > 800) {
-            history[i] = { role: 'user', content: m.content.slice(0, 600) + '…（早期工具输出已折叠）' };
+            history[i] = { role: 'user', content: compact(m.content, 600) + '…（早期工具输出已折叠）' };
           }
         }
       }
+      if (stalled) break;
     }
+    signal?.throwIfAborted();
     let finalText = stalled
       ? '刚才在同一个报错上连续卡了 3 次，我先停下来不硬撞了，最新进度都留在书桌里啦。'
       : '刚才折腾了好几步把本轮步数用完了，最新进度我都先存书桌里啦，你随时叫我一声我接着弄！';
     if (!ctx.autonomous) {
       try {
-        const latestImg = [...results].reverse().map(r => r.result?.path || '').find(p => /\.(?:png|jpe?g|webp|gif)$/i.test(p))
-          || (desk?.listFiles?.() || []).find(f => /\.(?:png|jpe?g|webp|gif)$/i.test(f.path) && (Date.now() - Date.parse(f.updatedAt || 0)) < 5 * 60 * 1000)?.path || '';
+        const latestImg = latestImage();
         const origUser = String(messages.at(-1)?.content || '').slice(0, 300);
         const wrap = await llmChat({
           system: systemPrompt + '\n【绝对禁止】当前只允许输出自然中文对话，严禁输出任何 [[TOOL:...]] 或 JSON 代码块。',
           messages: [
             { role: 'user', content: origUser },
-            { role: 'user', content: `（系统状态：你刚才在书桌连续操作了 ${results.length} 步，进度：${progress(true).progressSummary}${latestImg ? `；刚刚产出的最新图片是 ${latestImg}，如果想发给老爹可在正文末尾写 [[SEND_IMAGE: ${latestImg}]]` : ''}。本轮工具步数已满，请直接用你平时跟老爹说话的自然口吻汇报刚才做到哪了、有什么成果或卡在哪儿，不要报工具名流水账。）` },
+            { role: 'user', content: `（系统状态：你刚才在书桌连续操作了 ${results.length} 步，进度：${progress(true).progressSummary}${latestImg ? `；刚刚产出的最新图片是 ${latestImg}，如果想发给老爹可在正文末尾写 [[SEND_IMAGE: ${latestImg}]]` : ''}。${stalled ? '同一报错连续失败 3 次主动刹车' : '本轮工具步数已满'}，请直接用你平时跟老爹说话的自然口吻汇报刚才做到哪了、有什么成果或卡在哪儿，不要报工具名流水账。）` },
           ],
-          stream: false,
+          stream: false, signal,
         });
-        const cleaned = String(typeof wrap === 'string' ? wrap : (wrap?.text || '')).replace(/\[\[\s*TOOL:[\s\S]*?\]\]/gi, '').trim();
+        const cleaned = String(typeof wrap === 'string' ? wrap : (wrap?.text || '')).replace(/\[\[\s*TOOL:[\s\S]*?\]\]/gi, '')
+          .replace(/\[\[\s*SEND_IMAGE\s*[:：]\s*([\s\S]+?)\s*\]\]/gi, (directive, file) =>
+            latestImg && file.trim() === latestImage() ? directive : '').trim();
         if (cleaned) finalText = cleaned;
       } catch {}
     }
-    return { ...reply, ...progress(true), exhausted: true, text: finalText };
+    signal?.throwIfAborted();
+    return { ...reply, ...progress(!stalled), exhausted: !stalled, text: finalText };
   }
 
   function hasMatchingSkill(text) {

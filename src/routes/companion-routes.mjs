@@ -7,7 +7,7 @@ import { AUTONOMY_PRESETS, resolveEffectiveAutonomy } from '../config.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
-  configStore, autonomousLoop, xiaojingDesk,
+  configStore, autonomousLoop, xiaojingDesk, backgroundWorker,
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
   const space = createPersonalSpace({ dataDir: configStore.dataDir, desk: xiaojingDesk });
@@ -18,6 +18,12 @@ export function createCompanionRoutes({
     sendJson(res, 200, { ok: true, level: effective.autonomyLevel, effective });
   }
   return [
+    ['GET /api/tasks', async (_req, res) => sendJson(res, 200, { ok: true, tasks: backgroundWorker.listTasks() })],
+    ['POST /api/tasks/cancel', async (req, res) => {
+      const { id, taskId, convKey } = await readJsonBody(req);
+      const result = backgroundWorker.cancelTask(taskId || id || convKey);
+      sendJson(res, result.ok ? 200 : 404, result);
+    }],
     ['GET /api/space', async (_req, res) => sendJson(res, 200, { ok: true, space: space.read() })],
     ['POST /api/space', async (req, res) => {
       const patch = await readJsonBody(req);

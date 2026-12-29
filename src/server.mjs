@@ -32,6 +32,7 @@ import { createInterestLoop } from './interest-loop.mjs';
 import { createSelfSkillsStore } from './self-skills.mjs';
 import { createXiaojingDesk } from './xiaojing-desk.mjs';
 import { createCreativeStudio } from './creative-studio.mjs';
+import { createHeavyScheduler, createBackgroundTaskManager } from './background-worker.mjs';
 import { createSelfEvolutionEngine } from './self-evolution.mjs';
 import { createHumanVerifyService } from './human-verify.mjs';
 import { createVisionEngine } from './vision.mjs';
@@ -224,7 +225,7 @@ export function createXiaoJingApp({
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
-  const creativeStudio = createCreativeStudio({ desk: xiaojingDesk, fetchImpl, traceHub });
+  const creativeStudio = createCreativeStudio({ heavyScheduler: createHeavyScheduler(), desk: xiaojingDesk, fetchImpl, traceHub });
   const agentToolbox = createAgentToolbox({
     desk: xiaojingDesk, creativeStudio, visionEngine, stickerStore, selfSkills, webExplorer, egoExplorer, biliExplorer, memory: memoryEngine,
     reminders: { addReminder: args => reminderService.addReminder(args) },
@@ -232,8 +233,12 @@ export function createXiaoJingApp({
     scheduleWake: args => autonomousLoop.scheduleWake(args),
     mcpClient, personaAutonomy, configStore, traceHub,
   });
+  const backgroundWorker = createBackgroundTaskManager({
+    agentToolbox, llmEngine, personaEngine, memoryLifecycle, desk: xiaojingDesk, traceHub, configStore,
+    qqService: { sendOwnerMessage: (...args) => qqService.sendOwnerMessage(...args) },
+  });
   const qqService = createQqOneBotService({
-    agentToolbox,
+    agentToolbox, backgroundWorker,
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
     groupAmbient, stickerStore, personaAutonomy, ttsClient, systemAudio, getReminderService: () => reminderService,
@@ -298,7 +303,7 @@ export function createXiaoJingApp({
     ...createEvolutionRoutes({
       selfSkills, selfEvolution,
     }),
-    ...createCompanionRoutes({ configStore, autonomousLoop,
+    ...createCompanionRoutes({ configStore, autonomousLoop, backgroundWorker,
       xiaojingDesk,
       stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, duplexVoice, agentWatcher, personaAutonomy, traceHub,
     }),
@@ -485,6 +490,7 @@ export function createXiaoJingApp({
   }
 
   function close() {
+    for (const task of backgroundWorker.listTasks()) if (task.status === 'running') backgroundWorker.cancelTask(task.id);
     qqService.stop();
     autonomousLoop.stop();
     agentWatcher.stop();
@@ -505,7 +511,7 @@ export function createXiaoJingApp({
     traceHub,
     personaEngine,
     memoryEngine,
-    memoryLifecycle,
+    memoryLifecycle, backgroundWorker,
     memoryVault,
     budgetLedger,
     llmEngine,

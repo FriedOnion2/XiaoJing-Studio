@@ -1,4 +1,6 @@
 import { gradeOcean } from './ocean-grader.mjs';
+import { createBackgroundTaskManager } from '../../src/background-worker.mjs';
+import { gradeWorker } from './worker-grader.mjs';
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { createXiaoJingApp } from '../../src/server.mjs';
@@ -78,6 +80,8 @@ export async function grade(s) {
   }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'companion-eval-'));
   try {
+    if (['worker-qq', 'worker-history'].includes(s.kind)) return await gradeQq(s, dir);
+    if (s.kind.startsWith('worker-')) return await gradeWorker(s.kind, dir);
     if (s.targetPhase === 'v1.6') return await gradeOcean(s, dir);
     if (s.targetPhase === 'v1.5-c') return await gradeAutonomy(s, dir);
     if (s.targetPhase === 'v1.5-b') return await gradeAgent(s, dir);
@@ -350,6 +354,7 @@ async function gradePhase2(s, dataDir) {
 
 async function gradeQq(s, dataDir) {
   const configStore = { dataDir, getSecret: () => '', load: () => ({
+    autonomyLevel: s.kind.startsWith('worker-') ? 'free' : undefined,
     qq: { ownerQQ: '10001', allowedPrivates: ['20002'], allowedGroups: ['30003'], protectedNames: ['隐藏姓名'] },
     explore: { enabled: false },
     tts: { enabled: true, mode: 'voxd', timeoutMs: 30 },
@@ -370,7 +375,23 @@ async function gradeQq(s, dataDir) {
   const first = Promise.withResolvers();
   const interrupt = ['interrupt', 'pushInterrupt'].includes(s.kind);
   let attempts = 0;
+  let running;
+  const agentToolbox = s.kind.startsWith('worker-') ? {
+    isFreeMode: () => true,
+    async runToolLoop(opts) {
+      if (opts.signal) {
+        assert.equal(opts.maxSteps, 48);
+        running = opts.signal;
+        await new Promise(resolve => running.addEventListener('abort', resolve, { once: true }));
+      } else await opts.onProgressText('我先去看看。');
+      return { text: '我看完了。' };
+    },
+  } : undefined;
+  const backgroundWorker = createBackgroundTaskManager({ agentToolbox, qqService: {
+    sendOwnerMessage: (...args) => service.sendOwnerMessage(...args),
+  } });
   const service = createQqOneBotService({
+    agentToolbox, backgroundWorker,
     now: s.kind === '语音发送' ? () => Date.parse('2026-12-28T04:00Z') : undefined,
     ttsClient: { synthesize: async () => {
       if (s.failure === 'timeout') return new Promise(() => {});
@@ -416,9 +437,34 @@ async function gradeQq(s, dataDir) {
     message: [...(group ? [{ type: 'at', data: { qq: '99999' } }] : []),
       ...(Array.isArray(text) ? text : [{ type: 'text', data: { text } }])],
   });
+  async function boundedSend(id, text) {
+    let timer;
+    try {
+      await Promise.race([send(id, text), new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error('私聊处理超时 ' + text + JSON.stringify({ wire, traces: traces.slice(-2) }))), 2000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   const previous = () => calls.at(-1).messages.at(-2);
   const reply = id => ({ type: 'reply', data: { id } });
   switch (s.kind) {
+    case 'worker-history':
+      await boundedSend(1, '帮我看看书桌');
+      assert.deepEqual(wire, ['我先去看看。', '我看完了。']);
+      return assert.deepEqual(history(), ['帮我看看书桌', ...wire]);
+    case 'worker-qq':
+      await boundedSend(1, '请用 Blender 建模');
+      await setImmediate();
+      assert.equal(running?.aborted, false);
+      assert.deepEqual(history(), ['请用 Blender 建模', wire[0]]);
+      await boundedSend(2, '进度怎么样了');
+      assert.equal(wire.length, 2);
+      assert.match(calls.at(-1).system, /后台任务正在进行/);
+      assert.equal(running.aborted, false);
+      await boundedSend(3, '停一下');
+      assert.equal(running.aborted, true);
+      assert.equal(backgroundWorker.listTasks()[0].status, 'cancelled');
+      return assert.equal(wire.length, 3);
     case '共同成长': {
       await send(1, s.text);
       const store = createRelationshipHistory({ dataDir });

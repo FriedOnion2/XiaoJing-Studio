@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { createHeavyScheduler } from './background-worker.mjs';
 import { randomUUID } from 'node:crypto';
 import { scanCodeSafety } from './evolution-guard.mjs';
 
@@ -62,21 +63,24 @@ function findExe(names, extraGlobs = []) {
   return '';
 }
 
-function runHeadless(bin, args, { cwd, timeoutMs = 45000 }) {
-  return new Promise((resolve) => {
+function runHeadless(bin, args, { cwd, timeoutMs, signal }) {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
     const start = Date.now();
     let stdout = '', stderr = '', timedOut = false;
     const child = spawn(bin, args, { cwd, env: safeEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, Math.max(2000, Math.min(timeoutMs, 90000)));
-    child.stdout.setEncoding('utf8').on('data', (s) => { stdout = (stdout + s).slice(0, OUT_LIMIT); });
-    child.stderr.setEncoding('utf8').on('data', (s) => { stderr = (stderr + s).slice(0, OUT_LIMIT); });
-    child.on('error', (err) => {
+    const kill = () => child.kill('SIGKILL');
+    signal?.addEventListener('abort', kill, { once: true });
+    const timer = setTimeout(() => { timedOut = true; kill(); }, Math.max(2000, timeoutMs));
+    child.stdout.setEncoding('utf8').on('data', s => { stdout = (stdout + s).slice(-OUT_LIMIT); });
+    child.stderr.setEncoding('utf8').on('data', s => { stderr = (stderr + s).slice(-OUT_LIMIT); });
+    let failed = false;
+    child.on('error', err => { failed = true; stderr = err.message; });
+    child.once('close', code => {
       clearTimeout(timer);
-      resolve({ ok: false, exitCode: -1, stdout, stderr: String(err?.message || err), durationMs: Date.now() - start, timedOut });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ ok: !timedOut && code === 0, exitCode: code ?? -1, stdout, stderr, durationMs: Date.now() - start, timedOut });
+      signal?.removeEventListener('abort', kill);
+      if (signal?.aborted) return reject(signal.reason);
+      resolve({ ok: !failed && !timedOut && code === 0, exitCode: code ?? -1, stdout, stderr, durationMs: Date.now() - start, timedOut });
     });
   });
 }
@@ -97,7 +101,7 @@ function toBibTeX(items) {
   }).join('\n\n') + '\n';
 }
 
-export function createCreativeStudio({ desk, fetchImpl = globalThis.fetch, traceHub = null } = {}) {
+export function createCreativeStudio({ desk, heavyScheduler = createHeavyScheduler(), fetchImpl = globalThis.fetch, traceHub = null } = {}) {
   function status() {
     return {
       blender: findExe(['blender.exe']),
@@ -106,7 +110,7 @@ export function createCreativeStudio({ desk, fetchImpl = globalThis.fetch, trace
     };
   }
 
-  async function runBlender({ scriptPath, outputImage = '', timeoutMs = 60000 } = {}) {
+  async function runBlender({ scriptPath, outputImage = '', timeoutMs = 60000, signal } = {}) {
     const bin = status().blender;
     if (!bin) throw Error('未检测到 Blender，请先安装 Blender');
     if (!scriptPath || !String(scriptPath).toLowerCase().endsWith('.py')) throw Error('需要书桌内的 .py Blender 脚本路径');
@@ -114,20 +118,29 @@ export function createCreativeStudio({ desk, fetchImpl = globalThis.fetch, trace
     const code = desk.readFile(String(scriptPath), { maxChars: 256 * 1024 });
     if (!scanCodeSafety(code, { isSkill: true }).ok || BLENDER_DENY.test(code)) throw Error('Blender 脚本安全扫描未通过');
     const args = ['--background', '--factory-startup', '--python-exit-code', '1'];
+    let absOut, before;
     if (outputImage) {
-      const absOut = desk.resolveSafePath(String(outputImage));
+      absOut = desk.resolveSafePath(String(outputImage));
+      before = fs.statSync(absOut, { throwIfNoEntry: false });
       fs.mkdirSync(path.dirname(absOut), { recursive: true });
       args.push('--render-output', absOut);
     }
     args.push('--python', abs);
     const res = await runHeadless(bin, args, {
-      cwd: desk.deskRoot, timeoutMs: Number(timeoutMs) || 60000,
+      cwd: desk.deskRoot, signal, timeoutMs: Math.min(Number(timeoutMs) || 60000, 180000),
     });
+    if (res.ok && absOut) {
+      const after = fs.statSync(desk.resolveSafePath(String(outputImage)), { throwIfNoEntry: false });
+      if (!after?.isFile() || !after.size || (before && before.ino === after.ino && before.mtimeMs === after.mtimeMs && before.size === after.size)) {
+        res.ok = false;
+        res.error = 'Blender 未生成新的非空目标图片';
+      } else res.path = outputImage;
+    }
     traceHub?.record({ channel: 'system', stage: 'info', summary: `Blender 执行${res.ok ? '成功' : '失败'} (${res.durationMs}ms)`, meta: { scriptPath } });
     return res;
   }
 
-  async function runGodot({ projectDir, scriptPath = '', checkOnly = true, timeoutMs = 30000 } = {}) {
+  async function runGodot({ projectDir, scriptPath = '', checkOnly = true, timeoutMs = 30000, signal } = {}) {
     const bin = status().godot;
     if (!bin) throw Error('未检测到 Godot，请先安装 Godot');
     if (!projectDir) throw Error('需要书桌内的 Godot 项目目录 projectDir');
@@ -141,7 +154,7 @@ export function createCreativeStudio({ desk, fetchImpl = globalThis.fetch, trace
     } else {
       args.push('--import', '--quit');
     }
-    const res = await runHeadless(bin, args, { cwd: absProj, timeoutMs: Number(timeoutMs) || 30000 });
+    const res = await runHeadless(bin, args, { cwd: absProj, signal, timeoutMs: Math.min(Number(timeoutMs) || 30000, 90000) });
     traceHub?.record({ channel: 'system', stage: 'info', summary: `Godot 校验${res.ok ? '成功' : '失败'} (${res.durationMs}ms)`, meta: { projectDir } });
     return res;
   }
@@ -150,7 +163,19 @@ export function createCreativeStudio({ desk, fetchImpl = globalThis.fetch, trace
     const libPath = 'papers/zotero-library.json';
     const bibPath = 'papers/zotero-library.bib';
     const readLib = () => {
-      try { return JSON.parse(desk.readFile(libPath, { maxChars: 512 * 1024 })); } catch { return []; }
+      let raw;
+      try { raw = desk.readFile(libPath, { maxChars: 512 * 1024 }); }
+      catch (error) {
+        if (error.code === 'ENOENT') return [];
+        throw Error('Zotero 论文库读取失败，已停止写入：' + error.message);
+      }
+      try {
+        const items = JSON.parse(raw);
+        if (!Array.isArray(items)) throw Error('根节点必须是数组');
+        return items;
+      } catch (error) {
+        throw Error('Zotero 论文库 JSON 损坏，已停止写入：' + error.message);
+      }
     };
     if (action === 'status') {
       let localApi = false;
@@ -187,5 +212,9 @@ export function createCreativeStudio({ desk, fetchImpl = globalThis.fetch, trace
     return { ok: true, total: matched.length, items: matched.slice(0, Math.max(1, Math.min(Number(limit) || 15, 50))) };
   }
 
-  return { status, runBlender, runGodot, manageZotero };
+  const scheduled = execute => (args = {}, context = {}) => {
+    const signal = context.signal ?? args.signal;
+    return heavyScheduler.run(() => execute({ ...args, signal }), { signal, autonomous: context.autonomous });
+  };
+  return { status, runBlender: scheduled(runBlender), runGodot: scheduled(runGodot), manageZotero };
 }

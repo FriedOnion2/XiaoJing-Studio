@@ -26,3 +26,9 @@
 {"id":"ocean-space-boundaries","kind":"ocean-space-boundaries","targetPhase":"v1.6"}
 {"id":"ocean-space-api","kind":"ocean-space-api","targetPhase":"v1.6"}
 {"id":"ocean-space-dom","kind":"ocean-space-dom","targetPhase":"v1.6"}
+{"id":"worker-library","kind":"worker-library","targetPhase":"v1.6"}
+{"id":"worker-stall","kind":"worker-stall","targetPhase":"v1.6"}
+{"id":"worker-image","kind":"worker-image","targetPhase":"v1.6"}
+{"id":"worker-qq","kind":"worker-qq","targetPhase":"v1.6"}
+{"id":"worker-lock","kind":"worker-lock","targetPhase":"v1.6"}
+{"id":"worker-history","kind":"worker-history","targetPhase":"v1.6"}

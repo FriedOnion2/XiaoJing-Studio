@@ -88,8 +88,14 @@ export function probeTcpPort(port, host = '127.0.0.1', timeoutMs = 800) {
   });
 }
 
+function wantsBackgroundWork(text) {
+  if (/怎么|如何|教程|原理|什么是|进度|好了没|不要|别做|不用|先别|聊聊|会用.*吗/.test(text)) return false;
+  return /(?:blender|godot)/i.test(text) && /做|建模|渲染|制作|生成|创建|开发|精修|画|搭建|写/.test(text)
+    || /(?:帮我|给我|请|开始|继续|^)(?:用.{0,12})?(?:渲染|建模|做个游戏|做一个游戏|多步精修)|(?:多步|反复|多轮|仔细).{0,12}(?:精修|创作|打磨)/.test(text);
+}
+
 export function createQqOneBotService({
-  agentToolbox,
+  agentToolbox, backgroundWorker = null,
   configStore,
   personaEngine,
   memoryEngine,
@@ -497,6 +503,29 @@ export function createQqOneBotService({
 
       // 2.2 按严格范围召回记忆（群聊绝不跨入私聊/owner记忆；若有同作用域引用文本则并入查询）
       const isOwnerPrivate = !isGroup && qq.ownerQQ && senderId === String(qq.ownerQQ);
+      const activeTask = isOwnerPrivate && backgroundWorker?.getActiveTask(convKey);
+      let openingRecorded = false;
+      async function sendOpening(text) {
+        if (eventEpoch !== sessionEpoch) return false;
+        const clean = normalizeHumanReply(text).trim();
+        if (!clean || clean.includes('[[') || guardOutboundReply(clean, { isPublicOrGroup: false }).length) return false;
+        await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: clean });
+        if (memoryLifecycle) memoryLifecycle.appendConversationTurn('qq:' + convKey, {
+          userContent: plainText, assistantContent: clean, keepRecent: 12, ownerChannel: 'qq_private',
+        });
+        else {
+          pushHistory(convKey, 'user', plainText);
+          pushHistory(convKey, 'assistant', clean);
+        }
+        openingRecorded = true;
+        return true;
+      }
+      if (activeTask && /^(?:小鲸[，, ]*)?(?:停一下|停止任务|取消任务|先别做了|先停一下|别做了|停掉任务)[吧啦啊。！! ]*$/.test(plainText.trim())) {
+        if (backgroundWorker.cancelTask(activeTask.id).ok) {
+          await sendOpening('好，老爹，我先停下来了。');
+          return;
+        }
+      }
       if (isOwnerPrivate && personaAutonomy?.markOwnerInbound) {
         personaAutonomy.markOwnerInbound({ text: plainText, channel: 'qq_private' });
       }
@@ -718,12 +747,32 @@ export function createQqOneBotService({
       });
       const relationship = isOwnerPrivate && configStore.dataDir ? createRelationshipHistory({ dataDir: configStore.dataDir }) : null;
       const relationshipBlock = relationship?.buildRelationshipPromptBlock({ ...gate.context, channel: 'qq_private', isOwnerPrivate });
-      const combinedMemoryBlock = [gate.text, relationshipBlock, skillCtx.text, stickerHint].filter(Boolean).join('\n\n');
+      const taskContext = activeTask
+        ? `后台任务正在进行（${activeTask.userText.slice(0, 80)}），已执行 ${activeTask.steps} 步，最近工具 ${activeTask.lastTool || '暂无'}${activeTask.lastTool ? activeTask.lastOk ? '成功' : '失败' : ''}。不要重复启动，按实际进展回答。` : '';
+      const combinedMemoryBlock = [gate.text, relationshipBlock, skillCtx.text, stickerHint, taskContext].filter(Boolean).join('\n\n');
 
       // Configured MCP servers may expose writes. Keep the legacy directive owner-only too.
       const allowThisMcp = Boolean(isOwnerPrivate);
       if (eventEpoch !== sessionEpoch) return;
       recalled.recordUsedHeat?.(gate.usedIds);
+      const messages = [...gate.filterHistory(history), { role: 'user', content: userLine }];
+      if (isOwnerPrivate && backgroundWorker && !activeTask && cfg.autonomyLevel === 'free' && wantsBackgroundWork(plainText)) {
+        const { prompt } = personaEngine.buildSystemPrompt({ channel: 'qq_private', useAgentTools: true,
+          memoryBlock: combinedMemoryBlock, extraContext: initialOnlineMerged?.text || '', queryText: plainText });
+        let opening = '';
+        try {
+          const reply = await llmEngine.chat({ channel: 'qq', role: 'chat', correlationId: corrId, stream: false, textOnly: true, signal: AbortSignal.timeout(4000),
+            system: personaEngine.buildSystemPrompt({ channel: 'qq_private', queryText: plainText }).prompt
+              + '\n只用一句不超过60字的自然开场话回应老爹，准备开始做，禁止工具和指令，不要声称已完成。',
+            messages: messages.slice(-1) });
+          opening = String(reply?.text || '').trim();
+        } catch { /* Use the fallback acknowledgement. */ }
+        if (!opening || opening.length > 60 || !await sendOpening(opening)) await sendOpening('好呀老爹，我这就开始弄。');
+        if (eventEpoch !== sessionEpoch) return;
+        backgroundWorker.submitTask({ convKey, userId: senderId, userText: plainText, messages,
+          systemPrompt: prompt + '\n开场话已发送，请直接动手，最后自然总结。', memoryGateContext: gate.context });
+        return;
+      }
       const { result } = await timing.measure('llmMs', () => runChatWithProactiveSearch({
         llmEngine,
         personaEngine,
@@ -741,7 +790,7 @@ export function createQqOneBotService({
         proactiveRole: cfg.thinking?.applyToProactiveSearch ? 'thinking' : '',
         allowMcp: allowThisMcp,
         ...(isOwnerPrivate ? {
-          agentToolbox,
+          agentToolbox: activeTask ? null : agentToolbox,
           memoryVault,
           allowArchive: true,
           allowBrowser: true,
@@ -757,18 +806,10 @@ export function createQqOneBotService({
         } : {}),
         memoryBlock: combinedMemoryBlock,
         initialOnline: initialOnlineMerged,
-        messages: [...gate.filterHistory(history), { role: 'user', content: userLine }],
+        messages,
         userText: plainText,
         stream: false,
-        onProgressText: isOwnerPrivate ? async (preface) => {
-          if (eventEpoch !== sessionEpoch) return;
-          const clean = sanitizeReplyForChannel(preface, { isGroup: false, ownerTitle: cfg.persona?.ownerTitle || '老爹' }).trim();
-          if (!clean) return;
-          const leaks = findOutboundLeaks(clean, cfg, { isGroup: false });
-          if (leaks.length) return;
-          await sendOneBotReply({ isGroup: false, groupId, userId: senderId, text: clean, cfg, fetchImpl });
-          traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'sent', summary: `已先行发送开场短句到 ${convKey}（${clean.length}字）` });
-        } : null,
+        onProgressText: isOwnerPrivate ? sendOpening : null,
         allowProactive: cfg.explore?.enabled !== false,
         maxRounds: cfg.explore?.maxProactiveRounds ?? 12,
         maxDirectivesPerRound: cfg.explore?.maxDirectivesPerRound ?? 4,
@@ -948,7 +989,7 @@ export function createQqOneBotService({
           const recordedReply = sent.join('\n') || `[发送了 ${sentImagesCount} 张图片]`;
           if (memoryLifecycle) {
             memoryLifecycle.appendConversationTurn(historyKey, {
-              userContent: userLine, assistantContent: recordedReply, keepRecent: 12,
+              userContent: openingRecorded ? undefined : userLine, assistantContent: recordedReply, keepRecent: 12,
               ...(isOwnerPrivate ? { ownerChannel: 'qq_private' } : {}),
             });
             memoryLifecycle.ingestChatTurn({
@@ -968,7 +1009,7 @@ export function createQqOneBotService({
               tags: isGroup ? [`member:${senderId}`, senderNick.slice(0, 20)] : [],
             });
           } else {
-            pushHistory(convKey, 'user', userLine);
+            if (!openingRecorded) pushHistory(convKey, 'user', userLine);
             pushHistory(convKey, 'assistant', recordedReply);
           }
 
@@ -1195,9 +1236,11 @@ export function createQqOneBotService({
     finally { clearTimeout(timer); }
   }
 
-  async function sendOwnerMessage(text, { imagePath, correlationId = '', preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
+  async function sendOwnerMessage(text, { imagePath, signal, expectedOwner, correlationId = '', preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
     const cfg = configStore.load();
     const target = String(cfg.qq?.ownerQQ || '').trim();
+    if (expectedOwner && String(expectedOwner) !== target) return { ok: false, reason: 'owner_changed' };
+    signal?.throwIfAborted();
     if (!/^\d{5,15}$/.test(target)) throw new Error('未配置有效的老爹 QQ 号');
     const clean = normalizeHumanReply(text);
     if (!clean) return { ok: false, reason: 'empty_after_normalize' };
@@ -1255,7 +1298,7 @@ export function createQqOneBotService({
         for (const { text: message, delayMs } of segments) {
           if (delayMs) await waitForBubble(delayMs, turn);
           if (sendEpoch !== sessionEpoch) return { ok: false, reason: 'bridge_stopped_during_send' };
-          if (turn.controller.signal.aborted) break;
+          if (signal?.aborted || turn.controller.signal.aborted) break;
           if (guardOutboundReply(message, { isPublicOrGroup: false }).length) {
             stats.blockedByGuard++;
             return { ok: false, reason: 'guard_blocked' };
@@ -1280,7 +1323,7 @@ export function createQqOneBotService({
         }
       }
       if (!sent.length) return { ok: false, reason: 'interrupted' };
-      return { ok: true, medium: 'text', segments: sent.length, chars: sent.join('\n').length,
+      return { ok: true, historyRecorded: Boolean(memoryLifecycle), medium: 'text', segments: sent.length, chars: sent.join('\n').length,
         ...(sent.length < segments.length ? { interrupted: true } : {}) };
     });
   }
