@@ -287,12 +287,18 @@ export function createAgentToolbox({
       }
       history.push({ role: 'assistant', content: reply.text }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + (results.length === limit - 1 ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
     }
-    let finalText = '已达到本轮工具上限。' + results.map(r => r.name + (r.ok ? ' 完成' : ' 失败')).join('，');
+    let finalText = '刚才折腾了好几步把本轮步数用完了，最新进度我都先存书桌里啦，你随时叫我一声我接着弄！';
     if (!ctx.autonomous) {
       try {
+        const latestImg = [...results].reverse().map(r => r.result?.path || '').find(p => /\.(?:png|jpe?g|webp|gif)$/i.test(p))
+          || (desk?.listFiles?.() || []).find(f => /\.(?:png|jpe?g|webp|gif)$/i.test(f.path) && (Date.now() - Date.parse(f.updatedAt || 0)) < 5 * 60 * 1000)?.path || '';
+        const origUser = String(messages.at(-1)?.content || '').slice(0, 300);
         const wrap = await llmChat({
-          system: systemPrompt,
-          messages: [...history, { role: 'user', content: '本轮工具调用次数已经用完，禁止再输出 [[TOOL:...]]。请直接用你平时跟老爹说话的自然口吻简短说说刚才折腾到哪一步、卡在什么报错或成果在哪，别报工具名流水账。' }],
+          system: systemPrompt + '\n【绝对禁止】当前只允许输出自然中文对话，严禁输出任何 [[TOOL:...]] 或 JSON 代码块。',
+          messages: [
+            { role: 'user', content: origUser },
+            { role: 'user', content: `（系统状态：你刚才在书桌连续操作了 ${results.length} 步，进度：${progress(true).progressSummary}${latestImg ? `；刚刚产出的最新图片是 ${latestImg}，如果想发给老爹可在正文末尾写 [[SEND_IMAGE: ${latestImg}]]` : ''}。本轮工具步数已满，请直接用你平时跟老爹说话的自然口吻汇报刚才做到哪了、有什么成果或卡在哪儿，不要报工具名流水账。）` },
+          ],
           stream: false,
         });
         const cleaned = String(typeof wrap === 'string' ? wrap : (wrap?.text || '')).replace(/\[\[\s*TOOL:[\s\S]*?\]\]/gi, '').trim();
