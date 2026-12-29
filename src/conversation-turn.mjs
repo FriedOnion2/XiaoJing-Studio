@@ -76,20 +76,25 @@ export function createPrivateTurns({ now = Date.now, debounceMs, schedule = setT
   return { receive, token, reset };
 }
 
-export function planNaturalBubbles(text, { bubbleDelayMs, maxChars = 450 } = {}) {
+export function planNaturalBubbles(text, { bubbleDelayMs, maxChars = 450, minSplitChars = 12, maxBubbles = 3, paragraphOnly = false } = {}) {
   const clean = String(text ?? '').trim();
   if (!clean) return [];
   const limit = Math.max(2, Math.min(450, Math.floor(Number(maxChars)) || 450));
+  const minChars = Math.max(12, Math.floor(Number(minSplitChars) || 12));
+  const maxParts = Math.max(1, Math.min(3, Math.floor(Number(maxBubbles) || 3)));
   const parts = [];
   let start = 0;
-  if (clean.length >= 12 && clean.length <= limit) {
-    for (const match of clean.matchAll(/\n+|(?<=[。！!？?…，,])(?=不过|但是|可是|其实|顺便|对了|然后)|(?<=[！!？?…])(?=[^！!？?…\s])/gu)) {
+  if (maxParts > 1 && clean.length >= minChars && clean.length <= limit) {
+    const splitter = paragraphOnly
+      ? /\n{2,}/gu
+      : /\n+|(?<=[。！!？?…，,])(?=不过|但是|可是|其实|顺便|对了|然后)|(?<=[！!？?…])(?=[^！!？?…\s])/gu;
+    for (const match of clean.matchAll(splitter)) {
       const part = clean.slice(start, match.index).trim();
       const next = match.index + match[0].length;
       if (part.length < 3 || clean.slice(next).trim().length < 4) continue;
       parts.push(part);
       start = next;
-      if (parts.length === 2) break;
+      if (parts.length === maxParts - 1) break;
     }
   }
   // Hard transport limit takes precedence over the three-bubble rhythm.

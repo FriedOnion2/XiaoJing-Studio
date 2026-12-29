@@ -932,7 +932,13 @@ export function createQqOneBotService({
       const segments = isGroup
         ? (replyText ? (qq.splitLongReplies !== false ? splitMessageBySentences(replyText, qq.maxSingleMessageChars || 450) : [replyText]) : [])
           .map(text => ({ text, delayMs: 0 }))
-        : planNaturalBubbles(replyText, { bubbleDelayMs, maxChars: qq.maxSingleMessageChars });
+        : planNaturalBubbles(replyText, {
+          bubbleDelayMs,
+          maxChars: qq.maxSingleMessageChars,
+          minSplitChars: qq.naturalBubbleMinChars,
+          maxBubbles: qq.naturalBubbleMaxCount,
+          paragraphOnly: Boolean(qq.naturalBubbleParagraphOnly),
+        });
       const turn = isGroup ? null : turns.token(convKey);
       const cancelled = () => eventEpoch !== sessionEpoch || turn?.controller.signal.aborted;
       const sent = [];
@@ -1271,7 +1277,13 @@ export function createQqOneBotService({
       }
     }
     const convKey = `private:${target}`;
-    const segments = planNaturalBubbles(clean, { bubbleDelayMs, maxChars: cfg.qq?.maxSingleMessageChars });
+    const segments = planNaturalBubbles(clean, {
+      bubbleDelayMs,
+      maxChars: cfg.qq?.maxSingleMessageChars,
+      minSplitChars: cfg.qq?.naturalBubbleMinChars,
+      maxBubbles: cfg.qq?.naturalBubbleMaxCount,
+      paragraphOnly: Boolean(cfg.qq?.naturalBubbleParagraphOnly),
+    });
     const sendEpoch = sessionEpoch;
     const turn = turns.token(convKey);
     return enqueue(convKey, async () => {
