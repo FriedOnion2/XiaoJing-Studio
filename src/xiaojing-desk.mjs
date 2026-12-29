@@ -9,15 +9,29 @@ const ledger = 'projects.json';
 const statuses = new Set(['active', 'paused', 'completed', 'abandoned']);
 const now = () => new Date().toISOString();
 
+const SKIP_DIRS = new Set(['$recycle.bin', 'system volume information', 'recovery', 'config.msi', 'node_modules', '.venv', '.git', '__pycache__']);
+const SECRET_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|id_rsa|credentials\.json|[^\\/]+\.(?:pem|key))$/i;
+
 function checkText(content) {
   if (typeof content !== 'string' || Buffer.byteLength(content) > LIMIT)
     throw Error('书桌仅支持不超过 512 KB 的文本文件');
   return content;
 }
 
-export function createXiaojingDesk({ dataDir, traceHub = null, nodeBin = process.execPath, pythonBin = 'python' }) {
-  const deskRoot = path.resolve(dataDir, 'xiaojing-desk');
-  fs.mkdirSync(deskRoot, { recursive: true });
+function isInside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nodeBin = process.execPath, pythonBin = 'python' }) {
+  const defaultDeskRoot = path.resolve(dataDir, 'xiaojing-desk');
+  const deskRoot = String(rootDir || '').trim() ? path.resolve(String(rootDir).trim()) : defaultDeskRoot;
+  const isCustomRoot = deskRoot.toLowerCase() !== defaultDeskRoot.toLowerCase();
+  const protectedDataDir = path.resolve(dataDir);
+  const protectedSrcDir = path.resolve(dataDir, '..', 'src');
+  if (!fs.existsSync(defaultDeskRoot)) fs.mkdirSync(defaultDeskRoot, { recursive: true });
+  if (!fs.existsSync(deskRoot)) fs.mkdirSync(deskRoot, { recursive: true });
+  const ledgerPath = path.join(defaultDeskRoot, ledger);
 
   function resolveSafePath(relPath) {
     if (typeof relPath !== 'string' || /^[\\/]/.test(relPath) || /[<>:"|?*\x00-\x1f]/.test(relPath))
@@ -39,27 +53,50 @@ export function createXiaojingDesk({ dataDir, traceHub = null, nodeBin = process
   }
   resolveSafePath('');
 
-  function artifact(rel) {
+  function artifact(rel, { write = false } = {}) {
     const file = resolveSafePath(rel);
     const first = path.relative(deskRoot, file).split(path.sep)[0];
-    if (!first || first.toLowerCase() === ledger || /~\d/.test(first))
+    if (!first || (!isCustomRoot && first.toLowerCase() === ledger) || /~\d/.test(first))
       throw Error('书桌根目录与项目账本受保护');
+    if (isCustomRoot) {
+      const lowerRel = path.relative(deskRoot, file).toLowerCase();
+      if (SKIP_DIRS.has(first.toLowerCase())) throw Error('系统或依赖目录受保护');
+      if (SECRET_RE.test(lowerRel) || (isInside(protectedDataDir, file) && /(?:^|[\\/])(?:config\.json|continuity\.sqlite(?:-wal|-shm)?)$/i.test(file)))
+        throw Error('敏感密钥或核心数据库受保护');
+      if (write && (isInside(protectedSrcDir, file) || (isInside(protectedDataDir, file) && !isInside(defaultDeskRoot, file))))
+        throw Error('自身核心代码与运行数据目录禁止覆盖写入');
+    }
     return file;
   }
 
-  function listFiles(subDir = '') {
+  function listFiles(subDir = '', { maxDepth = isCustomRoot && !subDir ? 2 : 16, maxEntries = isCustomRoot ? 120 : 4000 } = {}) {
     const files = [];
-    function visit(dir) {
-      for (const name of fs.readdirSync(dir)) {
-        if (dir === deskRoot && name.toLowerCase() === ledger) continue;
-        const rel = path.relative(deskRoot, path.join(dir, name)).split(path.sep).join('/');
-        const file = artifact(rel);
-        const stat = fs.statSync(file);
-        if (stat.isDirectory()) visit(file);
-        else files.push({ path: rel, size: stat.size, updatedAt: stat.mtime.toISOString() });
+    function visit(dir, depth) {
+      if (files.length >= maxEntries) return;
+      let names;
+      try { names = fs.readdirSync(dir); } catch { return; }
+      for (const name of names) {
+        if (files.length >= maxEntries) break;
+        if (!isCustomRoot && dir === deskRoot && name.toLowerCase() === ledger) continue;
+        if (isCustomRoot && SKIP_DIRS.has(name.toLowerCase())) continue;
+        const full = path.join(dir, name);
+        const rel = path.relative(deskRoot, full).split(path.sep).join('/');
+        let file, stat;
+        try {
+          file = artifact(rel);
+          stat = fs.statSync(file);
+        } catch (err) {
+          if (!isCustomRoot) throw err;
+          continue;
+        }
+        if (stat.isDirectory()) {
+          if (depth < maxDepth) visit(file, depth + 1);
+        } else {
+          files.push({ path: rel, size: stat.size, updatedAt: stat.mtime.toISOString() });
+        }
       }
     }
-    visit(subDir && subDir !== '.' ? artifact(subDir) : resolveSafePath(''));
+    visit(subDir && subDir !== '.' ? artifact(subDir) : resolveSafePath(''), 0);
     return files.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
@@ -71,29 +108,28 @@ export function createXiaojingDesk({ dataDir, traceHub = null, nodeBin = process
     return readText(artifact(rel)).slice(0, Math.max(0, maxChars));
   }
   function writeFile(rel, content) {
-    const file = artifact(rel);
+    const file = artifact(rel, { write: true });
     atomicWriteFile(file, checkText(content));
     return { path: rel, size: Buffer.byteLength(content) };
   }
   function appendFile(rel, content) {
-    const file = artifact(rel);
+    const file = artifact(rel, { write: true });
     return writeFile(rel, (fs.existsSync(file) ? readText(file) : '') + checkText(content));
   }
   function deleteFile(rel) {
-    fs.unlinkSync(artifact(rel));
+    fs.unlinkSync(artifact(rel, { write: true }));
     return { ok: true };
   }
   function mkdir(rel) {
-    fs.mkdirSync(artifact(rel), { recursive: true });
+    fs.mkdirSync(artifact(rel, { write: true }), { recursive: true });
     return { ok: true };
   }
 
   function listProjects() {
-    const file = resolveSafePath(ledger);
-    return fs.existsSync(file) ? JSON.parse(readText(file)) : [];
+    return fs.existsSync(ledgerPath) ? JSON.parse(readText(ledgerPath)) : [];
   }
   function saveProject(project, others) {
-    atomicWriteFile(resolveSafePath(ledger), checkText(JSON.stringify([project, ...others], null, 2)));
+    atomicWriteFile(ledgerPath, checkText(JSON.stringify([project, ...others], null, 2)));
     return project;
   }
   function getProject(id) {
@@ -133,16 +169,27 @@ export function createXiaojingDesk({ dataDir, traceHub = null, nodeBin = process
   }
 
   let busy = false;
-  async function runScript({ lang = 'node', code = '', entryFile = '', timeoutMs = 15000, input = {} }) {
+  async function runScript({ lang = 'node', code = '', entryFile = '', timeoutMs = 15000, input = {}, preloadDir = '' }) {
     if (busy) throw Error('书桌已有脚本运行中');
     if (entryFile) code = readFile(entryFile, { maxChars: LIMIT });
     checkDeskScript(lang, code);
     const files = Object.create(null);
     let total = 0;
-    for (const item of listFiles()) {
+    const snapItems = isCustomRoot
+      ? (preloadDir ? listFiles(preloadDir, { maxDepth: 2, maxEntries: 60 })
+        : (entryFile && path.dirname(entryFile) !== '.' ? listFiles(path.dirname(entryFile), { maxDepth: 1, maxEntries: 40 }) : []))
+      : listFiles();
+    for (const item of snapItems) {
+      if (item.size > LIMIT) continue;
       total += item.size;
-      if (total > 16 * 1024 * 1024) throw Error('脚本书桌快照超过 16 MB');
-      files[item.path] = readText(artifact(item.path));
+      if (total > (isCustomRoot ? 4 : 16) * 1024 * 1024) {
+        if (isCustomRoot) break;
+        throw Error('脚本书桌快照超过 16 MB');
+      }
+      try { files[item.path] = readText(artifact(item.path)); } catch { if (!isCustomRoot) throw Error('读取书桌文件失败'); }
+    }
+    if (isCustomRoot && entryFile && !Object.hasOwn(files, entryFile)) {
+      files[entryFile] = code;
     }
     busy = true;
     try {
@@ -153,7 +200,7 @@ export function createXiaojingDesk({ dataDir, traceHub = null, nodeBin = process
       const targets = new Set();
       for (const [rel, content] of entries) {
         checkText(content);
-        const target = artifact(rel);
+        const target = artifact(rel, { write: true });
         const canonical = process.platform === 'win32' ? target.toLowerCase() : target;
         for (const other of targets) {
           if (other === canonical || other.startsWith(canonical + path.sep) || canonical.startsWith(other + path.sep))
@@ -165,7 +212,7 @@ export function createXiaojingDesk({ dataDir, traceHub = null, nodeBin = process
           throw Error('书桌文件已变化，请重新运行');
       }
       for (const [rel, content] of entries) {
-        if (!fs.existsSync(artifact(rel))) result.createdFiles.push(rel);
+        if (!fs.existsSync(artifact(rel, { write: true }))) result.createdFiles.push(rel);
         writeFile(rel, content);
       }
       traceHub?.record({ channel: 'system', stage: 'info', summary: '书桌脚本' + (result.ok ? '完成' : '失败'),

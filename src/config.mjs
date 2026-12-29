@@ -429,6 +429,9 @@ export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found
       enableInBili: true,
       enableInBrowse: true,
     },
+    desk: {
+      rootDir: '',
+    },
     mcp: {
       servers: [],
     },

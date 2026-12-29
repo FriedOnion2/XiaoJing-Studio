@@ -162,7 +162,7 @@ export function createXiaoJingApp({
     ...(spawnImpl ? { spawnImpl } : {}),
   });
   const biliExplorer = createBiliExplorer(traceHub, { fetchImpl, dataDir, videoWatcher });
-  const xiaojingDesk = createXiaojingDesk({ dataDir, traceHub });
+  const xiaojingDesk = createXiaojingDesk({ dataDir, rootDir: configStore.load()?.desk?.rootDir || '', traceHub });
   const selfSkills = createSelfSkillsStore({ dataDir, traceHub, xiaojingDesk, configStore });
   const ttsClient = createTtsClient(configStore, { fetchImpl });
   const exploreCache = createExploreCache(dataDir);
