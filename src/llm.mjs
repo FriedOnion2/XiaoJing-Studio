@@ -216,7 +216,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     }
   }
 
-  function buildFallbackCandidates(cfg, primary, role, now = Date.now()) {
+  function buildFallbackCandidates(cfg, primary, role, now = Date.now(), textOnly = false) {
     const wantDeep = role === 'thinking' || role === 'evolution';
     const primaryFamily = modelFamilyKey(primary);
     const agyAuthBlocked = now < (agyAuthState.blockedUntil || 0);
@@ -225,7 +225,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
       .map((p) => {
         const isAgy = isAgyCliProvider(p);
         const key = isAgy ? '' : configStore.getSecret(`provider:${p.id}`, p.apiKeyEnv || '');
-        if (!isAgy && !key) return null; // 跳过未配置密钥的外部接口，避免无效报错
+        if (!isAgy && !key && !(textOnly && /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(p.baseURL))) return null; // 跳过未配置密钥的外部接口，避免无效报错
         const fam = modelFamilyKey(p);
         const m = String(p.model || '').toLowerCase();
         const tierMatch = wantDeep ? /(?:medium|high|xhigh)/.test(m) : /(?:low|medium)/.test(m);
@@ -234,7 +234,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
       })
       .filter(Boolean)
       .sort((a, b) => b.score - a.score);
-    return all.slice(0, 3);
+    return textOnly ? all.filter(t => !isAgyCliProvider(t.provider)) : all.slice(0, 3);
   }
 
   function estimateCost(provider, promptTokens, completionTokens) {
@@ -314,13 +314,12 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     const { llmCfg } = primaryResolved;
     const now = Date.now();
     // Public ambient messages must never reach a tool-capable CLI, even on retry.
-    if (textOnly && isAgyCliProvider(primaryResolved.provider)) return { text: '', localOnly: true };
-    const fallbacks = buildFallbackCandidates(cfg, primaryResolved.provider, role, now)
-      .filter(target => !textOnly || !isAgyCliProvider(target.provider));
+    const fallbacks = buildFallbackCandidates(cfg, primaryResolved.provider, role, now, textOnly);
     // 若未强制指定具体通道，且主通道正处于冷却期（429 或 memory_llm 连续网络熔断）、同时存在健康备选，优先直切备选省去空等
     const primaryCooled = isInCooldown(primaryResolved.provider, now) || isMemoryNetInCooldown(primaryResolved.provider, role, now);
     const healthyFallbacks = fallbacks.filter((f) => !isInCooldown(f.provider, now) && !isMemoryNetInCooldown(f.provider, role, now));
-    const queue = (!providerId && primaryCooled && healthyFallbacks.length > 0)
+    const queue = textOnly ? (isAgyCliProvider(primaryResolved.provider) ? fallbacks : [primaryResolved, ...fallbacks])
+      : (!providerId && primaryCooled && healthyFallbacks.length > 0)
       ? [...healthyFallbacks, primaryResolved]
       : [primaryResolved, ...fallbacks];
 
@@ -391,6 +390,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         markCooldown(target.provider, err);
         const authErr = isAgyAuthError(err);
         const hasMore = queue.slice(idx + 1).some((q) => !(authErr && isAgyCliProvider(q.provider)));
+        if (textOnly && !emitted) continue;
         const canRetry = !emitted && hasMore && isRetryableFallbackError(err);
         if (!canRetry) throw err;
         const nextIdx = queue.findIndex((q, j) => j > idx && !(authErr && isAgyCliProvider(q.provider)));
@@ -414,6 +414,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         idx = nextIdx - 1;
       }
     }
+    if (textOnly && !emitted) return { text: '', localOnly: true };
     throw lastErr;
   }
 

@@ -21,6 +21,9 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Install dependencies
+        run: npm install --omit=dev
+
       - name: Run offline test suite
         run: npm test
 
@@ -61,6 +64,7 @@ jobs:
         run: |
           Copy-Item -Recurse -Force src dist\src
           Copy-Item -Recurse -Force ui dist\ui
+          if (Test-Path node_modules) { Copy-Item -Recurse -Force node_modules dist\node_modules }
           if (Test-Path docs) { Copy-Item -Recurse -Force docs dist\docs }
           Copy-Item -Force package.json, README.md dist\
           Remove-Item -Recurse -Force dist\data -ErrorAction SilentlyContinue

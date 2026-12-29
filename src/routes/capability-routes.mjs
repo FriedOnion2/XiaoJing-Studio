@@ -1,3 +1,5 @@
+import { createCapabilityRequests } from '../capability-requests.mjs';
+import { MCP_RECOMMENDED_CATALOG } from '../mcp-client.mjs';
 import http from 'node:http';
 import { probeAgyModels, resolveAgyBinary } from '../agy-cli.mjs';
 import { exportCapabilityConfig, importCapabilityConfig, resetCapabilityConfig, testCapabilityConnection } from '../capability-import.mjs';
@@ -12,6 +14,7 @@ export function createCapabilityRoutes({
   let liveModelsInFlight = null;
   const LIVE_MODELS_TTL_MS = 45_000;
 
+  const requests = createCapabilityRequests(configStore.dataDir);
   async function queryLiveModels({ force = false } = {}) {
     if (!force && liveModelsCache && (Date.now() - liveModelsCache.at) < LIVE_MODELS_TTL_MS) {
       return liveModelsCache.data;
@@ -130,6 +133,17 @@ export function createCapabilityRoutes({
       traceHub.record({ channel: 'system', stage: 'info', summary: '完成云端极简开箱引导配置' });
       sendJson(res, 200, out);
     }],
+    ['GET /api/mcp/catalog', async (_req, res) => {
+      sendJson(res, 200, { ok: true, catalog: MCP_RECOMMENDED_CATALOG });
+    }],
+    ['GET /api/capabilities/requests', async (_req, res) => {
+      sendJson(res, 200, { ok: true, requests: requests.list() });
+    }],
+    ['POST /api/capabilities/requests/resolve', async (req, res) => {
+      const body = await readJsonBody(req);
+      try { sendJson(res, 200, { ok: true, request: requests.resolve(body) }); }
+      catch (err) { sendJson(res, 400, { ok: false, error: err.message }); }
+    }],
     ['GET /api/mcp/servers', async (_req, res) => {
       sendJson(res, 200, { ok: true, servers: mcpClient.getServers({ includeDisabled: true }) });
     }],
@@ -143,8 +157,11 @@ export function createCapabilityRoutes({
         return;
       }
       const id = String(body.id || `mcp-${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+      const previous = cur.find(s => s.id === id);
       const item = {
         id,
+        env: body.env && typeof body.env === 'object' && !Array.isArray(body.env) ? body.env : previous?.env,
+        allowAutonomous: typeof body.allowAutonomous === 'boolean' ? body.allowAutonomous : previous?.allowAutonomous,
         name: String(body.name || id).slice(0, 48),
         transport: body.transport === 'http' ? 'http' : 'stdio',
         command: String(body.command || '').trim(),

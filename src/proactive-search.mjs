@@ -517,13 +517,14 @@ export async function runChatWithProactiveSearch({
   onProactiveSearch = null,
 }) {
   const isGroupCtx = personaChannel === 'qq_group' || channel === 'qq_group';
-  if (agentToolbox && !isGroupCtx && wantsAgentTask(userText)) {
+  const privateAgent = channel === 'direct' || (channel === 'qq' && personaChannel === 'qq_private');
+  if (agentToolbox && !isGroupCtx && privateAgent && (wantsAgentTask(userText) || agentToolbox.hasMatchingSkill?.(userText))) {
     const promptPack = personaEngine.buildSystemPrompt({
       channel: personaChannel, useAgentTools: true, memoryBlock, extraContext: initialOnline?.text || '', queryText: queryText || userText,
     });
     // Buffer intermediate calls, including on the direct SSE route.
     const result = await agentToolbox.runToolLoop({
-      messages, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
+      messages, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
       systemPrompt: promptPack.prompt,
       llmChat: opts => llmEngine.chat({ ...opts, channel, role, providerId, correlationId }),
     });

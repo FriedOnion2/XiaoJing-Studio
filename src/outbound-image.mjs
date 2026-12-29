@@ -1,6 +1,7 @@
 /**
- * 小鲸出站发图与公开配图检索模块（零外部依赖，带 SSRF 防护与本地白名单隔离）。
+ * 小鲸出站发图与公开配图检索模块（带 SSRF 防护与本地白名单隔离）。
  */
+import { createXiaojingDesk } from './xiaojing-desk.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { APP_ROOT } from './config.mjs';
@@ -38,7 +39,38 @@ export function stripSendImageDirectives(text) {
   return String(text || '').replace(SEND_IMAGE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-export function isAllowedOutboundLocalImage(rawPath, { dataDir = path.join(APP_ROOT, 'data') } = {}) {
+function deskRelative(root, raw) {
+  if (!root || typeof raw !== 'string' || !raw || raw.split(/[\\/]/).includes('..') ||
+      /^(?:[\\/]{2}|https?:|file:)/i.test(raw)) throw Error('非法书桌图片路径');
+  const rel = path.isAbsolute(raw) ? path.relative(root, raw) : raw;
+  if (!rel || path.isAbsolute(rel) || rel.split(/[\\/]/).includes('..') ||
+      /(?:^|[\\/])(?:\.ssh|\.gemini|_private-screen)(?:[\\/]|$)/i.test(rel)) throw Error('图片超出书桌');
+  return rel;
+}
+
+export async function loadDeskImage(desk, raw, { allowSvg = false } = {}) {
+  const rel = deskRelative(desk.deskRoot, raw);
+  const file = desk.resolveSafePath(rel);
+  deskRelative(fs.realpathSync(desk.deskRoot), fs.realpathSync(file));
+  let buffer = desk.readBinaryFile(rel);
+  const ext = path.extname(rel).toLowerCase().replace('.jpeg', '.jpg');
+  let magic = sniffImageMagic(buffer);
+  const svg = allowSvg && ext === '.svg';
+  if (!svg && magic?.ext !== ext) throw Error('书桌图片格式错误');
+  const { default: sharp } = await import('sharp');
+  const image = sharp(buffer, { limitInputPixels: 16777216, failOn: 'warning' });
+  if (svg) {
+    if ((await image.metadata()).format !== 'svg') throw Error('无效 SVG');
+    buffer = await image.resize(1600, 1600, { fit: 'inside', withoutEnlargement: true }).png().toBuffer();
+    magic = sniffImageMagic(buffer);
+  } else {
+    await image.resize(32, 32, { fit: 'inside' }).raw().toBuffer();
+  }
+  return { buffer, mime: magic.mime, fileName: path.basename(rel), path: file,
+    source: 'local', dataUrl: 'data:' + magic.mime + ';base64,' + buffer.toString('base64') };
+}
+
+export function isAllowedOutboundLocalImage(rawPath, { dataDir = path.join(APP_ROOT, 'data'), deskRoot } = {}) {
   const s = String(rawPath || '').trim().replace(/^local:/i, '').replace(/^file:\/\/\//i, '');
   if (!s || !path.isAbsolute(s)) return '';
   try {
@@ -50,6 +82,15 @@ export function isAllowedOutboundLocalImage(rawPath, { dataDir = path.join(APP_R
       || low.includes(`${path.sep}.gemini${path.sep}`)
       || low.includes(`${path.sep}_private-screen${path.sep}`)
     ) return '';
+    if (deskRoot && /\.(png|jpe?g|gif|webp)$/i.test(s)) {
+      try {
+        const rel = deskRelative(deskRoot, s);
+        deskRelative(fs.realpathSync(deskRoot), resolved);
+        const desk = createXiaojingDesk({ dataDir, rootDir: deskRoot });
+        desk.resolveSafePath(rel);
+        return resolved;
+      } catch {}
+    }
     const roots = [
       path.join(dataDir, 'explore-cache', 'shots'),
       path.join(dataDir, 'tmp'),
@@ -102,12 +143,19 @@ async function probeImageCandidate(url, { fetchImpl = globalThis.fetch, lookupIm
 }
 
 export async function loadOutboundImage(target, {
+  deskRoot, deskOnly = false,
   dataDir = path.join(APP_ROOT, 'data'),
   fetchImpl = globalThis.fetch,
   lookupImpl = undefined,
   maxBytes = MAX_OUTBOUND_IMAGE_BYTES,
 } = {}) {
   const raw = String(target || '').trim();
+  if (deskOnly || (deskRoot && raw && !/^https?:/i.test(raw) && !path.isAbsolute(raw) && !/^(local:|file:)/i.test(raw))) {
+    if (!deskRoot) throw Error('书桌未配置');
+    const img = await loadDeskImage(createXiaojingDesk({ dataDir, rootDir: deskRoot }), raw);
+    if (img.buffer.length > maxBytes) throw Error('图片超过体积限制');
+    return img;
+  }
   if (!raw) return null;
   if (/^https?:\/\//i.test(raw)) {
     ensureDomesticNoProxy();
@@ -124,8 +172,13 @@ export async function loadOutboundImage(target, {
     const fileName = `img-${Date.now()}${magic.ext}`;
     return { buffer, mime: magic.mime, dataUrl: `data:${magic.mime};base64,${buffer.toString('base64')}`, fileName, source: 'url', url: raw };
   }
-  const safePath = isAllowedOutboundLocalImage(raw, { dataDir });
+  const safePath = isAllowedOutboundLocalImage(raw, { dataDir, deskRoot });
   if (!safePath) throw new Error('本地图片不在允许发送的安全目录内');
+  if (deskRoot && fs.existsSync(deskRoot)) {
+    const rel = path.relative(fs.realpathSync(deskRoot), safePath);
+    if (!rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))
+      return loadOutboundImage(safePath, { deskRoot, deskOnly: true, dataDir, maxBytes });
+  }
   const buffer = fs.readFileSync(safePath);
   if (!buffer.length || buffer.length > maxBytes) throw new Error('本地图片为空或超过体积限制');
   const magic = sniffImageMagic(buffer);

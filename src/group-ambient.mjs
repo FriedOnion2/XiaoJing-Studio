@@ -1,3 +1,4 @@
+import { redactSensitiveText } from './trace.mjs';
 /**
  * QQ 群聊静默滑窗上下文 + 群友轻量印象卡（低信任只读背景）。
  *
@@ -16,21 +17,13 @@ const interests = ['鲸落', '鲸鱼', '蓝鲸', '虎鲸', '深海', '海洋生�
 // Local replies for installations whose default model is an agent CLI.
 // Never echo arbitrary graph labels or user input into these messages.
 export function localAmbientReply(line) {
-  const options = /鲸落|深海|海洋/.test(line)
-    ? ['我最喜欢鲸落里那些靠骨头生活的小生物了。', '深海里没有阳光，也能长出一整个热闹的小世界。']
-    : /鲸鱼|蓝鲸|虎鲸/.test(line)
-      ? ['说到鲸鱼，我就想去听听它们的歌了。', '你们听过座头鲸唱歌吗？']
-      : /动画|京阿尼|动漫|二次元/.test(line)
-        ? ['我看动画常常会倒回去看背景里的小细节。', '你们看动画更在意画风还是故事呀？']
-        : /大模型|人工智能|智能体|长期记忆|LLM/i.test(line)
-          ? ['我倒是很好奇，怎么让模型知道什么时候该忘记？', '聊到这个，我就想知道它能不能记住上次犯过的错。']
-          : ['这个我也感兴趣，你们是怎么入坑的？', '这个话题我想蹲个后续。'];
-  return options[Math.floor(Math.random() * options.length)];
+  const topic = interests.find(t => line.includes(t));
+  return topic ? '你们是怎么开始关注' + topic + '的呀？' : '';
 }
 
 export function shouldAmbientJoinGroup({
   groupId, text, senderId, selfNames = ['小鲸'], interestTopics = [], config = {}, now = Date.now(),
-  history,
+  history, deferCommit = false,
 } = {}) {
   const qq = resolveEffectiveAutonomy(config).qq;
   const id = String(groupId ?? '');
@@ -65,9 +58,9 @@ export function shouldAmbientJoinGroup({
   const related = /好奇|喜欢|怎么看|觉得|会不会|有趣|想听|擅长/.test(line)
     && selfNames.find(n => n && line.includes(n));
   if (!topic && !related) return skip;
-  // Reserve before model I/O. A rejected reply still consumes the attempt.
-  history.set(id, [...recent, time]);
-  return { join: true, reason: topic ? 'interest' : 'about_self', matchedTopic: topic || related };
+  const commit = (sentAt = time) => history.set(id, [...recent, sentAt]);
+  if (!deferCommit) commit();
+  return { join: true, ...(deferCommit ? { commit } : {}), reason: topic ? 'interest' : 'about_self', matchedTopic: topic || related };
 }
 
 const DEFAULT_WINDOW_SIZE = 14;
@@ -307,6 +300,17 @@ export function createGroupAmbientStore({
       .map((m) => m.text);
   }
 
+  function publicWindow(groupId, line, qq) {
+    const hidden = [...(qq.protectedNames || []), ...(qq.protectedIds || []), qq.ownerQQ].filter(Boolean);
+    const clean = value => {
+      let text = String(value).normalize('NFKC');
+      for (const key of hidden) text = text.replaceAll(String(key).normalize('NFKC'), '[匿名]');
+      return redactSensitiveText(text).replace(/\[CQ:[^\]]*\]|@\S+|https?:\/\/\S+|\S+@\S+|\d{5,}/gi, '[匿名]').slice(0, 240);
+    };
+    const recent = (windows.get(String(groupId)) || []).filter(m => Date.now() - m.at <= ttlMs);
+    return [...recent.slice(-5).map(m => clean(m.text)), clean(line)].join('\n');
+  }
+
   function getWindowCount(groupId, now = Date.now()) {
     const gid = String(groupId || '').trim();
     if (!gid) return 0;
@@ -314,6 +318,7 @@ export function createGroupAmbientStore({
   }
 
   return {
+    publicWindow,
     recordAmbientMessage,
     buildAmbientContext,
     getRecentByUser,

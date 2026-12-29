@@ -1,3 +1,4 @@
+import { gradeOcean } from './ocean-grader.mjs';
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { createXiaoJingApp } from '../../src/server.mjs';
@@ -77,6 +78,7 @@ export async function grade(s) {
   }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'companion-eval-'));
   try {
+    if (s.targetPhase === 'v1.6') return await gradeOcean(s, dir);
     if (s.targetPhase === 'v1.5-c') return await gradeAutonomy(s, dir);
     if (s.targetPhase === 'v1.5-b') return await gradeAgent(s, dir);
     if (s.targetPhase === 'v1.5-a') return await gradeDesk(s, dir);

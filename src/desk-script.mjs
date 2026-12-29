@@ -19,15 +19,57 @@ export function checkDeskScript(lang, code) {
   if (!scanCodeSafety(code, { isSkill: true }).ok || rules.some(rule => rule.test(code)))
     throw Error('书桌脚本安全扫描未通过');
   if (lang === 'python') {
-    for (const match of code.matchAll(/\b(?:from|import)\s+([^#;\n]+)/g)) {
-      if (!match[0].startsWith('import') || match[1].split(',').some(item =>
-        !/^(math|json|sys|statistics)(?:\s+as\s+\w+)?$/.test(item.trim()))) throw Error('不支持的 Python 模块');
+    const allowed = /^(math|json|sys|statistics|random|datetime|re|collections|itertools|colorsys|base64|struct|zlib|io|functools|string|textwrap|html|PIL(?:\.Image(?:Draw)?)?)$/;
+    for (const [, from, imports] of code.matchAll(/(?:^|;)[ \t]*(?:from\s+([\w.]+)\s+import\b|import\s+([^#;\n]+))/gm)) {
+      if ((from ? [from] : imports.split(',')).some(item => !allowed.test(item.trim().split(/\s+/)[0])))
+        throw Error('不支持的 Python 模块');
     }
   }
 }
 
-// This function is compiled inside the child VM. Never inject host objects or callbacks.
-function deskRuntime() {
+// Keep the primitive-only codec/path bridge in a closure. Never return host objects or exceptions.
+function deskRuntime(bridge) {
+  function convert(op, ...args) {
+    const result = bridge(op, JSON.stringify(args));
+    if (typeof result !== 'string') throw Error('无效的编码或路径');
+    return result;
+  }
+  class Buffer extends Uint8Array {
+    static from(data, encoding = 'utf8') {
+      if (typeof data !== 'string') return new Buffer(data);
+      const bytes = convert('encode', data, encoding);
+      const result = new Buffer(bytes.length);
+      for (let i = 0; i < bytes.length; i++) result[i] = bytes.charCodeAt(i);
+      return result;
+    }
+    static alloc(size, fill = 0) { return new Buffer(size).fill(fill); }
+    static isBuffer(value) { return value instanceof Buffer; }
+    static byteLength(value, encoding) { return Buffer.from(value, encoding).length; }
+    static concat(parts, size = parts.reduce((n, b) => n + b.length, 0)) {
+      const out = new Buffer(size);
+      let offset = 0;
+      for (const part of parts) {
+        if (offset >= size) break;
+        out.set(part.subarray(0, size - offset), offset);
+        offset += part.length;
+      }
+      return out;
+    }
+    toString(encoding = 'utf8', start = 0, end = this.length) {
+      const bytes = this.subarray(start, end);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 8192)
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      return convert('decode', binary, encoding);
+    }
+    writeUInt32BE(n, offset = 0) {
+      new DataView(this.buffer, this.byteOffset, this.byteLength).setUint32(offset, n);
+      return offset + 4;
+    }
+  }
+  const path = Object.fromEntries(['join','basename','dirname','extname','normalize'].map(op =>
+    [op, (...parts) => convert(op, ...parts.map(p => String(p).replaceAll('\\', '/')))]));
+  const binaryWrites = Object.create(null);
   const { files, input, env } = JSON.parse(payload);
   const writes = Object.create(null);
   let stdout = '', stderr = '';
@@ -37,29 +79,40 @@ function deskRuntime() {
     readFileSync(name) {
       if (name === 0) return JSON.stringify(input);
       const key = normalize(name);
+      if (Object.hasOwn(binaryWrites, key)) return Buffer.from(binaryWrites[key], 'base64');
       if (Object.hasOwn(writes, key)) return writes[key];
       if (!Object.hasOwn(files, key)) throw Error('书桌文件不存在');
       return files[key];
     },
-    writeFileSync(name, value) { writes[normalize(name)] = String(value); },
+    writeFileSync(name, value) {
+      const key = normalize(name);
+      if (value instanceof Uint8Array) {
+        if (value.byteLength > 4194304) throw Error('媒体超过 4 MB');
+        binaryWrites[key] = Buffer.from(value).toString('base64');
+        delete writes[key];
+      } else {
+        writes[key] = String(value);
+        delete binaryWrites[key];
+      }
+    },
     appendFileSync(name, value) {
       fs.writeFileSync(name, (fs.existsSync(name) ? fs.readFileSync(name) : '') + value);
     },
-    existsSync(name) { return Object.hasOwn(files, normalize(name)) || Object.hasOwn(writes, normalize(name)); },
-    readdirSync() { return [...new Set([...Object.keys(files), ...Object.keys(writes)])]; },
+    existsSync(name) { return Object.hasOwn(binaryWrites, normalize(name)) || Object.hasOwn(files, normalize(name)) || Object.hasOwn(writes, normalize(name)); },
+    readdirSync() { return [...new Set([...Object.keys(files), ...Object.keys(writes), ...Object.keys(binaryWrites)])]; },
     mkdirSync() { /* Parent directories are created when files are committed. */ },
   };
   const log = (...args) => { stdout = (stdout + line(args)).slice(0, 16384); };
   Object.assign(globalThis, {
-    input, console: { log, info: log, error(...args) { stderr = (stderr + line(args)).slice(0, 16384); } },
+    input, Buffer, console: { log, info: log, error(...args) { stderr = (stderr + line(args)).slice(0, 16384); } },
     process: { env, stdout: { write(value) { stdout = (stdout + value).slice(0, 16384); } } },
     require(name) {
       if (['fs', 'node:fs'].includes(name)) return fs;
-      if (['path', 'node:path'].includes(name)) return { join: (...parts) => parts.join('/') };
+      if (['path', 'node:path'].includes(name)) return path;
       throw Error('不支持的书桌模块');
     },
   });
-  return () => JSON.stringify({ stdout, stderr, writes });
+  return () => JSON.stringify({ stdout, stderr, writes, binaryWrites });
 }
 
 const nodeDriver = [
@@ -70,7 +123,12 @@ const nodeDriver = [
   "const context = vm.createContext(Object.assign(Object.create(null), {payload: JSON.stringify({...rest, env: process.env})}),",
   "{codeGeneration:{strings:false,wasm:false}, microtaskMode:'afterEvaluate'});",
   "try {",
-  "const finish = vm.runInContext(" + JSON.stringify('(' + deskRuntime.toString() + ')()') + ", context);",
+  "const finish = vm.runInContext(" + JSON.stringify('(' + deskRuntime.toString() + ')') + ", context)((op, raw) => {",
+  "try { if (typeof raw !== 'string') return; const args = JSON.parse(raw);",
+  "if (op === 'encode') return Buffer.from(...args).toString('latin1');",
+  "if (op === 'decode') return Buffer.from(args[0], 'latin1').toString(args[1]);",
+  "if (['join','basename','dirname','extname','normalize'].includes(op)) return require('node:path').posix[op](...args);",
+  "} catch {} });",
   "vm.runInContext(code, context, {displayErrors:false});",
   "const result = finish(); if(typeof result !== 'string') throw Error(); process.stdout.write(result);",
   "} catch { process.stderr.write('Node script failed or unsupported operation'); process.exitCode = 1; }",
@@ -98,7 +156,7 @@ export async function executeDeskScript({ lang, code, files, input, nodeBin, pyt
   }
   const python = lang === 'python';
   const args = python
-    ? ['-I', '-S', '-X', 'utf8', '-c', fs.readFileSync(new URL('./desk-python.py', import.meta.url), 'utf8')]
+    ? ['-I', '-X', 'utf8', '-c', fs.readFileSync(new URL('./desk-python.py', import.meta.url), 'utf8')]
     : ['--permission', '--max-old-space-size=96', '-e', nodeDriver];
   const payload = JSON.stringify({ code, files, input });
   const start = Date.now();
@@ -132,7 +190,8 @@ export async function executeDeskScript({ lang, code, files, input, nodeBin, pyt
     return result;
   }
   const report = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if (!report.writes || typeof report.writes !== 'object' || Object.keys(report.writes).length > 128)
+  if (!report.writes || typeof report.writes !== 'object' || !report.binaryWrites || typeof report.binaryWrites !== 'object' ||
+      Object.keys(report.writes).length + Object.keys(report.binaryWrites).length > 128)
     throw Error('脚本作品数量超限或格式无效');
-  return { ...result, ok: true, stdout: clip(String(report.stdout)), stderr: clip(String(report.stderr)), writes: report.writes };
+  return { ...result, ok: true, stdout: clip(String(report.stdout)), stderr: clip(String(report.stderr)), writes: report.writes, binaryWrites: report.binaryWrites };
 }

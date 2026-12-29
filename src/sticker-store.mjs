@@ -1,9 +1,10 @@
 /**
- * 自有表情包仓库与情绪配图匹配（零外部依赖）。
+ * 自有表情包仓库与情绪配图匹配。
  *
  * 目录：<dataDir>/stickers/index.json + 图片文件
  * 指令：模型可在回复末尾附带 [[STICKER: 情绪或关键词]]，由本模块匹配最贴合的本地表情包并剥离指令。
  */
+import { loadDeskImage } from './outbound-image.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -57,7 +58,7 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
     return loadIndex().filter((it) => it?.file && fs.existsSync(path.join(dir, it.file)));
   }
 
-  async function addSticker({ dataUrl = '', name = '', tags = [], autoTag = true } = {}) {
+  async function addSticker({ dataUrl = '', name = '', tags = [], keywords = [], autoTag = true } = {}) {
     const m = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || '').trim());
     if (!m) throw new Error('仅支持 png / jpg / webp / gif 格式的 dataUrl 表情包');
     const mime = m[1].toLowerCase();
@@ -100,6 +101,7 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
       mime,
       name: String(name || cleanTags[0] || id).trim().slice(0, 40),
       tags: cleanTags,
+      keywords: Array.isArray(keywords) ? keywords.map(String).slice(0, 16) : [],
       bytes: buf.length,
       createdAt: new Date().toISOString(),
     };
@@ -113,6 +115,15 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
       }
     }
     return item;
+  }
+
+  async function saveDeskSticker(desk, { path, name, tags = [], emotions = [], emotion = '', keywords = [] }) {
+    const image = await loadDeskImage(desk, path);
+    if (!['image/png', 'image/gif', 'image/webp'].includes(image.mime)) throw Error('自制表情支持 PNG/GIF/WebP');
+    const labels = value => (Array.isArray(value) ? value : String(value).split(/[，,、/\s]+/))
+      .map(v => String(v).trim().slice(0, 16)).filter(Boolean);
+    return addSticker({ name, dataUrl: image.dataUrl, tags: [...new Set([...labels(emotion), ...labels(emotions), ...labels(tags)])],
+      keywords: [...new Set(labels(keywords))].slice(0, 16), autoTag: false });
   }
 
   function deleteSticker(id) {
@@ -142,7 +153,7 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
     let best = null;
     let bestScore = 0;
     for (const it of items) {
-      const hay = [it.name, ...(it.tags || [])].map((s) => String(s || '').toLowerCase());
+      const hay = [it.name, ...(it.tags || []), ...(it.keywords || [])].map((s) => String(s || '').toLowerCase());
       let score = 0;
       for (const h of hay) {
         if (!h) continue;
@@ -169,6 +180,7 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
   return {
     listStickers,
     addSticker,
+    saveDeskSticker,
     deleteSticker,
     resolveStickerFile,
     matchSticker,

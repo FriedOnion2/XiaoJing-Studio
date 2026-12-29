@@ -26,7 +26,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     try {
       if (!fs.existsSync(indexFile)) return [];
       const raw = JSON.parse(fs.readFileSync(indexFile, 'utf8').replace(/^\uFEFF/, ''));
-      return Array.isArray(raw) ? raw : [];
+      return Array.isArray(raw) ? raw.map(s => ({ useCount: 0, lastUsedAt: null, lastVerifiedAt: null, ...s })) : [];
     } catch {
       return [];
     }
@@ -41,6 +41,36 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     return readAll().sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   }
 
+  function searchSkills(query, { includeExecutable = true, status = 'enabled', limit = 6 } = {}) {
+    const q = String(query || '').trim().toLowerCase();
+    const words = [...new Set(q.split(/[\s,，、。！？]+/).filter(Boolean))].slice(0, 24);
+    return listSkills().filter(s => (includeExecutable || s.kind !== 'executable')
+      && (!status || status === 'all' || s.status === status)).map(s => {
+      function scoreField(value, weight) {
+        const field = String(value || '').toLowerCase().trim();
+        if (!field || !q) return 0;
+        if (field === q) return weight * 3;
+        if (q.includes(field)) return weight * 2;
+        return words.some(w => field.includes(w)) ? weight : 0;
+      }
+      const score = scoreField(s.name, 10) + scoreField(s.description, 4)
+        + Math.max(0, ...(s.triggerKeywords || []).map(k => scoreField(k, 7)))
+        + scoreField(s.instructions, 2) + scoreField(s.searchTemplate, 1);
+      const { id, name, kind, status, description, triggerKeywords, useCount, lastUsedAt, lastVerifiedAt } = s;
+      return { id, name, kind, status, description, triggerKeywords, useCount, lastUsedAt, lastVerifiedAt, score };
+    }).filter(s => !q || s.score).sort((a, b) => b.score - a.score || b.useCount - a.useCount)
+      .slice(0, Math.max(0, Math.min(100, Number(limit) || 0)));
+  }
+
+  function inspectSkill(idOrName) {
+    const all = readAll();
+    const skill = all.find(s => s.id === idOrName) ?? all.find(s => s.name === idOrName);
+    if (!skill) throw Error('未找到技能');
+    const { scriptCode = '', ...meta } = skill;
+    return { ...meta, inputDescription: skill.inputDescription || (scriptCode ? 'input 为 JSON 对象，默认 {}' : ''),
+      codeSummary: scriptCode.slice(0, 500) + (scriptCode.length > 500 ? '…' : '') };
+  }
+
   function proposeSkill({
     name,
     description = '',
@@ -51,7 +81,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     autoEnable = false,
     kind = 'prompt',
     scriptLang = 'node',
-    scriptCode = '',
+    scriptCode = '', inputDescription = '',
   }) {
     const cleanName = String(name || '').trim().slice(0, 48);
     const cleanDesc = String(description || '').trim().slice(0, 200);
@@ -65,7 +95,8 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
       throw new Error('技能名称不能为空且技能说明至少需要 15 字');
     }
 
-    const safety = scanCodeSafety(`${cleanName}\n${cleanDesc}\n${cleanInst}\n${cleanTpl}`, { isSkill: true });
+    inputDescription = String(inputDescription || '').trim().slice(0, 400);
+    const safety = scanCodeSafety(`${cleanName}\n${cleanDesc}\n${cleanInst}\n${cleanTpl}\n${inputDescription}`, { isSkill: true });
     if (!safety.ok) {
       throw new Error(`技能安全扫描未通过：${safety.issues.join('；')}`);
     }
@@ -81,7 +112,10 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
       id: existing?.id || `sk-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
       name: cleanName,
       kind,
-      ...(kind === 'executable' ? { scriptLang, scriptCode } : {}),
+      ...(kind === 'executable' ? { scriptLang, scriptCode, inputDescription } : {}),
+      useCount: existing?.useCount || 0,
+      lastUsedAt: existing?.lastUsedAt || null,
+      lastVerifiedAt: existing?.scriptCode === scriptCode && existing?.scriptLang === scriptLang ? existing.lastVerifiedAt : null,
       description: cleanDesc,
       triggerKeywords: keywords,
       instructions: cleanInst,
@@ -115,7 +149,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     if (status === 'enabled') {
       const s = all[idx];
       if (s.kind === 'executable') checkDeskScript(s.scriptLang, s.scriptCode);
-      const safety = scanCodeSafety(`${s.name}\n${s.description}\n${s.instructions}\n${s.searchTemplate}`, { isSkill: true });
+      const safety = scanCodeSafety(`${s.name}\n${s.description}\n${s.instructions}\n${s.searchTemplate}\n${s.inputDescription || ''}`, { isSkill: true });
       if (!safety.ok) throw new Error(`启用前安全复检失败：${safety.issues.join('；')}`);
     }
     all[idx] = { ...all[idx], status, manuallyApproved: status === 'enabled', updatedAt: new Date().toISOString() };
@@ -128,7 +162,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     return all[idx];
   }
 
-  async function runSkill(idOrName, { input = {}, desk = xiaojingDesk } = {}) {
+  async function executeSkill(idOrName, { input = {}, desk = xiaojingDesk } = {}, testing = false) {
     const all = readAll();
     const skill = all.find(s => s.id === idOrName) ?? all.find(s => s.name === idOrName);
     if (!skill) throw Error('未找到技能');
@@ -139,7 +173,20 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     }
     if (!desk?.runScript) throw Error('缺少小鲸书桌');
     checkDeskScript(skill.scriptLang, skill.scriptCode);
-    return desk.runScript({ lang: skill.scriptLang, code: skill.scriptCode, input });
+    const result = await desk.runScript({ lang: skill.scriptLang, code: skill.scriptCode, input });
+    if (result?.ok === true) {
+      const latest = readAll();
+      const current = latest.find(s => s.id === skill.id);
+      if (current && current.scriptCode === skill.scriptCode && current.scriptLang === skill.scriptLang) {
+        current.lastVerifiedAt = new Date().toISOString();
+        if (!testing) {
+          current.useCount++;
+          current.lastUsedAt = current.lastVerifiedAt;
+        }
+        saveAll(latest);
+      }
+    }
+    return result;
   }
 
   function deleteSkill(id) {
@@ -151,29 +198,34 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     return { ok: true, deletedId: id };
   }
 
-  function buildSkillContextForText(userText, { maxChars = 900 } = {}) {
+  function buildSkillContextForText(userText, { maxChars = 900, includeExecutable = true } = {}) {
     const raw = String(userText || '').toLowerCase();
     if (!raw) return { text: '', matched: [] };
-    const enabled = readAll().filter((s) => s.status === 'enabled' && s.kind !== 'executable');
-    if (!enabled.length) return { text: '', matched: [] };
-
-    const matched = enabled.filter((s) => {
-      if (!s.triggerKeywords?.length) return false;
-      return s.triggerKeywords.some((kw) => raw.includes(kw.toLowerCase()));
-    }).slice(0, 2);
-
+    const skills = readAll();
+    const needsApproval = includeExecutable && skills.some(s => s.kind === 'executable' && s.status === 'enabled')
+      && configStore?.load()?.autonomous?.scriptAutoApproved === false;
+    const matched = skills.filter(s => s.status === 'enabled' &&
+      (s.kind !== 'executable' || (includeExecutable && (s.manuallyApproved || !needsApproval))) &&
+      (s.triggerKeywords?.some(kw => raw.includes(kw.toLowerCase())) ||
+       (s.kind === 'executable' && raw.includes(s.name.toLowerCase()))))
+      .sort((a, b) => Number(b.kind === 'executable') - Number(a.kind === 'executable')).slice(0, 2);
     if (!matched.length) return { text: '', matched: [] };
     const parts = matched.map((s) => {
+      if (s.kind === 'executable') return s.lastVerifiedAt
+        ? '• 你有一个已验证的可执行技能 `' + s.name + '`，可直接用 `skill_run` 调用它。'
+        : '• 已启用可执行技能「' + s.name + '」，先用 skill_inspect 查看输入，再用 skill_test 验证。';
       const tpl = s.searchTemplate ? `\n参考检索词模板：${s.searchTemplate}` : '';
       return `• 技能「${s.name}」：${s.instructions}${tpl}`;
     });
     const text = `【本轮命中的小鲸自建技能】\n${parts.join('\n')}`.slice(0, maxChars);
-    return { text, matched: matched.map((s) => ({ id: s.id, name: s.name })) };
+    return { text, matched: matched.map((s) => ({ id: s.id, name: s.name, kind: s.kind })) };
   }
 
   return {
     listSkills,
-    runSkill,
+    searchSkills, inspectSkill,
+    runSkill: (id, options) => executeSkill(id, options),
+    testSkill: (id, options) => executeSkill(id, options, true),
     proposeSkill,
     setSkillStatus,
     deleteSkill,

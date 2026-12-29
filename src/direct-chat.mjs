@@ -263,7 +263,7 @@ export function createDirectChatService({
       }));
       const result = chatOut.result;
       const stkOut = extractStickerDirectives(result.text);
-      const imgOut = await prepareOutboundImages(stkOut.cleanText, { dataDir });
+      const imgOut = await prepareOutboundImages(stkOut.cleanText, { dataDir, deskRoot: cfg.desk?.rootDir || path.join(dataDir, 'xiaojing-desk') });
       if (stickerStore && stkOut.tags.length) {
         for (const tag of stkOut.tags.slice(0, 1)) {
           const hit = stickerStore.matchSticker(tag);

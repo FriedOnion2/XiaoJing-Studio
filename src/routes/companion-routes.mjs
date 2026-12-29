@@ -1,3 +1,8 @@
+import { createPersonalSpace } from '../personal-space.mjs';
+import { createLifeGoals } from '../life-goals.mjs';
+import path from 'node:path';
+import { mediaTypes } from '../xiaojing-desk.mjs';
+import { readLifeJournal } from '../life-journal.mjs';
 import { AUTONOMY_PRESETS, resolveEffectiveAutonomy } from '../config.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
@@ -5,12 +10,24 @@ export function createCompanionRoutes({
   configStore, autonomousLoop, xiaojingDesk,
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
+  const space = createPersonalSpace({ dataDir: configStore.dataDir, desk: xiaojingDesk });
+  const goals = createLifeGoals({ dataDir: configStore.dataDir });
   const sessionBootMs = Date.now();
   function sendLevel(res, cfg) {
     const effective = resolveEffectiveAutonomy(cfg);
     sendJson(res, 200, { ok: true, level: effective.autonomyLevel, effective });
   }
   return [
+    ['GET /api/space', async (_req, res) => sendJson(res, 200, { ok: true, space: space.read() })],
+    ['POST /api/space', async (req, res) => {
+      const patch = await readJsonBody(req);
+      try { sendJson(res, 200, { ok: true, space: space.update(patch) }); }
+      catch (error) { sendJson(res, 400, { ok: false, error: error.message }); }
+    }],
+    ['GET /api/life-goals', async (_req, res) => sendJson(res, 200, { ok: true, goals: goals.listGoals() })],
+    ['GET /api/life-journal', async (_req, res, url) => {
+      sendJson(res, 200, { ok: true, entries: readLifeJournal(configStore.dataDir, url.searchParams.get('limit')) });
+    }],
     ['GET /api/autonomy/level', async (_req, res) => sendLevel(res, configStore.load())],
     ['POST /api/autonomy/level', async (req, res) => {
       const body = await readJsonBody(req);
@@ -24,6 +41,19 @@ export function createCompanionRoutes({
     }],
     ['GET /api/desk', async (_req, res) => {
       sendJson(res, 200, { ok: true, files: xiaojingDesk.listFiles(), projects: xiaojingDesk.listProjects() });
+    }],
+    ['GET /api/desk/raw', async (_req, res, url) => {
+      const rel = url.searchParams.get('path') || '';
+      const ext = path.extname(rel).toLowerCase();
+      const html = ['.htm', '.html'].includes(ext);
+      if (!html && !mediaTypes[ext]) return sendJson(res, 415, { error: '不支持的作品格式' });
+      const data = html ? xiaojingDesk.readFile(rel, { maxChars: 512 * 1024 }) : xiaojingDesk.readBinaryFile(rel);
+      res.writeHead(200, {
+        'Content-Type': html ? 'text/html; charset=utf-8' : mediaTypes[ext],
+        'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; media-src data:",
+        'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
+      });
+      res.end(data);
     }],
     ['GET /api/desk/file', async (_req, res, url) => {
       const path = url.searchParams.get('path');
@@ -41,7 +71,7 @@ export function createCompanionRoutes({
     ['POST /api/desk/run', async (req, res, url) => {
       // Only the authenticated console may dispatch. Never forward chat envelopes.
       const body = await readJsonBody(req);
-      const fields = ['lang', 'code', 'entryFile', 'timeoutMs', 'input'];
+      const fields = ['lang', 'code', 'entryFile', 'timeoutMs', 'input', 'preloadDir'];
       if (Object.keys(body).some(key => !fields.includes(key)) ||
           [...url.searchParams.keys()].some(key => key !== 'token')) {
         return sendJson(res, 403, { ok: false, error: '仅允许独立舱直接运行书桌脚本' });

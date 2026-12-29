@@ -1,12 +1,13 @@
 {
   "name": "xiaojing-client",
-  "version": "1.4.0",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "description": "小鲸独立运行与调校客户端（XiaoJing Studio）— 摆脱 DSH 依赖的本地人格调校、记忆连续性、直连模型与 QQ/自主运行舱",
   "engines": {
     "node": ">=22.13.0"
   },
+  "dependencies": { "sharp": "0.35.5" },
   "scripts": {
     "start": "node src/server.mjs",
     "setup": "node src/onboarding.mjs",

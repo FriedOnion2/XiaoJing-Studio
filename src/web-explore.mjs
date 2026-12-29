@@ -704,6 +704,7 @@ export function createWebExplorer(configStore, traceHub, {
 
     let html = '';
     let mode = 'http';
+    let looksJsShell = false;
     if (allowAuthenticated && (renderJs || engine === 'ego')) {
       const rendered = await tryEgoOrHeadless(engine !== 'ego' && Boolean(existingProfile));
       html = rendered.html;
@@ -751,7 +752,7 @@ export function createWebExplorer(configStore, traceHub, {
       } else {
         const quickPage = extractReadablePage(html, safeUrl.href, maxChars);
         const looksLoginWall = quickPage.text.length < 600 && /请先登录|登录后|验证码|verify you are human/i.test(html);
-        const looksJsShell = quickPage.text.length < 220 && /<script\b/i.test(html);
+        looksJsShell = quickPage.text.length < 220 && /<script\b/i.test(html);
         if (looksLoginWall && existingProfile) {
           try {
             const rendered = await tryEgoOrHeadless(true);
@@ -772,7 +773,7 @@ export function createWebExplorer(configStore, traceHub, {
     const page = extractReadablePage(html, safeUrl.href, maxChars);
     const images = extractHtmlImageUrls(html, safeUrl.href, 4);
     traceHub?.record({ channel: 'system', stage: 'info', summary: `网页阅读 (${mode})：${page.title.slice(0, 40)}（${page.text.length}字${images.length ? ` · ${images.length}图` : ''}）` });
-    return { ok: true, url: safeUrl.href, mode, images, usedProfile: Boolean(mode === 'headless_profile'), usedEgo: mode.startsWith('ego_browser'), ...page };
+    return { ok: true, url: safeUrl.href, mode, images, ...(looksJsShell && mode === 'http' ? { looksJsShell: true } : {}), usedProfile: Boolean(mode === 'headless_profile'), usedEgo: mode.startsWith('ego_browser'), ...page };
   }
 
   async function readRss({ url, limit = 15 } = {}) {

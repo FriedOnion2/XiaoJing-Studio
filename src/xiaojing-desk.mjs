@@ -5,6 +5,26 @@ import { atomicWriteFile } from './config.mjs';
 import { checkDeskScript, executeDeskScript } from './desk-script.mjs';
 
 const LIMIT = 512 * 1024;
+export const mediaTypes = Object.freeze({
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+  '.gif': 'image/gif', '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.svg': 'image/svg+xml',
+});
+const mediaLimit = 4 * 1024 * 1024;
+function mediaExtension(rel) {
+  const ext = path.extname(rel).toLowerCase();
+  if (!mediaTypes[ext]) throw Error('不支持的媒体扩展名');
+  return ext;
+}
+function checkMedia(rel, value) {
+  mediaExtension(rel);
+  if (typeof value === 'string' && value.length <= Math.ceil(mediaLimit / 3) * 4) {
+    const bytes = Buffer.from(value, 'base64');
+    if (bytes.toString('base64') !== value) throw Error('无效的 base64');
+    value = bytes;
+  }
+  if (!Buffer.isBuffer(value) || value.length > mediaLimit) throw Error('媒体需要 Buffer 或 base64，最多 4 MB');
+  return value;
+}
 const ledger = 'projects.json';
 const statuses = new Set(['active', 'paused', 'completed', 'abandoned']);
 const now = () => new Date().toISOString();
@@ -112,6 +132,20 @@ export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nod
     atomicWriteFile(file, checkText(content));
     return { path: rel, size: Buffer.byteLength(content) };
   }
+  function readBinaryFile(rel) {
+    const file = artifact(rel);
+    mediaExtension(rel);
+    if (fs.statSync(file).size > mediaLimit) throw Error('媒体超过 4 MB');
+    const bytes = fs.readFileSync(file);
+    if (bytes.length > mediaLimit) throw Error('媒体超过 4 MB');
+    return bytes;
+  }
+  function writeBinaryFile(rel, value) {
+    const file = artifact(rel, { write: true });
+    const bytes = checkMedia(rel, value);
+    atomicWriteFile(file, bytes);
+    return { path: rel, size: bytes.length };
+  }
   function appendFile(rel, content) {
     const file = artifact(rel, { write: true });
     return writeFile(rel, (fs.existsSync(file) ? readText(file) : '') + checkText(content));
@@ -175,31 +209,46 @@ export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nod
     checkDeskScript(lang, code);
     const files = Object.create(null);
     let total = 0;
-    const snapItems = isCustomRoot
-      ? (preloadDir ? listFiles(preloadDir, { maxDepth: 2, maxEntries: 60 })
-        : (entryFile && path.dirname(entryFile) !== '.' ? listFiles(path.dirname(entryFile), { maxDepth: 1, maxEntries: 40 }) : []))
-      : listFiles();
-    for (const item of snapItems) {
-      if (item.size > LIMIT) continue;
-      total += item.size;
-      if (total > (isCustomRoot ? 4 : 16) * 1024 * 1024) {
-        if (isCustomRoot) break;
-        throw Error('脚本书桌快照超过 16 MB');
+    const snapshots = new Map();
+    const folders = new Set();
+    if (preloadDir) { artifact(preloadDir); folders.add(preloadDir); }
+    else if (isCustomRoot) {
+      if (entryFile && path.dirname(entryFile) !== '.') folders.add(path.dirname(entryFile));
+      if (deskRoot !== path.parse(deskRoot).root) folders.add('');
+    } else folders.add('');
+    let count = 0;
+    for (const folder of folders) {
+      const items = listFiles(folder, isCustomRoot ? { maxDepth: 2, maxEntries: 4000 } : {});
+      if (isCustomRoot) items.sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+      for (const item of items) {
+        if (snapshots.has(item.path) || Object.hasOwn(files, item.path)) continue;
+        if (isCustomRoot && /(?:^|\/)(?:console-token|secrets\.local\.json|\.ssh|\.gemini|_private-screen)(?:\/|$)/i.test(item.path)) continue;
+        const ext = path.extname(item.path).toLowerCase();
+        const file = artifact(item.path);
+        if (mediaTypes[ext]) {
+          const st = fs.statSync(file);
+          snapshots.set(item.path, [st.size, st.mtimeMs, st.ino].join('/'));
+          if (ext !== '.svg') continue;
+        }
+        if (item.size > LIMIT || (isCustomRoot && (count >= 60 || total + item.size > mediaLimit))) continue;
+        const bytes = fs.readFileSync(file);
+        if (bytes.includes(0) || !Buffer.from(bytes.toString()).equals(bytes)) continue;
+        total += bytes.length;
+        if (total > 16 * 1024 * 1024) throw Error('脚本书桌快照超过 16 MB');
+        files[item.path] = bytes.toString();
+        count++;
       }
-      try { files[item.path] = readText(artifact(item.path)); } catch { if (!isCustomRoot) throw Error('读取书桌文件失败'); }
-    }
-    if (isCustomRoot && entryFile && !Object.hasOwn(files, entryFile)) {
-      files[entryFile] = code;
     }
     busy = true;
     try {
-      const { writes, ...result } = await executeDeskScript({
+      const { writes, binaryWrites = {}, ...result } = await executeDeskScript({
         lang, code, files, input, nodeBin, pythonBin, deskRoot, timeoutMs,
       });
-      const entries = Object.entries(writes);
+      const entries = [...Object.entries(writes), ...Object.entries(binaryWrites).map(([rel, data]) =>
+        [rel, checkMedia(rel, data)])];
       const targets = new Set();
       for (const [rel, content] of entries) {
-        checkText(content);
+        if (!Buffer.isBuffer(content)) checkText(content);
         const target = artifact(rel, { write: true });
         const canonical = process.platform === 'win32' ? target.toLowerCase() : target;
         for (const other of targets) {
@@ -208,12 +257,15 @@ export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nod
         }
         targets.add(canonical);
         const key = path.relative(deskRoot, target).split(path.sep).join('/');
-        if ((fs.existsSync(target) ? readText(target) : undefined) !== files[key])
+        const st = fs.statSync(target, { throwIfNoEntry: false });
+        if (snapshots.has(key) ? !st || snapshots.get(key) !== [st.size, st.mtimeMs, st.ino].join('/')
+          : (st ? readText(target) : undefined) !== files[key])
           throw Error('书桌文件已变化，请重新运行');
       }
       for (const [rel, content] of entries) {
         if (!fs.existsSync(artifact(rel, { write: true }))) result.createdFiles.push(rel);
-        writeFile(rel, content);
+        if (Buffer.isBuffer(content)) writeBinaryFile(rel, content);
+        else writeFile(rel, content);
       }
       traceHub?.record({ channel: 'system', stage: 'info', summary: '书桌脚本' + (result.ok ? '完成' : '失败'),
         meta: { lang, durationMs: result.durationMs, timedOut: result.timedOut } });
@@ -221,6 +273,6 @@ export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nod
     } finally { busy = false; }
   }
 
-  return { deskRoot, resolveSafePath, listFiles, readFile, writeFile, appendFile, deleteFile, mkdir,
+  return { deskRoot, readBinaryFile, writeBinaryFile, resolveSafePath, listFiles, readFile, writeFile, appendFile, deleteFile, mkdir,
     listProjects, createProject, getProject, updateProject, buildDeskSummaryForPrompt, runScript };
 }

@@ -54,11 +54,33 @@
         pane.textContent = '读取中…';
         try {
           const content = await preview(item);
-          if (version === previewVersion) pane.textContent = content || '（空）';
+          if (version !== previewVersion) return;
+          if (content instanceof Element) pane.replaceChildren(content);
+          else pane.textContent = content || '（空）';
         } catch (e) { if (version === previewVersion) pane.textContent = e.message; }
       };
       target.append(b);
     }
+  }
+  async function previewFile({ path }) {
+    const query = new URLSearchParams({ path });
+    if (!/\.(png|jpe?g|webp|gif|svg|wav|mp3|html?)$/i.test(path))
+      return (await api('/api/desk/file?' + query)).content;
+    const html = /\.html?$/i.test(path);
+    const audio = /\.(wav|mp3)$/i.test(path);
+    const view = document.createElement(html ? 'iframe' : audio ? 'audio' : 'img');
+    view.title = path;
+    view.style.cssText = 'display:block;max-width:100%;max-height:310px;margin:auto;border:0';
+    if (html) {
+      view.setAttribute('sandbox', '');
+      view.width = '100%';
+      view.height = '300';
+    } else if (audio) view.controls = true;
+    else view.alt = path;
+    view.onerror = () => toast('无法预览 ' + path, true);
+    query.set('token', window.__XJ_TOKEN__);
+    view.src = '/api/desk/raw?' + query;
+    return view;
   }
   async function loadDesk() {
     if ($('reloadDesk').disabled) return;
@@ -69,8 +91,7 @@
       $('deskPreview').textContent = '';
       deskItems('deskProjects', projects, p => p.title + ' · ' + p.status, p =>
         [p.title, p.goal, ...p.notes.map(n => n.text), p.nextStep && '下一步 ' + p.nextStep, ...p.artifacts].filter(Boolean).join('\n'));
-      deskItems('deskFiles', files, f => f.path, async f =>
-        (await api('/api/desk/file?path=' + encodeURIComponent(f.path))).content);
+      deskItems('deskFiles', files, f => f.path, previewFile);
     } catch (e) { toast(e.message, true); }
     finally { $('reloadDesk').disabled = false; }
   }
@@ -79,6 +100,124 @@
     $('deskPanel').ontoggle = e => { if (e.target.open) void loadDesk(); };
     $('reloadDesk').onclick = loadDesk;
     void loadLevel();
+  }
+
+  // Open Ocean. User-authored text stays in text nodes, including Markdown.
+  function node(tag, value = '') {
+    const el = document.createElement(tag);
+    el.textContent = value;
+    return el;
+  }
+  function card(title, meta, ...details) {
+    const item = node('article');
+    item.append(node('small', meta), node('h4', title));
+    for (const line of details.filter(Boolean)) item.append(node('p', line));
+    return item;
+  }
+  function list(id, rows, empty, render) {
+    const target = $(id);
+    target.replaceChildren(...rows.map(render));
+    if (!rows.length) target.textContent = empty;
+  }
+  const stamp = at => new Date(at).toLocaleString('zh-CN', {
+    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  });
+  let galleryVersion = 0;
+  function renderSpace({ space }) {
+    document.body.dataset.accent = space.themeAccent;
+    window.setSpacePortrait?.(space.preferredMoodAsset);
+    $('spaceStatus').textContent = space.statusLine || '小鲸的个人空间';
+    $('spaceBio').textContent = space.bio || '还没有写下简介';
+    list('spacePosts', space.blogPosts, '还没有发表随笔', p =>
+      card(p.title, [stamp(p.createdAt), p.mood].filter(Boolean).join(' · '), p.body));
+    const pane = $('spacePreview');
+    galleryVersion++;
+    pane.replaceChildren();
+    list('spaceGallery', space.pinnedArtifacts, '还没有从书桌置顶作品', path => {
+      const button = node('button');
+      button.title = path;
+      button.append(node('small', path.split('.').pop().toUpperCase()), node('strong', path.split('/').pop()));
+      button.onclick = async () => {
+        const version = ++galleryVersion;
+        for (const other of $('spaceGallery').children) other.setAttribute('aria-pressed', String(other === button));
+        pane.textContent = '正在打开…';
+        try {
+          const content = await previewFile({ path });
+          if (version === galleryVersion) pane.replaceChildren(typeof content === 'string' ? node('pre', content) : content);
+        } catch (e) { if (version === galleryVersion) pane.textContent = e.message; }
+      };
+      return button;
+    });
+  }
+  function renderGoals({ goals }) {
+    const labels = { active: '进行中', completed: '已完成', abandoned: '已停止', paused: '已暂停' };
+    list('lifeGoals', goals, '还没有长期目标', g => card(g.title, labels[g.status] || g.status,
+      g.description, g.checkpoint?.stepSummary || g.progressNotes?.at(-1),
+      g.checkpoint?.nextAction && '下一步 · ' + g.checkpoint.nextAction,
+      g.checkpoint?.artifacts?.join(' · ')));
+  }
+  function renderLife({ entries }) {
+    const today = new Date().toDateString();
+    list('lifeTimeline', entries, '还没有自主活动记录', e => card(
+      e.chosenGoal || e.summary, (new Date(e.at).toDateString() === today ? '今天 · ' : '') + stamp(e.at),
+      e.chosenGoal && e.summary?.split(' · ').slice(1).join(' · '),
+      e.artifacts?.join(' · '), e.nextPlan && '接下来 · ' + e.nextPlan, e.shareReason));
+  }
+  function renderRequests({ requests }) {
+    const labels = { pending: '待处理', approved: '已批准', rejected: '已拒绝' };
+    list('capabilityRequests', requests, '没有能力申请', r => {
+      const item = card(r.name, labels[r.status] + ' · ' + r.suggestedType, r.reason);
+      if (r.status !== 'pending') return item;
+      const actions = node('div');
+      actions.className = 'row gap-8';
+      for (const decision of ['approve', 'reject']) {
+        const approve = decision === 'approve';
+        const btn = node('button', approve ? '批准' : '拒绝');
+        btn.className = 'btn btn-sm ' + (approve ? 'btn-primary' : 'btn-ghost');
+        btn.onclick = async () => {
+          for (const b of actions.children) b.disabled = true;
+          try {
+            await api('/api/capabilities/requests/resolve', { method: 'POST', body: { id: r.id, decision } });
+            toast(approve ? '已批准申请，服务仍需单独配置' : '已拒绝申请');
+          } catch (e) { toast(e.message, true); }
+          finally {
+            for (const b of actions.children) b.disabled = false;
+            await refresh('requests');
+          }
+        };
+        actions.append(btn);
+      }
+      item.append(actions);
+      return item;
+    });
+  }
+  const panels = {
+    profile: ['/api/space', 'spaceStatus', renderSpace],
+    goals: ['/api/life-goals', 'lifeGoals', renderGoals],
+    journal: ['/api/life-journal', 'lifeTimeline', renderLife],
+    requests: ['/api/capabilities/requests', 'capabilityRequests', renderRequests],
+    catalog: ['/api/mcp/catalog', 'mcpCatalog', ({ catalog }) =>
+      list('mcpCatalog', catalog, '暂无推荐', c => card(c.name, c.transport, c.guidance, c.tools.map(t => t.name).join(' · ')))],
+  };
+  const versions = {};
+  async function refresh(tab) {
+    const keys = tab === 'space' ? ['profile', 'goals', 'journal'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
+    await Promise.all(keys.map(async key => {
+      const [url, id, render] = panels[key];
+      const version = versions[key] = (versions[key] || 0) + 1;
+      try {
+        const data = await api(url);
+        if (versions[key] === version) render(data);
+      } catch (e) {
+        if (versions[key] === version) $(id).textContent = '加载失败 · ' + e.message;
+      }
+    }));
+  }
+  if ($('tab-space')) {
+    window.XJOcean = { refresh };
+    $('reloadSpace').onclick = () => refresh('space');
+    $('btnRefreshOverview').addEventListener('click', () => refresh('profile'));
+    void refresh('profile');
   }
 
   function stopSpeakingNow() {

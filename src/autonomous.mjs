@@ -1,3 +1,5 @@
+import { createLifeGoals } from './life-goals.mjs';
+import { appendLifeJournal } from './life-journal.mjs';
 /**
  * 独立自主唤醒循环（替代 DSH 定时 wake，完全本地可观测、默认关闭）。
  *
@@ -111,15 +113,28 @@ export function createAutonomousLoop({
     nextWakePlan = plan;
   }
 
+  const lifeGoals = createLifeGoals({ dataDir: configStore.dataDir, clock });
+  if (nextWakePlan && !lifeGoals.listGoals().some(g => g.title === nextWakePlan.goal && g.schedule.nextRunAt === nextWakePlan.at)) {
+    lifeGoals.createGoal({ title: nextWakePlan.goal, schedule: { nextRunAt: nextWakePlan.at } });
+  }
+  function syncPlan() {
+    const first = lifeGoals.listGoals().filter(g => g.status === 'active')
+      .sort((a, b) => a.schedule.nextRunAt.localeCompare(b.schedule.nextRunAt))[0];
+    const plan = first ? { at: first.schedule.nextRunAt, goal: first.title } : null;
+    if (JSON.stringify(nextWakePlan) !== JSON.stringify(plan)) savePlan(plan);
+  }
+  syncPlan();
+
   function scheduleWake({ delayMinutes, goal }) {
     const minutes = Number(delayMinutes);
     if (!Number.isFinite(minutes) || minutes < 15 || minutes > 180 || typeof goal !== 'string' || !goal.trim()) {
       throw Error('请指定 15–180 分钟及明确目标');
     }
     const at = new Date(clock().getTime() + minutes * 60000).toISOString();
-    savePlan({ at, goal: goal.trim().slice(0, 500) });
+    const created = lifeGoals.createGoal({ title: goal, schedule: { nextRunAt: at } });
+    syncPlan();
     if (running) scheduleNextWake();
-    return { ...nextWakePlan };
+    return { at, goal: created.title };
   }
 
   const outboxFile = path.join(configStore.dataDir, 'proactive-outbox.json');
@@ -242,7 +257,22 @@ export function createAutonomousLoop({
 
   async function runWakeOnce(opts = {}) {
     if (inFlight) return inFlight;
-    inFlight = executeWakeOnce(opts).finally(() => { inFlight = null; });
+    const reason = opts.fromTimer ? 'timer' : opts.forcePush ? 'push' : opts.forceReflect ? 'reflection' : 'manual';
+    const defaults = { taskCompleted: false, artifactsCreated: false, wantsToShare: false, shareAllowed: false, shareSucceeded: false };
+    let outcome = { ...defaults, mode: 'error' };
+    inFlight = executeWakeOnce(opts).then(result => {
+      outcome = { ...defaults, ...result };
+      lastResult = outcome;
+      return outcome;
+    }).finally(() => {
+      inFlight = null;
+      try {
+        appendLifeJournal(configStore.dataDir, outcome, reason, clock().toISOString());
+      } catch {
+        traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '生活记录写入失败' });
+      }
+      if (running && agentToolbox) scheduleNextWake({ deferOverdue: true });
+    });
     return inFlight;
   }
 
@@ -268,7 +298,7 @@ export function createAutonomousLoop({
         correlationId: corrId,
         channel: 'autonomous',
         stage: 'info',
-        summary: `内在驱力仲裁：${autonomyDecision.focus}（${autonomyDecision.reason} · 心情「${autonomyDecision.state.mood}」）`,
+        summary: `内在驱力仲裁：${autonomyDecision.focus}（${autonomyDecision.reason} · 心情「${autonomyDecision.state?.mood || "未知"}」）`,
       });
     }
 
@@ -325,6 +355,7 @@ export function createAutonomousLoop({
 
     const planning = Boolean(agentToolbox && useLlm && !forcePush && !forceReflect
       && withBili === null && withBrowse === null && (!newOwnerDmKeys.length || ownerQuiet()));
+    const chosen = planning ? lifeGoals.pickDueGoals(clock())[0] : null;
     const skipIdleNoCuriosity = !planning && fromTimer && !forcePush && !quietNow && withBrowse === null && withBili === null
       && newOwnerDmKeys.length === 0 && autonomyDecision?.focus === 'idle_rest';
     if (skipIdleNoCuriosity) {
@@ -533,7 +564,6 @@ export function createAutonomousLoop({
           }
         }
       }
-      lastResult = result;
       return result;
     }
 
@@ -656,7 +686,7 @@ export function createAutonomousLoop({
 
     const ownerPrivateKeys = ['direct', 'pet', ...(cfg.qq?.ownerQQ ? [`private:${cfg.qq.ownerQQ}`] : [])];
     const autoRecallQuery = [
-      planning ? nextWakePlan?.goal : '',
+      chosen?.title || '',
       browseResult?.ok ? browseResult.topic : '',
       browseResult?.ok ? browseResult.picked?.title : '',
       ...extraBrowseResults.map((eb) => eb?.topic || ''),
@@ -716,12 +746,12 @@ export function createAutonomousLoop({
       ].filter(Boolean).join('\n\n'),
     });
 
-    const willExecuteProspective = !(sharedBvids.length && biliVideos.length)
+    const willExecuteProspective = !chosen && !(sharedBvids.length && biliVideos.length)
       && !isProactiveBiliShare
       && !newOwnerDmKeys.length
       && autonomyDecision?.focus === 'prospective_followup'
       && Boolean(autonomyDecision?.dueIntents?.length);
-    const executedIntentId = willExecuteProspective ? String(autonomyDecision.dueIntents[0]?.id || '') : '';
+    const executedIntentId = chosen?.intentId || (willExecuteProspective ? String(autonomyDecision.dueIntents[0]?.id || '') : '');
 
     const wakeUserMsg = (sharedBvids.length && biliVideos.length)
       ? '老爹刚在 B 站私信给你发了上面那个视频（见下方已看详情与来往私信）。顺着他发这视频的意思自然回 1～3 句真想法或吐槽，不要报菜名，也不用 ** 或套话。'
@@ -756,33 +786,60 @@ export function createAutonomousLoop({
     let llmRes;
     if (planning) {
       const state = autonomyDecision?.state || personaAutonomy?.load?.() || {};
-      const previous = nextWakePlan;
+      const previous = chosen;
       const context = [
         '自主醒来。按自己的兴趣选择行动，也可以休息。把成果保存到书桌、项目或记忆，可用 schedule_wake 留下下一步。最终回复只作内心记录。',
         '心情与驱力 ' + JSON.stringify({ mood: state.mood, drives: state.drives, focus: autonomyDecision?.focus }),
         '书桌与活跃项目 ' + (agentToolbox.deskSummary?.() || '暂无'),
-        previous && '上次留下的目标 ' + previous.goal,
-        executedIntentId && '待办 ' + autonomyDecision.dueIntents[0].action,
+        previous && '本轮执行以下到期目标，按断点继续。未完成请用 goal_manage 保存断点并输出 [[PENDING]]，完成后直接答复。\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous] }),
+        willExecuteProspective && '待办 ' + autonomyDecision.dueIntents[0].action,
         (quietNow || ownerQuiet() || pushBlockedByQuota)
           ? '现在不宜打扰老爹，继续做自己的事，留待以后分享。'
           : '有值得分享的成果才用 send_owner_message 提交给老爹。',
       ].filter(Boolean).join('\n');
       llmRes = await agentToolbox.runToolLoop({
         scope: 'autonomous', systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
-        messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake,
-        queueOwnerMessage({ text, preferVoice, artifactSummary }) {
+        messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake, lifeGoals,
+        queueOwnerMessage({ text, preferVoice, artifactSummary, imagePath }) {
           if (outbound || !text?.trim()) throw Error('消息为空或本轮已提交');
-          outbound = { text: [text, artifactSummary].filter(Boolean).join('\n'), preferVoice: typeof preferVoice === 'boolean' ? preferVoice : undefined };
+          outbound = { imagePath, text: [text, artifactSummary].filter(Boolean).join('\n'), preferVoice: typeof preferVoice === 'boolean' ? preferVoice : undefined };
           return { queued: true, delivered: false };
         },
       });
-      if (previous && previous === nextWakePlan && Date.parse(previous.at) <= clock().getTime()) savePlan(null);
       if (llmRes.text && !llmRes.exhausted && !/^无[须需]打扰/.test(llmRes.text)) {
-        innerThoughts.addThought({ topic: previous?.goal || '自主活动', thought: llmRes.text.slice(0, 420), motivation: 0.55, source: 'agent' });
+        innerThoughts.addThought({ topic: previous?.title || '自主活动', thought: llmRes.text.slice(0, 420), motivation: 0.55, source: 'agent' });
       }
     } else {
       llmRes = await chat({ system: promptPack.prompt, messages: [{ role: 'user', content: wakeUserMsg }] });
     }
+
+    const rows = llmRes.results || [];
+    const budgetExhausted = Boolean(llmRes.exhausted || llmRes.budgetExhausted);
+    const artifacts = rows.filter(r => r.ok && (r.name === 'desk_write' || (r.name === 'project_manage' && ['create', 'update'].includes(r.action))))
+      .flatMap(r => r.result?.artifacts || [r.result?.path || r.result?.title]).filter(Boolean);
+    const saved = rows.findLast(r => r.ok && r.name === 'goal_manage' && r.action === 'checkpoint');
+    let target = chosen || saved?.result;
+    const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
+    const pending = /\[\[PENDING\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
+    const taskCompleted = !budgetExhausted && (current?.status === 'completed' ||
+      (!pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
+        && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning)));
+    if (planning) {
+      if (budgetExhausted || pending) {
+        target ||= lifeGoals.createGoal({ title: willExecuteProspective ? autonomyDecision.dueIntents[0].action : '继续上次自主活动',
+          intentId: executedIntentId, description: '根据上次工具结果继续，避免重复执行。' });
+        const cp = current?.checkpoint;
+        if (!current || current.status === 'active') lifeGoals.saveCheckpoint(target.id, {
+          stepSummary: [cp?.stepSummary, llmRes.progressSummary].filter(Boolean).join('；').slice(-1200),
+          nextAction: cp?.nextAction || '核对上次成果，继续完成剩余步骤',
+          artifacts: [...new Set([...(cp?.artifacts || []), ...artifacts])],
+        });
+      } else if (chosen && taskCompleted && current?.schedule.nextRunAt === chosen.schedule.nextRunAt) {
+        lifeGoals.completeRun(chosen.id, clock());
+      }
+      syncPlan();
+    }
+    if (taskCompleted && executedIntentId) personaAutonomy?.markIntentFired?.([executedIntentId]);
 
     const parsedIntents = parseIntentDirectives(planning ? '无须打扰' : llmRes.text || '');
     const parsedMood = parseMoodDirectives(parsedIntents.cleanedText || '');
@@ -848,6 +905,7 @@ export function createAutonomousLoop({
     // 分流发送：逛 B 站看的视频走「B 站专属私信」，其余非 B 站发现才按配置走 QQ 私信（均带每日上限与冷却防刷屏）
     let biliDmPushed = false;
     let qqPushed = false;
+    let shareAllowed = false;
     let pushSkipReason = templateDriftBlocked || '';
     const isBiliShare = biliVideos.length > 0
       || newOwnerDmKeys.length > 0
@@ -898,6 +956,7 @@ export function createAutonomousLoop({
         pushSkipReason = '语义与近期已发分享过高重复（已拦截）';
         traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'filtered', summary: pushSkipReason });
       } else if (canSendBiliDm) {
+        shareAllowed = true;
         try {
           const sent = await biliExplorer.sendOwnerDm(replyText, {
             protectedIds: [...(cfg.qq?.protectedIds || []), ...(cfg.qq?.ownerQQ ? [cfg.qq.ownerQQ] : [])],
@@ -935,13 +994,14 @@ export function createAutonomousLoop({
           traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', level: 'warn', summary: `B 站主动私信失败：${pushSkipReason}` });
         }
       } else if (canSendQq) {
+        shareAllowed = true;
         try {
           const dailyProactiveVoiceCount = todayPushes.filter(p => p.medium === 'voice').length;
           const mood = livePersona?.mood || '';
           const preferVoice = outbound?.preferVoice ?? chooseExpressionMedium({
             mood, text: replyText, channel: 'qq_owner_private', isProactive: true, hour: shanghaiHour(sendTime), dailyProactiveVoiceCount, config: cfg,
           }) === 'voice';
-          const sent = await qqService.sendOwnerMessage(replyText, { correlationId: corrId, preferVoice, mood, dailyProactiveVoiceCount });
+          const sent = await qqService.sendOwnerMessage(replyText, { correlationId: corrId, preferVoice, imagePath: outbound?.imagePath, mood, dailyProactiveVoiceCount });
           if (!sent?.ok) pushSkipReason = sent?.reason || 'qq_send_failed';
           if (sent?.ok) {
             qqPushed = true;
@@ -988,11 +1048,17 @@ export function createAutonomousLoop({
     if (browseResult?.ok) personaAutonomy?.stepDrives?.({ event: 'browsed' });
     if (biliDmPushed || qqPushed) {
       personaAutonomy?.stepDrives?.({ event: 'pushed' });
-      if (executedIntentId && personaAutonomy?.markIntentFired) {
-        personaAutonomy.markIntentFired([executedIntentId]);
-      }
+
     }
+    const outcome = {
+      taskCompleted, artifactsCreated: artifacts.length > 0, artifacts, budgetExhausted,
+      wantsToShare: planning ? Boolean(outbound) : Boolean(templateDriftBlocked || !wantsSilence),
+      shareAllowed, shareSucceeded: biliDmPushed || qqPushed,
+      chosenGoal: target?.title || (willExecuteProspective ? autonomyDecision.dueIntents[0].action : ''),
+      toolsUsed: rows.map(r => r.name), nextPlan: nextWakePlan?.goal || '',
+    };
     const entry = {
+      ...outcome,
       id: corrId,
       at: lastWakeAt,
       text: replyText,
@@ -1007,7 +1073,7 @@ export function createAutonomousLoop({
     const box = readOutbox();
     box.push(entry);
     writeOutbox(box);
-    return finishWake({ at: lastWakeAt, mode: planning ? 'agent_wake' : 'llm_wake', steps: llmRes.steps, entry, biliDmPushed, qqPushed, biliCount: biliVideos.length });
+    return finishWake({ ...outcome, at: lastWakeAt, mode: planning ? 'agent_wake' : 'llm_wake', steps: llmRes.steps, entry, biliDmPushed, qqPushed, biliCount: biliVideos.length });
   }
 
   async function sendMorningBriefOnce({ force = false, useLlm = null, now = Date.now() } = {}) {
@@ -1162,7 +1228,9 @@ export function createAutonomousLoop({
         requestedReason,
       })
       : { minutes: baseMins, reason: '默认定时节律', selfChosen: false };
+    syncPlan();
     const chosen = agentToolbox && cfg.autonomous?.useLlmOnWake
+      && Date.parse(nextWakePlan?.at) <= clock().getTime() + plan.minutes * 60000
       && (!deferOverdue || Date.parse(nextWakePlan?.at) > clock().getTime()) && nextWakePlan;
     const delayMs = chosen ? Math.max(0, Date.parse(chosen.at) - clock().getTime()) : plan.minutes * 60000;
     nextWakeAt = chosen ? chosen.at : new Date(clock().getTime() + delayMs).toISOString();
@@ -1244,7 +1312,7 @@ export function createAutonomousLoop({
     };
   }
 
-  function refreshSchedule() { if (running) scheduleNextWake(); }
+  function refreshSchedule() { syncPlan(); if (running) scheduleNextWake(); }
 
   return { start, stop, refreshSchedule, scheduleWake, runWakeOnce, triggerWake: runWakeOnce, sendMorningBriefOnce, recordOwnerReply, status, inspectLocalState, innerThoughts };
 }

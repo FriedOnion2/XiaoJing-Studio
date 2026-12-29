@@ -224,8 +224,9 @@ export function createXiaoJingApp({
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
   const agentToolbox = createAgentToolbox({
-    desk: xiaojingDesk, selfSkills, webExplorer, biliExplorer, memory: memoryEngine,
+    desk: xiaojingDesk, visionEngine, stickerStore, selfSkills, webExplorer, egoExplorer, biliExplorer, memory: memoryEngine,
     reminders: { addReminder: args => reminderService.addReminder(args) },
+    onGoalsChange: () => autonomousLoop.refreshSchedule(),
     scheduleWake: args => autonomousLoop.scheduleWake(args),
     mcpClient, personaAutonomy, configStore, traceHub,
   });

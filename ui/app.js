@@ -6,6 +6,7 @@
 
   const TAB_TITLES = {
     chat: '对话舱',
+    space: '小鲸的空间',
     persona: '人格调校',
     memory: '记忆连续性',
     models: '模型与额度',
@@ -83,6 +84,7 @@
     document.querySelectorAll('.tab-panel').forEach((sec) => {
       sec.classList.toggle('active', sec.id === `tab-${tab}`);
     });
+    if (tab === 'space' || tab === 'models') void window.XJOcean?.refresh(tab);
     if (tab === 'persona') void loadPersonaInspect();
     if (tab === 'memory') void loadMemoryList();
     if (tab === 'diagnostics') void loadTraces();
@@ -148,6 +150,7 @@
         state.traces.unshift(entry);
         if (state.traces.length > 200) state.traces.length = 200;
         if (state.activeTab === 'diagnostics') renderTraceList();
+        if (entry?.meta?.spaceUpdated) void window.XJOcean?.refresh('profile');
         if (entry?.stage === 'reminder_due' && entry?.summary) {
           showToast(entry.summary);
         }
@@ -176,6 +179,13 @@
     }
   }
 
+  let preferredAsset = null;
+  window.setSpacePortrait = name => {
+    if (preferredAsset === name) return;
+    preferredAsset = name;
+    if (state.stage) renderStage(state.stage);
+  };
+
   function renderStage(stage) {
     const s = stage || { enabled: state.overview?.config?.ui?.stageEnabled !== false, idle: { exists: false }, speaking: { exists: false }, hasAny: false, hasCustom: false };
     state.stage = s;
@@ -184,8 +194,13 @@
     if ($('btnToggleStage')) $('btnToggleStage').textContent = enabled ? '隐藏立绘' : '显示立绘';
     $('btnClearStage')?.classList.toggle('hidden', !s.hasCustom);
 
-    setMediaSrc($('stageIdleVideo'), s.idle?.kind === 'video' ? s.idle.url : '');
-    setMediaSrc($('stageIdleImg'), s.idle?.kind === 'image' ? s.idle.url : '');
+    const idle = preferredAsset ? {
+      exists: true, kind: /\.(mp4|webm)$/i.test(preferredAsset) ? 'video' : 'image',
+      url: '/character/' + encodeURIComponent(preferredAsset),
+    } : s.idle;
+    state.displayIdle = idle;
+    setMediaSrc($('stageIdleVideo'), idle?.kind === 'video' ? idle.url : '');
+    setMediaSrc($('stageIdleImg'), idle?.kind === 'image' ? idle.url : '');
     setMediaSrc($('stageSpeakingVideo'), s.speaking?.kind === 'video' ? s.speaking.url : '');
     setMediaSrc($('stageSpeakingImg'), s.speaking?.kind === 'image' ? s.speaking.url : '');
     setStageSpeaking(state.stageSpeaking);
@@ -199,7 +214,7 @@
     $('stageFrame')?.classList.toggle('is-speaking', state.stageSpeaking);
     const s = state.stage || {};
     const useSpeak = state.stageSpeaking && s.speaking?.exists;
-    const active = useSpeak ? s.speaking : (s.idle?.exists ? s.idle : null);
+    const active = useSpeak ? s.speaking : (state.displayIdle?.exists ? state.displayIdle : null);
     $('stageIdleVideo')?.classList.toggle('hidden', !(active && !useSpeak && active.kind === 'video'));
     $('stageIdleImg')?.classList.toggle('hidden', !(active && !useSpeak && active.kind === 'image'));
     $('stageSpeakingVideo')?.classList.toggle('hidden', !(active && useSpeak && active.kind === 'video'));
@@ -1242,6 +1257,7 @@
       });
       const res = await api('/api/stage/import', { method: 'POST', body: { slot: state.stageImportSlot, dataUrl, fileName: file.name } });
       renderStage(res.stage);
+      await window.XJOcean?.refresh('profile');
       await loadOverview({ applyForms: false, force: true });
       showToast(`已导入自定义${state.stageImportSlot === 'speaking' ? '说话' : '待机'}立绘`);
     });
@@ -1249,6 +1265,7 @@
       if (!confirm('确认清除自定义导入的立绘文件？')) return;
       const res = await api('/api/stage/clear', { method: 'POST', body: { slot: 'all' } });
       renderStage(res.stage);
+      await window.XJOcean?.refresh('profile');
       await loadOverview({ applyForms: false, force: true });
       showToast('已清除自定义立绘');
     });

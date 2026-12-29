@@ -16,7 +16,7 @@ for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).sort())
       if (!id || ids.has(id) || !kind) throw Error('场景 ID 缺失、重复或缺少评分项');
       ids.add(id);
       Object.assign(row, { id, kind, targetPhase });
-      if (['v1.3-p1', 'v1.3-p2', 'v1.4-p3', 'v1.4', 'v1.5-a', 'v1.5-b', 'v1.5-c'].includes(targetPhase)) {
+      if (['v1.3-p1', 'v1.3-p2', 'v1.4-p3', 'v1.4', 'v1.5-a', 'v1.5-b', 'v1.5-c', 'v1.6'].includes(targetPhase)) {
         await grade(scenario);
         row.status = 'PASS';
       } else throw Error('未知阶段 ' + targetPhase);
