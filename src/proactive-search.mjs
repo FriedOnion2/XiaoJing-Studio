@@ -529,11 +529,17 @@ export async function runChatWithProactiveSearch({
     const promptPack = personaEngine.buildSystemPrompt({
       channel: personaChannel, useAgentTools: true, memoryBlock, extraContext: initialOnline?.text || '', queryText: queryText || userText,
     });
+    const isExplicitWork = Boolean(wantsAgentTask(userText) || wantsAgentFollowup(userText, messages) || agentToolbox.hasMatchingSkill?.(userText));
+    let toolCallRound = 0;
     // Buffer intermediate calls, including on the direct SSE route.
     const result = await agentToolbox.runToolLoop({
       messages, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
       systemPrompt: promptPack.prompt,
-      llmChat: opts => llmEngine.chat({ ...opts, channel, role, providerId, correlationId }),
+      llmChat: opts => {
+        const useWorkRole = isExplicitWork || toolCallRound > 0;
+        toolCallRound += 1;
+        return llmEngine.chat({ ...opts, channel, role: useWorkRole ? 'thinking' : role, providerId: useWorkRole ? '' : providerId, correlationId });
+      },
     });
     return { result, promptPack, onlineInfo: initialOnline?.info || null, proactiveTriggered: false,
       roundsUsed: result.steps, lookupsUsed: 0, directive: null, directives: [] };
