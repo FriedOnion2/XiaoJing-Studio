@@ -1,10 +1,53 @@
+import { AUTONOMY_PRESETS, resolveEffectiveAutonomy } from '../config.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
+  configStore, autonomousLoop, xiaojingDesk,
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
   const sessionBootMs = Date.now();
+  function sendLevel(res, cfg) {
+    const effective = resolveEffectiveAutonomy(cfg);
+    sendJson(res, 200, { ok: true, level: effective.autonomyLevel, effective });
+  }
   return [
+    ['GET /api/autonomy/level', async (_req, res) => sendLevel(res, configStore.load())],
+    ['POST /api/autonomy/level', async (req, res) => {
+      const body = await readJsonBody(req);
+      const level = body?.level ?? body?.autonomyLevel;
+      if (typeof level !== 'string' || !Object.hasOwn(AUTONOMY_PRESETS, level)) {
+        return sendJson(res, 400, { ok: false, error: '无效的自由度档位' });
+      }
+      const cfg = configStore.save({ autonomyLevel: level, ...AUTONOMY_PRESETS[level] });
+      autonomousLoop?.refreshSchedule?.();
+      sendLevel(res, cfg);
+    }],
+    ['GET /api/desk', async (_req, res) => {
+      sendJson(res, 200, { ok: true, files: xiaojingDesk.listFiles(), projects: xiaojingDesk.listProjects() });
+    }],
+    ['GET /api/desk/file', async (_req, res, url) => {
+      const path = url.searchParams.get('path');
+      sendJson(res, 200, { ok: true, path, content: xiaojingDesk.readFile(path, { maxChars: 512 * 1024 }) });
+    }],
+    ['POST /api/desk/project', async (req, res) => {
+      const body = await readJsonBody(req);
+      const project = body.id ? xiaojingDesk.getProject(body.id) : xiaojingDesk.createProject(body);
+      sendJson(res, project ? 200 : 404, { ok: Boolean(project), project });
+    }],
+    ['PATCH /api/desk/project', async (req, res) => {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, { ok: true, project: xiaojingDesk.updateProject(body.id, body) });
+    }],
+    ['POST /api/desk/run', async (req, res, url) => {
+      // Only the authenticated console may dispatch. Never forward chat envelopes.
+      const body = await readJsonBody(req);
+      const fields = ['lang', 'code', 'entryFile', 'timeoutMs', 'input'];
+      if (Object.keys(body).some(key => !fields.includes(key)) ||
+          [...url.searchParams.keys()].some(key => key !== 'token')) {
+        return sendJson(res, 403, { ok: false, error: '仅允许独立舱直接运行书桌脚本' });
+      }
+      sendJson(res, 200, await xiaojingDesk.runScript(body));
+    }],
     ['GET /api/stickers', async (_req, res) => {
       sendJson(res, 200, { ok: true, items: stickerStore.listStickers() });
     }],

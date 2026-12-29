@@ -291,6 +291,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     onDelta = null,
     correlationId = traceHub.newCorrelationId(channel),
     signal = null,
+    textOnly = false,
   }) {
     const gate = budgetLedger.checkGate(channel);
     if (gate.blocked) {
@@ -312,7 +313,10 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     const cfg = configStore.load();
     const { llmCfg } = primaryResolved;
     const now = Date.now();
-    const fallbacks = buildFallbackCandidates(cfg, primaryResolved.provider, role, now);
+    // Public ambient messages must never reach a tool-capable CLI, even on retry.
+    if (textOnly && isAgyCliProvider(primaryResolved.provider)) return { text: '', localOnly: true };
+    const fallbacks = buildFallbackCandidates(cfg, primaryResolved.provider, role, now)
+      .filter(target => !textOnly || !isAgyCliProvider(target.provider));
     // 若未强制指定具体通道，且主通道正处于冷却期（429 或 memory_llm 连续网络熔断）、同时存在健康备选，优先直切备选省去空等
     const primaryCooled = isInCooldown(primaryResolved.provider, now) || isMemoryNetInCooldown(primaryResolved.provider, role, now);
     const healthyFallbacks = fallbacks.filter((f) => !isInCooldown(f.provider, now) && !isMemoryNetInCooldown(f.provider, role, now));

@@ -1,6 +1,9 @@
 import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { createXiaoJingApp } from '../../src/server.mjs';
+import { gradeAutonomy } from './autonomy-grader.mjs';
+import { gradeAgent } from './agent-grader.mjs';
+import { gradeDesk } from './desk-grader.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { createConfigStore } from '../../src/config.mjs';
 import { createSelfEvolutionEngine } from '../../src/self-evolution.mjs';
@@ -73,7 +76,12 @@ export async function grade(s) {
     }
   }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'companion-eval-'));
-  try { await (s.targetPhase === 'v1.4' ? gradePhase4 : s.targetPhase === 'v1.4-p3' ? gradePhase3 : s.targetPhase === 'v1.3-p2' ? gradePhase2 : gradeQq)(s, dir); }
+  try {
+    if (s.targetPhase === 'v1.5-c') return await gradeAutonomy(s, dir);
+    if (s.targetPhase === 'v1.5-b') return await gradeAgent(s, dir);
+    if (s.targetPhase === 'v1.5-a') return await gradeDesk(s, dir);
+    await (s.targetPhase === 'v1.4' ? gradePhase4 : s.targetPhase === 'v1.4-p3' ? gradePhase3 : s.targetPhase === 'v1.3-p2' ? gradePhase2 : gradeQq)(s, dir);
+  }
   finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 

@@ -266,6 +266,7 @@ export function createPersonaEngine(configStore) {
     memoryBlock = '',
     extraContext = '',
     queryText = '',
+    useAgentTools = false,
     allowArchiveDirective = false,
     allowBrowserDirective = false,
     allowFindSourceDirective = false,
@@ -306,7 +307,7 @@ export function createPersonaEngine(configStore) {
       staticParts.push(HUMAN_STYLE_PROTOCOL);
     }
 
-    if (cfg.explore?.enabled !== false && (channel === 'direct' || channel === 'qq_private' || channel === 'qq_group')) {
+    if (!useAgentTools && cfg.explore?.enabled !== false && (channel === 'direct' || channel === 'qq_private' || channel === 'qq_group')) {
       const { maxRounds, maxDirectivesPerRound: maxPerRound, maxTotalLookups: maxLookups } = resolveProactiveSearchLimits(cfg.explore || {});
       const archiveLine = allowArchiveDirective
         ? '\n  [[RECALL_ARCHIVE: 关键词]]（翻查你自己的历史日记、研究笔记与旧会话冷档案，仅限私域）'

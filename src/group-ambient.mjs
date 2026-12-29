@@ -2,13 +2,73 @@
  * QQ 群聊静默滑窗上下文 + 群友轻量印象卡（低信任只读背景）。
  *
  * 原则：
- *   1. 非 @ 群消息仅在内存中保留滑窗（默认每群最近 14 条、30 分钟 TTL），不消耗 LLM，不落长期库；
+ *   1. 未触发冒泡的非 @ 群消息仅在内存中保留滑窗（默认每群最近 14 条、30 分钟 TTL），不消耗 LLM，不落长期库；
  *   2. 群友印象卡按 groupId:userId 持久化在 <dataDir>/group-profiles.json，仅作低信任背景参考，
  *      严禁跨入私域或覆盖核心原则。
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { atomicWriteFile } from './config.mjs';
+import { atomicWriteFile, resolveEffectiveAutonomy } from './config.mjs';
+
+const joinHistory = new WeakMap();
+const interests = ['鲸落', '鲸鱼', '蓝鲸', '虎鲸', '深海', '海洋生物', '京都动画', '京阿尼', '动漫', '二次元', '大模型', '人工智能', '智能体', '长期记忆', 'AI 绘画', 'LLM'];
+
+// Local replies for installations whose default model is an agent CLI.
+// Never echo arbitrary graph labels or user input into these messages.
+export function localAmbientReply(line) {
+  const options = /鲸落|深海|海洋/.test(line)
+    ? ['我最喜欢鲸落里那些靠骨头生活的小生物了。', '深海里没有阳光，也能长出一整个热闹的小世界。']
+    : /鲸鱼|蓝鲸|虎鲸/.test(line)
+      ? ['说到鲸鱼，我就想去听听它们的歌了。', '你们听过座头鲸唱歌吗？']
+      : /动画|京阿尼|动漫|二次元/.test(line)
+        ? ['我看动画常常会倒回去看背景里的小细节。', '你们看动画更在意画风还是故事呀？']
+        : /大模型|人工智能|智能体|长期记忆|LLM/i.test(line)
+          ? ['我倒是很好奇，怎么让模型知道什么时候该忘记？', '聊到这个，我就想知道它能不能记住上次犯过的错。']
+          : ['这个我也感兴趣，你们是怎么入坑的？', '这个话题我想蹲个后续。'];
+  return options[Math.floor(Math.random() * options.length)];
+}
+
+export function shouldAmbientJoinGroup({
+  groupId, text, senderId, selfNames = ['小鲸'], interestTopics = [], config = {}, now = Date.now(),
+  history,
+} = {}) {
+  const qq = resolveEffectiveAutonomy(config).qq;
+  const id = String(groupId ?? '');
+  const line = String(text ?? '').trim();
+  const skip = { join: false };
+  if (!id || !senderId || qq.groupAmbientJoinEnabled !== true ||
+      !Array.isArray(config.qq?.allowedGroups) || !config.qq.allowedGroups.map(String).includes(id)) return skip;
+  if (line.length < 2 || /[@＠]|\[CQ:|\[\[/i.test(line) ||
+      /^(?:哈|呵|笑死|6|啊|\+1|[\s\p{P}])+$/u.test(line)) return skip;
+
+  const time = Number(now);
+  const cap = Number(qq.groupAmbientMaxPerHour);
+  const gap = Number(qq.groupAmbientMinGapMinutes) * 60000;
+  if (!Number.isFinite(time) || !Number.isInteger(cap) || cap < 1 || !Number.isFinite(gap) || gap < 0) return skip;
+  // One service keeps a stable map across fresh config snapshots.
+  if (!history) {
+    if (!joinHistory.has(config)) joinHistory.set(config, new Map());
+    history = joinHistory.get(config);
+  }
+  const times = history.get(id) || [];
+  const recent = times.filter(t => time - t < 3600000);
+  if (recent.length >= cap || time - times.at(-1) < gap) return skip;
+
+  const topics = typeof interestTopics === 'function' ? interestTopics() : interestTopics;
+  const high = (Array.isArray(topics) ? topics : []).flatMap(t => {
+    if (typeof t === 'string') return [t];
+    if (!t || !(t.weight >= 0.8 || (t.weight == null && t.priority >= 75))) return [];
+    return [t.topic || t.label || t.name];
+  });
+  const lower = line.toLowerCase();
+  const topic = [...high, ...interests].find(t => typeof t === 'string' && t.trim().length >= 2 && lower.includes(t.trim().toLowerCase()));
+  const related = /好奇|喜欢|怎么看|觉得|会不会|有趣|想听|擅长/.test(line)
+    && selfNames.find(n => n && line.includes(n));
+  if (!topic && !related) return skip;
+  // Reserve before model I/O. A rejected reply still consumes the attempt.
+  history.set(id, [...recent, time]);
+  return { join: true, reason: topic ? 'interest' : 'about_self', matchedTopic: topic || related };
+}
 
 const DEFAULT_WINDOW_SIZE = 14;
 const DEFAULT_TTL_MS = 30 * 60 * 1000;

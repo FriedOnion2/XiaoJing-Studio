@@ -497,6 +497,23 @@
 
           <div class="col gap-12">
             <div class="card">
+              <h3>自由度模式切换</h3>
+              <div id="autonomyModes" class="row mt-8" role="group" aria-label="自由度模式">
+                <button class="btn btn-ghost" data-level="conservative">保守</button>
+                <button class="btn btn-ghost" data-level="balanced">平衡</button>
+                <button class="btn btn-ghost" data-level="free">放飞自由</button>
+              </div>
+              <p class="muted mt-8" id="levelSummary" aria-live="polite"></p>
+              <p class="muted">切换会应用整套参数，定时开关保持原状。放飞自由允许通过安全检查的脚本自动运行。</p>
+              <details id="deskPanel">
+                <summary>小鲸书桌与自主项目</summary>
+                <button id="reloadDesk" class="btn btn-ghost btn-sm mt-8">刷新书桌</button>
+                <h4>自主项目</h4><div id="deskProjects" class="col gap-8"></div>
+                <h4>书桌文件</h4><div id="deskFiles" class="col gap-8"></div>
+                <pre id="deskPreview" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto"></pre>
+              </details>
+            </div>
+            <div class="card">
               <div class="row between">
                 <h3>独立自主唤醒循环</h3>
                 <span class="pill pill-muted" id="autoRunPill">待机</span>

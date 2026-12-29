@@ -20,6 +20,7 @@ import { createMemoryLifecycle } from './memory-lifecycle.mjs';
 import { createMemoryEngine } from './memory.mjs';
 import { createBudgetLedger, createLlmEngine } from './llm.mjs';
 import { createQqOneBotService, probeTcpPort } from './qq-onebot.mjs';
+import { createAgentToolbox } from './agent-toolbox.mjs';
 import { createAutonomousLoop } from './autonomous.mjs';
 import { createTtsClient } from './tts.mjs';
 import { createWebExplorer, ensureDomesticNoProxy } from './web-explore.mjs';
@@ -29,6 +30,7 @@ import { createAuthorityExplorer } from './authority-sources.mjs';
 import { createEgoExplorer } from './ego-explorer.mjs';
 import { createInterestLoop } from './interest-loop.mjs';
 import { createSelfSkillsStore } from './self-skills.mjs';
+import { createXiaojingDesk } from './xiaojing-desk.mjs';
 import { createSelfEvolutionEngine } from './self-evolution.mjs';
 import { createHumanVerifyService } from './human-verify.mjs';
 import { createVisionEngine } from './vision.mjs';
@@ -160,7 +162,8 @@ export function createXiaoJingApp({
     ...(spawnImpl ? { spawnImpl } : {}),
   });
   const biliExplorer = createBiliExplorer(traceHub, { fetchImpl, dataDir, videoWatcher });
-  const selfSkills = createSelfSkillsStore({ dataDir, traceHub });
+  const xiaojingDesk = createXiaojingDesk({ dataDir, traceHub });
+  const selfSkills = createSelfSkillsStore({ dataDir, traceHub, xiaojingDesk, configStore });
   const ttsClient = createTtsClient(configStore, { fetchImpl });
   const exploreCache = createExploreCache(dataDir);
   const authorityExplorer = createAuthorityExplorer(traceHub, { fetchImpl });
@@ -220,7 +223,14 @@ export function createXiaoJingApp({
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
+  const agentToolbox = createAgentToolbox({
+    desk: xiaojingDesk, selfSkills, webExplorer, biliExplorer, memory: memoryEngine,
+    reminders: { addReminder: args => reminderService.addReminder(args) },
+    scheduleWake: args => autonomousLoop.scheduleWake(args),
+    mcpClient, personaAutonomy, configStore, traceHub,
+  });
   const qqService = createQqOneBotService({
+    agentToolbox,
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
     groupAmbient, stickerStore, personaAutonomy, ttsClient, systemAudio, getReminderService: () => reminderService,
@@ -229,10 +239,12 @@ export function createXiaoJingApp({
   });
   reminderService = createReminderService({ dataDir, qqService, traceHub });
   autonomousLoop = createAutonomousLoop({
+    agentToolbox,
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, personaAutonomy, traceHub,
   });
 
   const directChatService = createDirectChatService({
+    agentToolbox,
     watchTogether,
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
     memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
@@ -283,7 +295,8 @@ export function createXiaoJingApp({
     ...createEvolutionRoutes({
       selfSkills, selfEvolution,
     }),
-    ...createCompanionRoutes({
+    ...createCompanionRoutes({ configStore, autonomousLoop,
+      xiaojingDesk,
       stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, duplexVoice, agentWatcher, personaAutonomy, traceHub,
     }),
   ]);
@@ -480,6 +493,9 @@ export function createXiaoJingApp({
 
   return {
     server,
+    xiaojingDesk,
+    selfSkills,
+    agentToolbox,
     listen,
     close,
     configStore,

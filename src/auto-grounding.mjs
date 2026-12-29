@@ -59,6 +59,12 @@ export function extractFirstUrl(text) {
   return url;
 }
 
+export function smartSearchHint(explore) {
+  return explore?.enabled !== false && explore?.chatWebSearchDefault === true
+    ? '遇到时效性或不确定的公开事实，主动提炼关键词联网核实。不要搜索私人信息或把聊天原文提交给搜索引擎。'
+    : '';
+}
+
 export function detectOnlineIntent(text, { forceSearch = false, allowBlindWebSearch = false } = {}) {
   const raw = String(text ?? '').trim();
   if (!raw) return null;

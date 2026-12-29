@@ -12,6 +12,75 @@
   const toast = (m, err = false) => window.XJCommon?.showToast?.(m, err);
   const api = (u, o = {}) => window.XJCommon.api(u, o);
 
+  const modes = $('autonomyModes');
+  async function loadLevel(level) {
+    const buttons = modes.querySelectorAll('button');
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+      const data = await api('/api/autonomy/level', level ? { method: 'POST', body: { level } } : {});
+      const { autonomous: a, qq, explore, legacy } = data.effective;
+      buttons.forEach(b => {
+        const active = !legacy && data.level === b.dataset.level;
+        b.setAttribute('aria-pressed', String(active));
+        b.className = active ? 'btn btn-primary' : 'btn btn-ghost';
+      });
+      $('levelSummary').textContent = [
+        legacy ? '沿用原配置' : '', '唤醒基准 ' + a.intervalMinutes + ' 分钟',
+        '外发间隔 ≥ ' + a.minPushIntervalMinutes + ' 分钟', '每日 ≤ ' + a.maxDailyQqPush + ' 次',
+        '工具 ' + a.maxSteps + ' 步', explore.enabled && explore.chatWebSearchDefault ? '智能联网开' : '', qq.groupAmbientJoinEnabled
+          ? '每群每小时 ≤ ' + qq.groupAmbientMaxPerHour + ' 次，间隔 ≥ ' + qq.groupAmbientMinGapMinutes + ' 分钟'
+          : '群冒泡关',
+      ].filter(Boolean).join(' · ');
+      if (level) {
+        $('autoInterval').value = a.intervalMinutes;
+        $('chkAutoUseLlm').checked = a.useLlmOnWake;
+        toast('自由度已保存');
+      }
+    } catch (e) { toast(e.message, true); }
+    finally { buttons.forEach(b => { b.disabled = false; }); }
+  }
+
+  let previewVersion = 0;
+  function deskItems(id, items, label, preview) {
+    const target = $(id);
+    target.textContent = items.length ? '' : '暂无内容';
+    for (const item of items) {
+      const b = document.createElement('button');
+      b.className = 'btn btn-ghost btn-sm';
+      b.textContent = label(item);
+      b.onclick = async () => {
+        const version = ++previewVersion;
+        const pane = $('deskPreview');
+        pane.textContent = '读取中…';
+        try {
+          const content = await preview(item);
+          if (version === previewVersion) pane.textContent = content || '（空）';
+        } catch (e) { if (version === previewVersion) pane.textContent = e.message; }
+      };
+      target.append(b);
+    }
+  }
+  async function loadDesk() {
+    if ($('reloadDesk').disabled) return;
+    $('reloadDesk').disabled = true;
+    try {
+      const { projects, files } = await api('/api/desk');
+      previewVersion++;
+      $('deskPreview').textContent = '';
+      deskItems('deskProjects', projects, p => p.title + ' · ' + p.status, p =>
+        [p.title, p.goal, ...p.notes.map(n => n.text), p.nextStep && '下一步 ' + p.nextStep, ...p.artifacts].filter(Boolean).join('\n'));
+      deskItems('deskFiles', files, f => f.path, async f =>
+        (await api('/api/desk/file?path=' + encodeURIComponent(f.path))).content);
+    } catch (e) { toast(e.message, true); }
+    finally { $('reloadDesk').disabled = false; }
+  }
+  if (modes) {
+    modes.onclick = e => { if (e.target.dataset.level) void loadLevel(e.target.dataset.level); };
+    $('deskPanel').ontoggle = e => { if (e.target.open) void loadDesk(); };
+    $('reloadDesk').onclick = loadDesk;
+    void loadLevel();
+  }
+
   function stopSpeakingNow() {
     try { window.speechSynthesis?.cancel?.(); } catch {}
     document.querySelectorAll('audio').forEach((a) => { try { a.pause(); a.currentTime = 0; } catch {} });

@@ -5,6 +5,7 @@
  *   1. 模型自主指令：模型遇到答不上来的事，单独输出 [[SEARCH: 词]] / [[BILI: 词]] / [[READ_URL: 网址]]；
  *   2. 盲区兜底（非流式通道如 QQ）：若模型忘记发指令而直接说“不知道/查不到/没法上网”，自动反查一次并补答。
  */
+import { wantsAgentTask } from './agent-toolbox.mjs';
 import { gateChatMemory, reconsiderContextBlocks } from './companion-cognition.mjs';
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
@@ -470,6 +471,7 @@ function buildCumulativeContext(blocks, maxChars = 14000) {
 }
 
 export async function runChatWithProactiveSearch({
+  agentToolbox,
   llmEngine,
   personaEngine,
   webExplorer = null,
@@ -515,6 +517,19 @@ export async function runChatWithProactiveSearch({
   onProactiveSearch = null,
 }) {
   const isGroupCtx = personaChannel === 'qq_group' || channel === 'qq_group';
+  if (agentToolbox && !isGroupCtx && wantsAgentTask(userText)) {
+    const promptPack = personaEngine.buildSystemPrompt({
+      channel: personaChannel, useAgentTools: true, memoryBlock, extraContext: initialOnline?.text || '', queryText: queryText || userText,
+    });
+    // Buffer intermediate calls, including on the direct SSE route.
+    const result = await agentToolbox.runToolLoop({
+      messages, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
+      systemPrompt: promptPack.prompt,
+      llmChat: opts => llmEngine.chat({ ...opts, channel, role, providerId, correlationId }),
+    });
+    return { result, promptPack, onlineInfo: initialOnline?.info || null, proactiveTriggered: false,
+      roundsUsed: result.steps, lookupsUsed: 0, directive: null, directives: [] };
+  }
   const archiveEnabled = Boolean(allowArchive && memoryVault && !isGroupCtx);
   const browserEnabled = Boolean(allowBrowser && !isGroupCtx && (egoExplorer || webExplorer));
   const mcpEnabled = Boolean(mcpClient && (allowMcp == null ? !isGroupCtx : allowMcp));

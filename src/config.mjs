@@ -322,6 +322,9 @@ export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found
       allowedGroups: [],
       allowedPrivates: [],
       groupRequireMention: true,
+      groupAmbientJoinEnabled: false,
+      groupAmbientMaxPerHour: 3,
+      groupAmbientMinGapMinutes: 8,
       splitLongReplies: true,
       maxSingleMessageChars: 450,
       protectedIds: [],
@@ -340,6 +343,7 @@ export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found
     },
     autonomous: {
       enabled: false,
+      mode: 'balanced',
       intervalMinutes: 60,
       activeHoursStart: 0,
       activeHoursEnd: 0,
@@ -431,6 +435,42 @@ export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found
   };
 }
 
+function preset(mode, intervalMinutes, minPushIntervalMinutes, maxDailyQqPush, maxSteps, hourly) {
+  const free = mode === 'free';
+  return {
+    autonomous: { mode, intervalMinutes, minPushIntervalMinutes, maxDailyQqPush, maxSteps,
+      useLlmOnWake: free, deskCreationAutoApproved: mode !== 'conservative',
+      scriptAutoApproved: free, decoupleWakeFromPush: free },
+    qq: { groupAmbientJoinEnabled: hourly > 0, groupAmbientMaxPerHour: hourly || 3, groupAmbientMinGapMinutes: 8 },
+    explore: { enabled: true, chatWebSearchDefault: free },
+  };
+}
+
+export const AUTONOMY_PRESETS = {
+  conservative: preset('conservative', 90, 80, 10, 3, 0),
+  balanced: preset('balanced', 60, 45, 18, 6, 1),
+  free: preset('free', 35, 25, 30, 10, 3),
+};
+
+// Project only public controls. Old installations keep their existing wake/tool defaults.
+export function resolveEffectiveAutonomy(cfg = {}) {
+  const explicit = typeof cfg.autonomyLevel === 'string' && Object.hasOwn(AUTONOMY_PRESETS, cfg.autonomyLevel);
+  const level = explicit ? cfg.autonomyLevel : 'conservative';
+  const base = explicit ? AUTONOMY_PRESETS[level] : preset('balanced', 60, 120, 5, 6, 0);
+  const result = { autonomyLevel: level, legacy: !explicit };
+  for (const [section, values] of Object.entries(base)) {
+    result[section] = {};
+    for (const [key, fallback] of Object.entries(values)) {
+      result[section][key] = cfg[section]?.[key] ?? fallback;
+    }
+  }
+  if (!explicit) {
+    result.autonomous.scriptAutoApproved = cfg.autonomous?.scriptAutoApproved ?? true;
+    result.autonomous.maxSteps = cfg.autonomous?.maxSteps ?? AUTONOMY_PRESETS[result.autonomous.mode]?.autonomous?.maxSteps ?? 6;
+  }
+  return result;
+}
+
 export function maskSecret(secret) {
   const s = String(secret ?? '').trim();
   if (!s) return '';
@@ -498,7 +538,9 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
         return defaults;
       }
       lastLoadError = '';
-      return deepMerge(defaults, raw);
+      const baseline = typeof raw.autonomyLevel === 'string' && Object.hasOwn(AUTONOMY_PRESETS, raw.autonomyLevel)
+        ? deepMerge(defaults, AUTONOMY_PRESETS[raw.autonomyLevel]) : defaults;
+      return deepMerge(baseline, raw);
     } catch (err) {
       if (err?.code === 'ENOENT') {
         lastLoadError = '';
@@ -516,7 +558,9 @@ export function createConfigStore({ dataDir = path.join(APP_ROOT, 'data') } = {}
     if (lastLoadError) {
       throw new Error(lastLoadError);
     }
-    const next = deepMerge(current, patch);
+    const switching = typeof patch?.autonomyLevel === 'string' && Object.hasOwn(AUTONOMY_PRESETS, patch.autonomyLevel)
+      && patch.autonomyLevel !== current.autonomyLevel;
+    const next = deepMerge(switching ? deepMerge(current, AUTONOMY_PRESETS[patch.autonomyLevel]) : current, patch);
     backupFile(configFile, 'config');
     atomicWriteFile(configFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
     return next;

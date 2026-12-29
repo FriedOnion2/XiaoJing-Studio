@@ -11,13 +11,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { scanCodeSafety } from './evolution-guard.mjs';
+import { checkDeskScript } from './desk-script.mjs';
 
 function cleanKeywords(list) {
   const arr = Array.isArray(list) ? list : String(list || '').split(/[,，、;\s]+/);
   return [...new Set(arr.map((s) => String(s || '').trim()).filter((s) => s.length >= 2).slice(0, 12))];
 }
 
-export function createSelfSkillsStore({ dataDir, traceHub = null }) {
+export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, xiaojingDesk = null }) {
   const skillsDir = path.join(dataDir, 'self-skills');
   const indexFile = path.join(skillsDir, 'skills.json');
 
@@ -48,6 +49,9 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
     searchTemplate = '',
     author = 'xiaojing',
     autoEnable = false,
+    kind = 'prompt',
+    scriptLang = 'node',
+    scriptCode = '',
   }) {
     const cleanName = String(name || '').trim().slice(0, 48);
     const cleanDesc = String(description || '').trim().slice(0, 200);
@@ -55,7 +59,9 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
     const cleanTpl = String(searchTemplate || '').trim().slice(0, 160);
     const keywords = cleanKeywords(triggerKeywords);
 
-    if (!cleanName || cleanInst.length < 15) {
+    if (!['prompt', 'executable'].includes(kind)) throw Error('未知技能类型');
+    if (kind === 'executable') checkDeskScript(scriptLang, scriptCode);
+    if (!cleanName || (kind === 'prompt' && cleanInst.length < 15)) {
       throw new Error('技能名称不能为空且技能说明至少需要 15 字');
     }
 
@@ -67,12 +73,15 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
     const all = readAll();
     const now = new Date().toISOString();
     const existing = all.find((s) => s.name === cleanName);
-    const nextStatus = (autoEnable && existing?.status !== 'rejected' && existing?.status !== 'disabled')
+    const requiresApproval = kind === 'executable' && configStore?.load().autonomous?.scriptAutoApproved === false;
+    const nextStatus = (!requiresApproval && autoEnable === true && existing?.status !== 'rejected' && existing?.status !== 'disabled')
       ? 'enabled'
       : 'pending';
     const skill = {
       id: existing?.id || `sk-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
       name: cleanName,
+      kind,
+      ...(kind === 'executable' ? { scriptLang, scriptCode } : {}),
       description: cleanDesc,
       triggerKeywords: keywords,
       instructions: cleanInst,
@@ -105,10 +114,11 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
     if (idx < 0) throw new Error(`未找到技能：${id}`);
     if (status === 'enabled') {
       const s = all[idx];
+      if (s.kind === 'executable') checkDeskScript(s.scriptLang, s.scriptCode);
       const safety = scanCodeSafety(`${s.name}\n${s.description}\n${s.instructions}\n${s.searchTemplate}`, { isSkill: true });
       if (!safety.ok) throw new Error(`启用前安全复检失败：${safety.issues.join('；')}`);
     }
-    all[idx] = { ...all[idx], status, updatedAt: new Date().toISOString() };
+    all[idx] = { ...all[idx], status, manuallyApproved: status === 'enabled', updatedAt: new Date().toISOString() };
     saveAll(all);
     traceHub?.record({
       channel: 'system',
@@ -116,6 +126,20 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
       summary: `自建技能「${all[idx].name}」状态已更新为 ${status}`,
     });
     return all[idx];
+  }
+
+  async function runSkill(idOrName, { input = {}, desk = xiaojingDesk } = {}) {
+    const all = readAll();
+    const skill = all.find(s => s.id === idOrName) ?? all.find(s => s.name === idOrName);
+    if (!skill) throw Error('未找到技能');
+    if (skill.status !== 'enabled') throw Error('技能未启用');
+    if (skill.kind !== 'executable') throw Error('提示词技能不可执行');
+    if (!skill.manuallyApproved && configStore?.load().autonomous?.scriptAutoApproved === false) {
+      throw Error('当前档位需要手动批准可执行技能');
+    }
+    if (!desk?.runScript) throw Error('缺少小鲸书桌');
+    checkDeskScript(skill.scriptLang, skill.scriptCode);
+    return desk.runScript({ lang: skill.scriptLang, code: skill.scriptCode, input });
   }
 
   function deleteSkill(id) {
@@ -130,7 +154,7 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
   function buildSkillContextForText(userText, { maxChars = 900 } = {}) {
     const raw = String(userText || '').toLowerCase();
     if (!raw) return { text: '', matched: [] };
-    const enabled = readAll().filter((s) => s.status === 'enabled');
+    const enabled = readAll().filter((s) => s.status === 'enabled' && s.kind !== 'executable');
     if (!enabled.length) return { text: '', matched: [] };
 
     const matched = enabled.filter((s) => {
@@ -149,6 +173,7 @@ export function createSelfSkillsStore({ dataDir, traceHub = null }) {
 
   return {
     listSkills,
+    runSkill,
     proposeSkill,
     setSkillStatus,
     deleteSkill,

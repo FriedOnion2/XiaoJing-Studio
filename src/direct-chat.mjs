@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { normalizeHumanReply } from './guards.mjs';
-import { gatherAutoOnlineContext } from './auto-grounding.mjs';
+import { gatherAutoOnlineContext, smartSearchHint } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
 import { prepareOutboundImages } from './outbound-image.mjs';
@@ -16,6 +16,7 @@ import { parseForgetDirective, executeTargetedForget } from './dream-and-forget.
 import { createVersionChecker, hasVersionQueryIntent } from './version-check.mjs';
 
 export function createDirectChatService({
+  agentToolbox,
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
   memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
   egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, personaAutonomy = null, onOwnerReply = null, watchTogether, dataDir,
@@ -149,7 +150,7 @@ export function createDirectChatService({
       ? `【系统已为你设定精准定时提醒：${createdReminder.text}（触发时间 ${createdReminder.dueAt}），请在回复里自然确认一句】`
       : '';
     const mergedOnline = {
-      text: [screenContext, reminderContext, directImageContext, directSourceContext, online.text].filter(Boolean).join('\n\n'),
+      text: [smartSearchHint(cfg.explore), screenContext, reminderContext, directImageContext, directSourceContext, online.text].filter(Boolean).join('\n\n'),
       info: online.info,
     };
     const webContext = mergedOnline.text;
@@ -212,6 +213,7 @@ export function createDirectChatService({
     try {
       recalled.recordUsedHeat?.(gate.usedIds);
     const chatOut = await timing.measure('llmMs', () => runChatWithProactiveSearch({
+        agentToolbox,
         llmEngine,
         personaEngine,
         memoryVault,
