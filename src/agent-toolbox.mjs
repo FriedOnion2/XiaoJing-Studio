@@ -11,7 +11,15 @@ const SAFE = 'all_safe';
 const budgets = new Map([['free', 10], ['balanced', 6], ['conservative', 3]]);
 
 export function wantsAgentTask(text) {
-  return /(?:申请|接入|安装|添加).{0,12}(?:能力|MCP|插件)|(?:动手创作|创作一|帮我创作|做个小作品|(?:画|制作|自制|保存|检查|检视).{0,18}(?:图|表情包|PNG|SVG|GIF))|(?:写|做|造|建|生成|开发|编|运行|执行|调试|验证|修改|保存|设计|创作|整理|推进|更新|管理|列出|查看|打开|读|查).{0,24}(?:个人空间|签名|博客|随笔|主题色|脚本|代码|程序|网页|网站|作品|游戏|动画|工具|技能|项目|书桌|文件|日记|笔记|报告|方案|html|python|node\.?js|\.js\b)|(?:深度|深入|系统|全面|详细|多步|跨平台)(?:地|做个|帮我)?(?:调研|研究|调查|检索|分析|搜索)|(?:先.{0,8}(?:查|搜|读|写|运行|分析|整理).{0,45}再.{0,10}(?:做|写|跑|整理|更新|执行|验证|生成))|(?:调用|使用).{0,8}MCP/i.test(text);
+  return /(?:申请|接入|安装|添加).{0,12}(?:能力|MCP|插件)|(?:动手创作|创作一|帮我创作|做个小作品|新工具|工作台|blender|godot|zotero|3d\s*模型|建个?模|做个?游戏|渲染出来|(?:画|制作|自制|保存|检查|检视).{0,18}(?:图|表情包|PNG|SVG|GIF))|(?:写|做|造|建|捏|画|生成|开发|编|运行|执行|调试|验证|修改|保存|设计|创作|整理|推进|更新|管理|列出|查看|打开|读|查|试下|试试).{0,24}(?:个人空间|签名|博客|随笔|主题色|脚本|代码|程序|网页|网站|作品|游戏|动画|模型|3d|工具|技能|项目|书桌|文件|日记|笔记|报告|方案|论文|插画|表情包|html|python|node\.?js|\.js\b)|(?:深度|深入|系统|全面|详细|多步|跨平台)(?:地|做个|帮我)?(?:调研|研究|调查|检索|分析|搜索)|(?:先.{0,8}(?:查|搜|读|写|运行|分析|整理).{0,45}再.{0,10}(?:做|写|跑|整理|更新|执行|验证|生成))|(?:调用|使用).{0,8}MCP/i.test(String(text || ''));
+}
+
+export function wantsAgentFollowup(userText, messages = []) {
+  const u = String(userText || '').trim();
+  if (!u || u.length > 40) return false;
+  if (!/(?:开始|动手|都做|做吧|做呗|搞起|来吧|继续|试试|试下|冲|可以|行啊|好的?|快做|发出来|看看|弄吧)/i.test(u)) return false;
+  const recent = (Array.isArray(messages) ? messages.slice(-5, -1) : []).map((m) => String(m?.content || '')).join('\n');
+  return wantsAgentTask(recent) || /(?:书桌|工作台|Blender|Godot|Zotero|小游戏|3D|模型|脚本|画图|渲染)/i.test(recent);
 }
 
 // Scan JSON objects so nested arrays and literal "]]" in source code survive.
@@ -217,6 +225,9 @@ export function createAgentToolbox({
     if (tools.has('request_capability')) lines.push('缺少外部能力时可用 request_capability 申请，审批不会自动安装。');
     if (tools.has('desk_list') && desk?.deskRoot) {
       lines.push(`书桌根目录：${desk.deskRoot}（传相对路径即可读写全目录，系统/密钥/自身核心代码受保护）。`);
+      if (!autonomous) {
+        lines.push('【重要】你此刻在当前对话中直接拥有以上全部真实工具，无需等后台唤醒，严禁声称“手边没工具”。用户让你动手写代码/建模/渲染/做游戏时，立刻输出 [[TOOL:...]] 执行；渲染出书桌图片后，最终回复附 [[SEND_IMAGE: 相对路径]] 可直接发图。');
+      }
     }
     if (tools.has('mcp_call')) {
       for (const s of mcpClient.getServers()) {

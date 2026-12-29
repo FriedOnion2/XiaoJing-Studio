@@ -5,7 +5,7 @@
  *   1. 模型自主指令：模型遇到答不上来的事，单独输出 [[SEARCH: 词]] / [[BILI: 词]] / [[READ_URL: 网址]]；
  *   2. 盲区兜底（非流式通道如 QQ）：若模型忘记发指令而直接说“不知道/查不到/没法上网”，自动反查一次并补答。
  */
-import { wantsAgentTask } from './agent-toolbox.mjs';
+import { wantsAgentTask, wantsAgentFollowup } from './agent-toolbox.mjs';
 import { gateChatMemory, reconsiderContextBlocks } from './companion-cognition.mjs';
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
@@ -518,7 +518,7 @@ export async function runChatWithProactiveSearch({
 }) {
   const isGroupCtx = personaChannel === 'qq_group' || channel === 'qq_group';
   const privateAgent = channel === 'direct' || (channel === 'qq' && personaChannel === 'qq_private');
-  if (agentToolbox && !isGroupCtx && privateAgent && (wantsAgentTask(userText) || agentToolbox.hasMatchingSkill?.(userText))) {
+  if (agentToolbox && !isGroupCtx && privateAgent && (wantsAgentTask(userText) || wantsAgentFollowup(userText, messages) || agentToolbox.hasMatchingSkill?.(userText))) {
     const promptPack = personaEngine.buildSystemPrompt({
       channel: personaChannel, useAgentTools: true, memoryBlock, extraContext: initialOnline?.text || '', queryText: queryText || userText,
     });
