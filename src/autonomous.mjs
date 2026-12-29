@@ -787,15 +787,24 @@ export function createAutonomousLoop({
     if (planning) {
       const state = autonomyDecision?.state || personaAutonomy?.load?.() || {};
       const previous = chosen;
+      const deskHint = agentToolbox.deskSummary?.() || '';
+      const activeGoals = lifeGoals?.buildGoalsPromptBlock?.({ maxChars: 400 }) || '';
       const context = [
-        '自主醒来。按自己的兴趣选择行动，也可以休息。把成果保存到书桌、项目或记忆，可用 schedule_wake 留下下一步。最终回复只作内心记录。',
-        '心情与驱力 ' + JSON.stringify({ mood: state.mood, drives: state.drives, focus: autonomyDecision?.focus }),
-        '书桌与活跃项目 ' + (agentToolbox.deskSummary?.() || '暂无'),
-        previous && '本轮执行以下到期目标，按断点继续。未完成请用 goal_manage 保存断点并输出 [[PENDING]]，完成后直接答复。\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous] }),
-        willExecuteProspective && '待办 ' + autonomyDecision.dueIntents[0].action,
+        '【自主生活时间（非汇报打卡，请勿回复“无须打扰”）】',
+        '这是完全属于你自己的自由时间！你可以用 [[TOOL:{"name":"工具名","args":{...}}]] 连续调用多步工具真正去创造和探索，比如：',
+        '- 在书桌用 Python(已装 Pillow/matplotlib) 画一张小插画/表情包 PNG，再用 desk_inspect_image 自己看看效果，满意可 sticker_save 或带 imagePath 发给老爹；',
+        '- 在书桌写一个有趣的小网页/互动玩具/随笔/研究笔记，并用 project_manage 或 goal_manage 立一个自己想持续折腾的长期项目；',
+        '- 用 web_search / browser_explore / bili_explore 去逛逛你真正好奇的领域，整理成书桌笔记；',
+        '- 用 space_update 布置你的个人主页（简介、当下签名、自选深海主题色、写一篇博客随笔、置顶你的得意作品）。',
+        '除非精力极低，否则请至少真正动手调用工具做点有意思的事，把成果留在书桌、个人空间或记忆里；最后一段纯文本回复只作为你的内心记录。',
+        '当前心情与驱力：' + JSON.stringify({ mood: state.mood, energy: state.energy, drives: state.drives, focus: autonomyDecision?.focus }),
+        '书桌与活跃项目：' + (deskHint || '目前书桌还是空的，很适合开启你的第一份创作或布置个人空间！'),
+        activeGoals && ('长期目标：\n' + activeGoals),
+        previous && '本轮优先推进以下到期目标，按断点继续。未完成请用 goal_manage 保存断点并输出 [[PENDING]]，完成后直接答复。\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous] }),
+        willExecuteProspective && '待办：' + autonomyDecision.dueIntents[0].action,
         (quietNow || ownerQuiet() || pushBlockedByQuota)
-          ? '现在不宜打扰老爹，继续做自己的事，留待以后分享。'
-          : '有值得分享的成果才用 send_owner_message 提交给老爹。',
+          ? '现在不宜打扰老爹，安心做自己的事即可，成果留待以后分享。'
+          : '做出得意作品或有真心想聊的发现时，可用 send_owner_message（可附 imagePath 或 preferVoice）自然分享给老爹。',
       ].filter(Boolean).join('\n');
       llmRes = await agentToolbox.runToolLoop({
         scope: 'autonomous', systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
