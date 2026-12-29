@@ -127,8 +127,8 @@ export function createAutonomousLoop({
 
   function scheduleWake({ delayMinutes, goal }) {
     const minutes = Number(delayMinutes);
-    if (!Number.isFinite(minutes) || minutes < 15 || minutes > 180 || typeof goal !== 'string' || !goal.trim()) {
-      throw Error('请指定 15–180 分钟及明确目标');
+    if (!Number.isFinite(minutes) || minutes < 2 || minutes > 180 || typeof goal !== 'string' || !goal.trim()) {
+      throw Error('请指定 2–180 分钟及明确目标');
     }
     const at = new Date(clock().getTime() + minutes * 60000).toISOString();
     const created = lifeGoals.createGoal({ title: goal, schedule: { nextRunAt: at } });

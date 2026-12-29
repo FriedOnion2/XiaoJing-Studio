@@ -226,7 +226,7 @@ export function createAgentToolbox({
     if (tools.has('desk_list') && desk?.deskRoot) {
       lines.push(`书桌根目录：${desk.deskRoot}（传相对路径即可读写全目录，系统/密钥/自身核心代码受保护）。`);
       if (!autonomous) {
-        lines.push('【重要】你此刻在当前对话中直接拥有以上全部真实工具，无需等后台唤醒，严禁声称“手边没工具”。用户让你动手写代码/建模/渲染/做游戏时，立刻输出 [[TOOL:...]] 执行；渲染出书桌图片后，最终回复附 [[SEND_IMAGE: 相对路径]] 可直接发图。');
+        lines.push('【重要】你此刻在当前对话中直接拥有以上全部真实工具，无需等后台唤醒，严禁声称“手边没工具”。用户让你动手写代码/建模/渲染/做游戏时，立刻输出 [[TOOL:...]] 执行；渲染出书桌图片后，最终回复附 [[SEND_IMAGE: 相对路径]] 可直接发图。如果一件事一轮做不完需要后台接着精修，立刻调用 schedule_wake({delayMinutes:2,goal:"具体下一步"})，2 分钟后你就会自动在后台继续干完并汇报。');
       }
     }
     if (tools.has('mcp_call')) {
@@ -288,6 +288,7 @@ export function createAgentToolbox({
   function hasMatchingSkill(text) {
     return Boolean(selfSkills?.buildSkillContextForText?.(text)?.matched?.some(s => s.kind === 'executable'));
   }
-  return { runToolLoop, hasMatchingSkill, buildToolboxPromptSection: opts => prompt(available(opts)),
+  return { runToolLoop, hasMatchingSkill, isFreeMode: () => configStore?.load?.()?.autonomyLevel === 'free',
+    buildToolboxPromptSection: opts => prompt(available(opts)),
     deskSummary: () => desk?.buildDeskSummaryForPrompt?.() || '' };
 }

@@ -518,7 +518,14 @@ export async function runChatWithProactiveSearch({
 }) {
   const isGroupCtx = personaChannel === 'qq_group' || channel === 'qq_group';
   const privateAgent = channel === 'direct' || (channel === 'qq' && personaChannel === 'qq_private');
-  if (agentToolbox && !isGroupCtx && privateAgent && (wantsAgentTask(userText) || wantsAgentFollowup(userText, messages) || agentToolbox.hasMatchingSkill?.(userText))) {
+  const legacyOnlyIntent = /(?:发到群|群里发|群里说|转达给群|自修|自我修复|回滚快照|审批提案|查.*冷档案|看.*本地视频)/i.test(String(userText || ''));
+  const mountToolbox = Boolean(agentToolbox && !isGroupCtx && privateAgent && (
+    wantsAgentTask(userText)
+    || wantsAgentFollowup(userText, messages)
+    || agentToolbox.hasMatchingSkill?.(userText)
+    || (agentToolbox.isFreeMode?.() && !legacyOnlyIntent)
+  ));
+  if (mountToolbox) {
     const promptPack = personaEngine.buildSystemPrompt({
       channel: personaChannel, useAgentTools: true, memoryBlock, extraContext: initialOnline?.text || '', queryText: queryText || userText,
     });
