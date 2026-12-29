@@ -226,7 +226,7 @@ export function createAgentToolbox({
     if (tools.has('desk_list') && desk?.deskRoot) {
       lines.push(`书桌根目录：${desk.deskRoot}（传相对路径即可读写全目录，系统/密钥/自身核心代码受保护）。`);
       if (!autonomous) {
-        lines.push('【重要】你此刻在当前对话中直接拥有以上全部真实工具，无需等后台唤醒，严禁声称“手边没工具”。用户让你动手写代码/建模/渲染/做游戏时，立刻输出 [[TOOL:...]] 执行；渲染出书桌图片后，最终回复附 [[SEND_IMAGE: 相对路径]] 可直接发图。如果一件事一轮做不完需要后台接着精修，立刻调用 schedule_wake({delayMinutes:2,goal:"具体下一步"})，2 分钟后你就会自动在后台继续干完并汇报。');
+        lines.push('【重要】你此刻在当前对话中直接拥有以上全部真实工具，无需等后台唤醒，严禁声称“手边没工具”。准备调工具干重活时，第一轮可以在 [[TOOL:...]] 前先随口带 1 句你自己的简短开场话（内容你自己定，不超过 60 字），系统会立刻先发给对方免得干等；渲染出书桌图片后，最终回复附 [[SEND_IMAGE: 相对路径]] 可直接发图。如果一件事一轮做不完需要后台接着精修，立刻调用 schedule_wake({delayMinutes:2,goal:"具体下一步"})，2 分钟后你就会自动在后台继续干完并汇报。');
       }
     }
     if (tools.has('mcp_call')) {
@@ -239,7 +239,7 @@ export function createAgentToolbox({
     return lines.join('\n');
   }
 
-  async function runToolLoop({ messages = [], systemPrompt = '', llmChat, maxSteps, mode, onToolResult, ...options }) {
+  async function runToolLoop({ messages = [], systemPrompt = '', llmChat, maxSteps, mode, onToolResult, onProgressText, ...options }) {
     const ctx = { ...options, ...available(options) };
     const budget = budgets.get(mode) || ctx.cfg.autonomous?.maxSteps || budgets.get(ctx.cfg.autonomous?.mode) || 6;
     const requested = Number.isInteger(maxSteps) ? maxSteps : budget;
@@ -259,6 +259,12 @@ export function createAgentToolbox({
       if (typeof reply === 'string') reply = { text: reply };
       const calls = parseCalls(reply.text || '', limit - results.length);
       if (!calls.length) return { ...reply, ...progress(false) };
+      if (results.length === 0 && typeof onProgressText === 'function') {
+        const preface = String(reply.text || '').replace(/\[\[\s*TOOL:[\s\S]*?\]\]/gi, '').trim();
+        if (preface.length >= 2 && preface.length <= 160) {
+          try { await onProgressText(preface); } catch {}
+        }
+      }
       const batch = [];
       for (const { name, args = {} } of calls) {
         const tool = ctx.tools.get(name);

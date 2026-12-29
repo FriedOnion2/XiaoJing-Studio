@@ -760,6 +760,15 @@ export function createQqOneBotService({
         messages: [...gate.filterHistory(history), { role: 'user', content: userLine }],
         userText: plainText,
         stream: false,
+        onProgressText: isOwnerPrivate ? async (preface) => {
+          if (eventEpoch !== sessionEpoch) return;
+          const clean = sanitizeReplyForChannel(preface, { isGroup: false, ownerTitle: cfg.persona?.ownerTitle || '老爹' }).trim();
+          if (!clean) return;
+          const leaks = findOutboundLeaks(clean, cfg, { isGroup: false });
+          if (leaks.length) return;
+          await sendOneBotReply({ isGroup: false, groupId, userId: senderId, text: clean, cfg, fetchImpl });
+          traceHub.record({ correlationId: corrId, channel: 'qq', stage: 'sent', summary: `已先行发送开场短句到 ${convKey}（${clean.length}字）` });
+        } : null,
         allowProactive: cfg.explore?.enabled !== false,
         maxRounds: cfg.explore?.maxProactiveRounds ?? 12,
         maxDirectivesPerRound: cfg.explore?.maxDirectivesPerRound ?? 4,
