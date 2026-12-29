@@ -87,7 +87,7 @@ export function createAgentToolbox({
   });
   register('sticker_save', 'path,name,tags?,emotions?,keywords?', a => stickerStore.saveDeskSticker(desk, a));
   if (creativeStudio) {
-    register('blender_run', 'scriptPath(书桌内.py),timeoutMs?', a => creativeStudio.runBlender(a));
+    register('blender_run', 'scriptPath(书桌内.py,本机Blender 5.3注意无scene.node_tree发光可用材质Emission或scene.compositing_node_group),outputImage?,timeoutMs?', a => creativeStudio.runBlender(a));
     register('godot_run', 'projectDir(书桌内目录),scriptPath?,checkOnly?,timeoutMs?', a => creativeStudio.runGodot(a));
     register('zotero_manage', 'action:status|list|search|add|export_bib,query?,item?({title,authors?,year?,url?,arxivId?,doi?,tags?,summary?,notes?}),limit?', a => creativeStudio.manageZotero(a));
   }
@@ -281,8 +281,19 @@ export function createAgentToolbox({
       }
       history.push({ role: 'assistant', content: reply.text }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + (results.length === limit - 1 ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
     }
-    return { ...reply, ...progress(true), exhausted: true,
-      text: '已达到本轮工具上限。' + results.map(r => r.name + (r.ok ? ' 完成' : ' 失败')).join('，') };
+    let finalText = '已达到本轮工具上限。' + results.map(r => r.name + (r.ok ? ' 完成' : ' 失败')).join('，');
+    if (!ctx.autonomous) {
+      try {
+        const wrap = await llmChat({
+          system: systemPrompt,
+          messages: [...history, { role: 'user', content: '本轮工具调用次数已经用完，禁止再输出 [[TOOL:...]]。请直接用你平时跟老爹说话的自然口吻简短说说刚才折腾到哪一步、卡在什么报错或成果在哪，别报工具名流水账。' }],
+          stream: false,
+        });
+        const cleaned = String(typeof wrap === 'string' ? wrap : (wrap?.text || '')).replace(/\[\[\s*TOOL:[\s\S]*?\]\]/gi, '').trim();
+        if (cleaned) finalText = cleaned;
+      } catch {}
+    }
+    return { ...reply, ...progress(true), exhausted: true, text: finalText };
   }
 
   function hasMatchingSkill(text) {
