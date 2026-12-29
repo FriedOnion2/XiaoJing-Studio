@@ -243,9 +243,10 @@ export function createAgentToolbox({
     const ctx = { ...options, ...available(options) };
     const budget = budgets.get(mode) || ctx.cfg.autonomous?.maxSteps || budgets.get(ctx.cfg.autonomous?.mode) || 6;
     const requested = Number.isInteger(maxSteps) ? maxSteps : budget;
-    const limit = Number.isInteger(requested) ? Math.min(32, Math.max(1, requested)) : 6;
-    const system = [systemPrompt, prompt(ctx), '本轮最多调用 ' + limit + ' 次工具。'].join('\n');
+    const limit = Number.isInteger(requested) ? Math.min(80, Math.max(1, requested)) : 6;
+    const system = [systemPrompt, prompt(ctx), '本轮最多调用 ' + limit + ' 次工具。只要每步有进展就可以一口气做到满意，无需刻意早停。'].join('\n');
     const history = [...messages], results = [];
+    let lastFailSig = '', sameFailStreak = 0, stalled = false;
     function progress(budgetExhausted) {
       const progressSummary = results.map(({ name, ok, result }) => {
         const detail = ok && (result?.path || result?.id || (Array.isArray(result) && result.length + ' 项'));
@@ -279,15 +280,35 @@ export function createAgentToolbox({
           row = { name: tool?.name || 'unavailable', ok: false, error: String(err.message || err).slice(0, 300) };
         }
         results.push(row);
+        const failSig = row.ok ? '' : `${row.name}:${String(row.error || row.result?.stderr || '').slice(0, 120)}`;
+        if (failSig && failSig === lastFailSig) sameFailStreak += 1;
+        else { lastFailSig = failSig; sameFailStreak = failSig ? 1 : 0; }
         batch.push(JSON.stringify(row).slice(0, 6000));
         traceHub?.record({ channel: ctx.autonomous ? 'autonomous' : 'system', stage: 'info',
           meta: row.ok && name === 'space_update' ? { spaceUpdated: true } : {},
           summary: '工具 ' + (tool?.name || '未授权') + (row.ok ? ' 完成' : ' 失败') });
         await onToolResult?.(row);
       }
+      if (sameFailStreak >= 3) { stalled = true; break; }
       history.push({ role: 'assistant', content: reply.text }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + (results.length === limit - 1 ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
+      // 长任务历史压缩：保留最初用户消息与最近 4 轮完整交互，把更早的超长 [[TOOL:...]] 源码压缩为单行摘要防上下文膨胀
+      const baseLen = messages.length;
+      const keepTail = 8;
+      if (history.length > baseLen + keepTail) {
+        for (let i = baseLen; i < history.length - keepTail; i++) {
+          const m = history[i];
+          if (m.role === 'assistant' && m.content.length > 600 && /\[\[\s*TOOL:/i.test(m.content)) {
+            const names = [...m.content.matchAll(/"name"\s*:\s*"([^"]+)"/g)].map(x => x[1]).join(', ');
+            history[i] = { role: 'assistant', content: `（早期工具调用已压缩：${names || 'tool'}）` };
+          } else if (m.role === 'user' && m.content.startsWith('工具结果（数据）') && m.content.length > 800) {
+            history[i] = { role: 'user', content: m.content.slice(0, 600) + '…（早期工具输出已折叠）' };
+          }
+        }
+      }
     }
-    let finalText = '刚才折腾了好几步把本轮步数用完了，最新进度我都先存书桌里啦，你随时叫我一声我接着弄！';
+    let finalText = stalled
+      ? '刚才在同一个报错上连续卡了 3 次，我先停下来不硬撞了，最新进度都留在书桌里啦。'
+      : '刚才折腾了好几步把本轮步数用完了，最新进度我都先存书桌里啦，你随时叫我一声我接着弄！';
     if (!ctx.autonomous) {
       try {
         const latestImg = [...results].reverse().map(r => r.result?.path || '').find(p => /\.(?:png|jpe?g|webp|gif)$/i.test(p))
