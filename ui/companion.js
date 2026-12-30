@@ -108,6 +108,63 @@
     el.textContent = value;
     return el;
   }
+  function renderSafeMarkdown(container, markdownText) {
+    container.replaceChildren();
+    container.className = 'md-body';
+    const text = value => document.createTextNode(value);
+    function inline(parent, line) {
+      const markers = /`([^`]+)`|\*\*(.+?)\*\*|\[([^\[\]]+)\]\((https?:\/\/[^\s()]+)\)/gi;
+      let offset = 0;
+      for (const match of line.matchAll(markers)) {
+        const [raw, code, bold, label, href] = match;
+        if (match.index > offset) parent.append(text(line.slice(offset, match.index)));
+        offset = match.index + raw.length;
+        const el = document.createElement(code ? 'code' : bold ? 'strong' : 'a');
+        if (href) {
+          try { el.href = new URL(href).href; }
+          catch { parent.append(text(raw)); continue; }
+          el.target = '_blank';
+          el.rel = 'noopener noreferrer';
+        }
+        el.append(text(code ?? bold ?? label));
+        parent.append(el);
+      }
+      if (offset < line.length) parent.append(text(line.slice(offset)));
+    }
+
+    const lines = String(markdownText ?? '').split(/\r\n?|\n/);
+    let group, previous;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) { previous = null; continue; }
+      const fence = line.match(/^\s*```\s*([\w.+-]*)\s*$/);
+      if (fence) {
+        const start = ++i;
+        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) i++;
+        const pre = document.createElement('pre');
+        const code = document.createElement('code');
+        if (fence[1]) code.className = 'language-' + fence[1];
+        code.append(text(lines.slice(start, i).join('\n')));
+        pre.append(code);
+        container.append(pre);
+        previous = null;
+        continue;
+      }
+      const marker = line.match(/^\s*(?:(#{1,3})\s+|(>)\s?|([-*])\s+|(\d+)\.\s+)/);
+      const [, heading, quote, bullet, number] = marker || [];
+      const tag = heading ? 'h' + heading.length : quote ? 'blockquote' : bullet ? 'ul' : number ? 'ol' : 'p';
+      if (heading || previous !== tag) {
+        group = document.createElement(tag);
+        if (number) group.start = Number(number);
+        container.append(group);
+      } else if (!bullet && !number) group.append(document.createElement('br'));
+      previous = tag;
+      const target = bullet || number ? document.createElement('li') : group;
+      if (target !== group) group.append(target);
+      inline(target, line.slice(marker?.[0].length ?? 0));
+    }
+    return container;
+  }
   function card(title, meta, ...details) {
     const item = node('article');
     item.append(node('small', meta), node('h4', title));
@@ -133,8 +190,11 @@
     $('spaceStatus').textContent = space.statusLine || '小鲸的个人空间';
     $('spaceBio').textContent = space.bio || '还没有写下简介';
     const posts = [...space.blogPosts].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-    list('spacePosts', posts, '还没有发表随笔', p =>
-      card(p.title, [postDate.format(new Date(p.createdAt)), p.mood].filter(Boolean).join(' · '), p.body));
+    list('spacePosts', posts, '还没有发表随笔', p => {
+      const post = card(p.title, [postDate.format(new Date(p.createdAt)), p.mood].filter(Boolean).join(' · '));
+      if (p.body) post.append(renderSafeMarkdown(node('div'), p.body));
+      return post;
+    });
     const pane = $('spacePreview');
     if (!space.pinnedArtifacts.includes(selectedArtifactPath)) {
       selectedArtifactPath = null;
@@ -153,7 +213,9 @@
         pane.textContent = '正在打开…';
         try {
           const content = await previewFile({ path });
-          if (version === galleryVersion) pane.replaceChildren(typeof content === 'string' ? node('pre', content) : content);
+          if (version !== galleryVersion) return;
+          if (/\.(md|markdown)$/i.test(path)) pane.replaceChildren(renderSafeMarkdown(node('div'), content));
+          else pane.replaceChildren(typeof content === 'string' ? node('pre', content) : content);
         } catch (e) { if (version === galleryVersion) pane.textContent = e.message; }
       };
       return button;
@@ -302,11 +364,42 @@
       skills.slice(0, 3).map(s => s.subject || s.statement).join('、')));
     list('cognitivePortrait', cards, '还在积累跨事件证据，暂无稳定偏好。', item => item);
   }
-  function renderLab({ failures, experiments }) {
+  function renderLab({ failures = [], experiments = [], failureClusters = [], memoryPerf }) {
     const states = { repro_defined: '待复现', sandbox_tested: '已测试', baseline_compared: '已对比',
       canary_active: '灰度中', promoted: '已晋升', rolled_back: '已回滚' };
-    list('evolutionSummary', experiments.slice(0, 1), '已记录 ' + failures.length + ' 起失败，暂无实验。',
-      e => card(e.hypothesis, '最近实验 · ' + (states[e.status] || e.status), e.rollbackReason));
+    const summary = node('div');
+    summary.className = 'lab-metrics';
+    const top = failureClusters.slice(0, 3).map(c => [c.source, c.category].filter(Boolean).join('/') + ' ' + c.count + ' 次');
+    summary.append(node('p', '高频失败 · ' + (top.join('、') || '暂无')));
+    if (memoryPerf) {
+      const { incrementalUpdates, cacheHits, lastProjectionMs } = memoryPerf;
+      const duration = Number.isFinite(lastProjectionMs) ? Number(lastProjectionMs.toFixed(2)) : '—';
+      summary.append(node('p', `增量更新 ${incrementalUpdates} 次 · 缓存命中 ${cacheHits} 次 · 最近投影 ${duration} ms`));
+    }
+    if (!experiments.length) summary.append(node('p', '已记录 ' + failures.length + ' 起失败，暂无实验。'));
+    $('evolutionSummary').replaceChildren(summary, ...experiments.map((e, index) => {
+      const meta = [index ? '实验' : '最近实验', states[e.status] || e.status, e.deploymentState];
+      const item = card(e.hypothesis, meta.filter(Boolean).join(' · '), e.rollbackReason);
+      if (['canary_active', 'promoted'].includes(e.status) && e.deploymentState === 'experiment_only') {
+        const button = node('button', '转为待审批提案');
+        button.type = 'button';
+        button.className = 'btn btn-ghost';
+        button.onclick = async () => {
+          if (button.disabled) return;
+          button.disabled = true;
+          try {
+            await api('/api/evolution/lab/' + encodeURIComponent(e.id) + '/propose', { method: 'POST' });
+            toast('已转为待审批提案');
+            await refresh('lab');
+          } catch (error) {
+            button.disabled = false;
+            toast(error.message, true);
+          }
+        };
+        item.append(button);
+      }
+      return item;
+    }));
   }
   const panels = {
     cognition: ['/api/cognitive/world', 'cognitivePortrait', renderPortrait],

@@ -99,6 +99,7 @@ async function checkDom() {
   const elements = new Map(ids.map(id => [id, new Element()]));
   const get = id => elements.get(id);
   const document = { body: new Element(), getElementById: get, addEventListener() {},
+    createTextNode: textContent => ({ textContent }),
     createElement: tag => Object.assign(new Element(), { tag, style: {} }) };
   const pinnedArtifacts = ['图.png', '图.svg', '图.html', '图.md'];
   const decisions = [];
@@ -122,12 +123,15 @@ async function checkDom() {
   assert.equal(document.body.dataset.accent, accents[2]);
   for (const [id, value] of Object.entries({ spaceStatus: '游泳', spacePosts: '<b>正文</b>', lifeGoals: '调色',
     lifeTimeline: '画海', capabilityRequests: '时钟', mcpCatalog: 'Time' })) assert.ok(get(id).textContent.includes(value), id);
-  for (const [i, tag] of ['img', 'img', 'iframe', 'pre'].entries()) {
+  for (const [i, tag] of ['img', 'img', 'iframe', 'div'].entries()) {
     await get('spaceGallery').children[i].onclick();
     const el = get('spacePreview').children[0];
     assert.equal(el.tag, tag);
-    if (tag === 'pre') assert.equal(el.textContent, 'Markdown 正文');
-    else assert.match(el.src, /^\/api\/desk\/raw\?.*token=test/);
+    if (tag === 'div') {
+      assert.equal(el.className, 'md-body');
+      assert.equal(el.children[0].tag, 'p');
+      assert.equal(el.textContent, 'Markdown 正文');
+    } else assert.match(el.src, /^\/api\/desk\/raw\?.*token=test/);
     if (tag === 'iframe') assert.equal(el.sandbox, '');
   }
   for (const index of [0, 1]) await get('capabilityRequests').children[0].children.at(-1).children[index].onclick();

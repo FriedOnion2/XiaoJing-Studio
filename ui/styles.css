@@ -769,6 +769,26 @@ body.studio {
 #spaceGallery button:is(:hover,[aria-pressed=true]) { border-color: var(--ocean); }
 #spacePreview:not(:empty) { padding: 14px; background: #070b148c; border-radius: 14px; margin-top: 12px; }
 #spacePreview pre { white-space: pre-wrap; color: var(--text); font-family: var(--mono); }
+.md-body { min-width: 0; line-height: 1.75; overflow-wrap: anywhere; white-space: normal; }
+.md-body :is(h1,h2,h3) { margin: 1em 0 .4em; line-height: 1.4; color: var(--text); }
+.md-body h1 { font-size: 1.35em; }
+.md-body h2 { font-size: 1.2em; }
+.md-body h3 { font-size: 1.08em; }
+.md-body :is(p,ul,ol,blockquote,pre) { margin: .6em 0; }
+.md-body :is(ul,ol) { padding-left: 1.6em; }
+.md-body blockquote { padding-left: 1em; border-left: 3px solid #74dcdf99; color: #b9dce4; }
+.md-body a { color: #86e2ef; text-underline-offset: 3px; }
+.md-body code { font: .94em var(--mono); }
+.md-body :not(pre) > code { background: #88daff20; border-radius: 4px; padding: .12em .32em; }
+.md-body pre, #spacePreview .md-body pre {
+  padding: 12px; overflow: auto; max-height: 22em; white-space: pre;
+  border-radius: 8px; background: #03111d99; border: 1px solid #94eaff22;
+}
+.md-body > :first-child { margin-top: 0; }
+.md-body > :last-child { margin-bottom: 0; }
+#evolutionSummary .lab-metrics p { margin: 4px 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+#evolutionSummary button { margin-top: 8px; }
+#evolutionSummary button:disabled { opacity: .6; cursor: progress; }
 #spacePreview iframe, #deskPreview iframe { background: var(--text); border-radius: 10px; }
 #taskProgress, #todayTrail { overflow-wrap: anywhere; }
 .cognition-card { overflow-wrap: anywhere; }

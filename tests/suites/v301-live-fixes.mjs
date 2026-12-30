@@ -24,11 +24,14 @@ function callTool(app, name, args, onToolError) {
 export async function registerV301Tests(test) {
   await test('v301 空间刷新保留预览与高亮，跨年随笔上海时间倒序，技能画像独立展示', async () => {
     const element = () => ({ children: [], addEventListener() {}, setAttribute(k, v) { this[k] = v; },
+      get textContent() { return this.children.map(c => c.textContent).join(''); },
+      set textContent(value) { this.children = value ? [{ textContent: value }] : []; },
       append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; } });
     const ids = ['tab-space', 'reloadSpace', 'btnRefreshOverview', 'spaceStatus', 'spaceBio',
       'spacePosts', 'spacePreview', 'spaceGallery', 'cognitivePortrait'];
     const elements = Object.fromEntries(ids.map(id => [id, element()]));
-    const document = { body: { dataset: {} }, addEventListener() {}, getElementById: id => elements[id], createElement: element };
+    const document = { body: { dataset: {} }, addEventListener() {}, getElementById: id => elements[id],
+      createElement: element, createTextNode: textContent => ({ textContent }) };
     const space = { pinnedArtifacts: ['a.md'], blogPosts: [
       { title: '旧', createdAt: '2026-12-31T15:59:00Z' }, { title: '新', createdAt: '2026-12-31T16:01:00Z' },
     ] };

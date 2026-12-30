@@ -32,6 +32,7 @@ import { registerV300Tests } from './suites/v300-multimodal-duplex.mjs';
 import { registerV260Tests } from './suites/v260-memory-perf-evo-lab.mjs';
 
 import { registerV301Tests } from './suites/v301-live-fixes.mjs';
+import { registerV302Tests } from './suites/v302-space-md-and-lab.mjs';
 
 const results = [];
 const failed = [];
@@ -66,6 +67,7 @@ try {
   await registerV260Tests(test);
   await registerV300Tests(test);
   await registerV301Tests(test);
+  await registerV302Tests(test);
 } finally {
   cleanupTempDirs();
 }

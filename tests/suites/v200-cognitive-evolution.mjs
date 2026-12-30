@@ -151,7 +151,7 @@ export async function registerV200Tests(test) {
       assert.equal(result.failures.some(f => f.category === 'paused_budget'), false);
       assert.deepEqual(result.experiments[0].baselineMetrics, baselineMetrics);
       assert.equal(result.experiments[0].comparison.passed, true);
-      const element = () => ({ addEventListener() {}, append(...children) { this.children = children; },
+      const element = () => ({ children: [], addEventListener() {}, append(...children) { this.children.push(...children); },
         replaceChildren(...children) { this.children = children; } });
       const ids = ['tab-space', 'reloadSpace', 'btnRefreshOverview', 'cognitivePortrait', 'evolutionSummary'];
       const elements = Object.fromEntries(ids.map(id => [id, element()]));
