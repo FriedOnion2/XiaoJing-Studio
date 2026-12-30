@@ -574,6 +574,10 @@ const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.re
 if (isDirectRun) {
   const app = createXiaoJingApp();
   app.listen().then(({ url }) => {
+    for (const scope of ['direct', 'autonomous']) {
+      const section = app.agentToolbox.buildToolboxPromptSection({ scope });
+      console.log('[learning]', scope, ['reach_public','knowledge_graph','study_method','make_work','growth_journal'].filter(name => section.includes(name+'(')).join(','));
+    }
     console.log(`[小鲸独立舱] 服务已就绪：${url}`);
     console.log(`[小鲸独立舱] 运行底座：Node ${process.version}（零 DSH 依赖）`);
   }).catch((err) => {
