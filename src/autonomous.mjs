@@ -289,6 +289,24 @@ export function createAutonomousLoop({
 
   const ownerQuiet = (now = Date.now()) => Date.parse(personaAutonomy?.load?.()?.quietUntil) > now;
 
+  function recordWakeOutcome(wake, result) {
+    const interrupted = wake.signal.aborted || wake.epoch !== wakeEpoch || wake.interrupted;
+    const resting = result.mode === 'idle_rest_skip';
+    const activity = resting ? 'rest_quietly' : wake.activity || wake.decision?.activity || 'wake';
+    let outcome;
+    if (interrupted) outcome = 'interrupted';
+    else if (result.mode === 'error' || result.ok === false || wake.failed) outcome = 'failed';
+    else if (result.budgetExhausted || wake.pending) outcome = 'interrupted';
+    else if (resting || result.skipped || result.mode === 'local_snapshot_only') outcome = 'skipped';
+    else if (activity === 'share_with_owner') outcome = result.shareSucceeded ? 'completed'
+      : result.shareAllowed ? 'failed' : 'skipped';
+    else if (result.taskCompleted || result.shareSucceeded || result.browse || result.mode === 'quiet_sleep_consolidation') outcome = 'completed';
+    else outcome = 'skipped';
+    decisions.recordOutcome({ activity, outcome, decisionAt: wake.decisionAt,
+      targetTaskId: wake.targetTaskId, selfSatisfaction: wake.selfSatisfaction,
+      note: result.reason || result.note || result.mode, nowMs: +clock() });
+  }
+
   async function runWakeOnce(opts = {}) {
     if (inFlight) return inFlight;
     const reason = opts.fromTimer ? 'timer' : opts.forcePush ? 'push' : opts.forceReflect ? 'reflection' : 'manual';
@@ -305,6 +323,10 @@ export function createAutonomousLoop({
       lastResult = outcome;
       return outcome;
     }).finally(() => {
+      try { recordWakeOutcome(wake, outcome); }
+      catch (error) {
+        traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '生活决策结果写入失败 ' + error.message });
+      }
       if (wake.epoch !== wakeEpoch) return;
       if (wake.project && taskLedger.getTask(wake.project)?.status === 'running') {
         taskLedger.updateTask(wake.project, { status: 'checkpointed', lastError: '自主活动中断，已保留进度' });
@@ -387,14 +409,17 @@ export function createAutonomousLoop({
       && cfg.autonomous?.pushToOwnerQQ !== false && Boolean(cfg.qq?.ownerQQ && qqService?.sendOwnerMessage)
       && !(Date.parse(state.seriousUntil) > nowMs)
       && !(nowMs - Date.parse(state.lastInboundAt || state.lastOwnerInboundAt) < 300000);
-    const ready = canPushOwner ? outboxDrafts.pickReadyForProactive(nowMs, { verifyArtifact: taskLedger?.verify, owner: cfg.qq.ownerQQ }) : null;
+    const ready = canPushOwner ? outboxDrafts.pickReadyForProactive(nowMs, { creativeReview, verifyArtifact: taskLedger?.verify, owner: cfg.qq.ownerQQ }) : null;
     const due = lifeGoals.pickDueGoals(new Date(nowMs)).filter(g => !projectId || g.id === projectId);
+    wake.decisionAt = new Date(nowMs).toISOString();
     const decision = wake.decision = decisions.decide({
       personaState: state, activeTasks: due, drafts: ready ? [ready] : [],
       isQuietHours: silent, canPushOwner, nowMs,
     });
-    // Retry the verified original before invoking any planning or generation tools.
+    // Retry the verified attachment before invoking planning or generation tools.
     if (!projectId && ready?.artifactPath) {
+      wake.activity = 'share_with_owner';
+      wake.targetTaskId = ready.taskId;
       let receipt;
       try {
         receipt = await qqService.sendOwnerMessage(ready.content, {
@@ -404,6 +429,7 @@ export function createAutonomousLoop({
       } catch (error) {
         receipt = { ok: false, reason: error.message };
       }
+      wake.interrupted = receipt?.interrupted;
       const delivered = Boolean(receipt?.ok && !receipt.interrupted);
       if (delivered) {
         outboxDrafts.markArtifactDelivered(ready.id, 'qq');
@@ -454,11 +480,13 @@ export function createAutonomousLoop({
     if (stopped()) return;
     const planning = Boolean(agentToolbox && useLlm && !forcePush && !forceReflect
       && withBili === null && withBrowse === null && (!newOwnerDmKeys.length || ownerQuiet()));
-    const chosen = planning && (projectId || !fromTimer || decision.targetTaskId) ? due[0] : null;
+    const targetId = projectId || (decision.activity === 'continue_project' && decision.targetTaskId);
+    const chosen = planning && (targetId || !fromTimer)
+      ? due.find(goal => !targetId || goal.id === targetId) : null;
     if (fromTimer && !forcePush && !forceReflect && !projectId && !newOwnerDmKeys.length
         && withBili === null && withBrowse === null && decision.activity === 'rest_quietly')
       return { ok: true, at: lastWakeAt, mode: 'idle_rest_skip', note: decision.reason };
-    if (projectId && !chosen) return { skipped: true, reason: 'project_deferred' };
+    if ((projectId || (planning && targetId)) && !chosen) return { skipped: true, reason: 'project_deferred' };
     const skipIdleNoCuriosity = !planning && fromTimer && !forcePush && !quietNow && withBrowse === null && withBili === null
       && !decision.targetDraftId && newOwnerDmKeys.length === 0 && autonomyDecision?.focus === 'idle_rest';
     if (skipIdleNoCuriosity) {
@@ -912,8 +940,13 @@ export function createAutonomousLoop({
     let outbound = null;
     let llmRes;
     if (planning) {
+      if (chosen) {
+        wake.activity = 'continue_project';
+        wake.targetTaskId = chosen.id;
+      }
       const previous = chosen;
       const project = chosen && taskLedger?.getTask(chosen.id);
+      const creativeProjectId = project?.creativeProjectId || chosen?.id;
       if (project) {
         if (!lifeGoals.listGoals().some(g => g.id === project.id && g.status === 'active')) return;
         activeProject = wake.project = project.id;
@@ -937,16 +970,21 @@ export function createAutonomousLoop({
         '书桌与活跃项目：' + (deskHint || '目前书桌还是空的，很适合开启你的第一份创作或布置个人空间！'),
         activeGoals && ('长期目标：\n' + activeGoals),
         previous && '本轮优先推进以下到期目标，按断点继续。未完成请用 goal_manage 保存断点并输出 [[PENDING]]，完成后直接答复。\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous] }),
+        creativeProjectId && creativeReview?.buildRevisionBrief?.(creativeProjectId),
         willExecuteProspective && '待办：' + autonomyDecision.dueIntents[0].action,
         (silent || ownerQuiet() || pushBlockedByQuota)
           ? '现在不宜打扰老爹，安心做自己的事即可，成果留待以后分享。'
           : '做出得意作品或有真心想聊的发现时，可用 send_owner_message（可附 imagePath 或 preferVoice）自然分享给老爹。',
       ].filter(Boolean).join('\n');
       llmRes = await agentToolbox.runToolLoop({
-        signal, scope: 'autonomous', creativeProjectId: chosen?.id, creativeTitle: chosen?.title, systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
+        signal, scope: 'autonomous', creativeProjectId, creativeTitle: chosen?.title, systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
         messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
         onToolResult(row) {
           signal.throwIfAborted();
+          if (project && row.creativeProjectId && row.creativeProjectId !== (project.creativeProjectId || project.id)) {
+            project.creativeProjectId = row.creativeProjectId;
+            taskLedger.updateTask(project.id, { creativeProjectId: row.creativeProjectId });
+          }
           if (project) taskLedger.recordStep(project.id, row);
         },
         queueOwnerMessage({ text, preferVoice, artifactSummary, imagePath }) {
@@ -977,12 +1015,18 @@ export function createAutonomousLoop({
       willExecuteProspective && autonomyDecision.dueIntents[0].action].filter(Boolean).join(' ');
     const needsTools = /书桌|blender|godot|zotero|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|文件|调用工具|使用工具|用工具|画画|插画|写程序/i.test(goalText);
     const linked = target && taskLedger?.getTask(target.id);
+    const recordedProjectId = rows.findLast(row => row.ok && row.creativeProjectId)?.creativeProjectId;
     const evidence = [...new Set([...(linked?.artifacts || []), ...(current?.checkpoint?.artifacts || []), ...artifacts])];
     if (linked && linked.status === 'running') taskLedger.updateTask(linked.id, { artifacts: evidence });
     const verified = acceptsArtifact(goalText, evidence, taskLedger);
-    const taskCompleted = verified && !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0)) && (current?.status === 'completed' ||
+    const taskCompleted = llmRes.ok !== false && verified && !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0)) && (current?.status === 'completed' ||
       (!pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
         && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning)));
+    wake.failed = llmRes.ok === false || llmRes.stalled || (!taskCompleted &&
+      (rows.some(row => !row.ok) || (!verified && !budgetExhausted && !pending)));
+    wake.pending = !taskCompleted && Boolean(pending || saved);
+    const review = rows.findLast(row => row.ok && row.name === 'creative_review' && row.action === 'record_review');
+    wake.selfSatisfaction = review?.result?.versions?.find(v => v.version === review.version)?.score ?? llmRes.selfSatisfaction;
     if (planning) {
       if (budgetExhausted || pending || !verified || (linked && !taskCompleted)) {
         const cp = current?.checkpoint;
@@ -1003,18 +1047,21 @@ export function createAutonomousLoop({
       } else if (chosen && taskCompleted && current?.schedule.nextRunAt === chosen.schedule.nextRunAt) {
         lifeGoals.completeRun(chosen.id, clock());
       }
+      if (!chosen && target && recordedProjectId && taskLedger?.getTask(target.id))
+        taskLedger.updateTask(target.id, { creativeProjectId: recordedProjectId });
       if (target && taskLedger?.getTask(target.id)?.status === 'running') {
         taskLedger.updateTask(target.id, { status: taskCompleted ? 'queued' : budgetExhausted ? 'paused_budget' : 'checkpointed',
           stage: taskCompleted ? '等待下次计划' : '保留断点', lastError: verified ? '' : '缺少有效的书桌作品' });
       }
       syncPlan();
     }
+    if (target) wake.targetTaskId = target.id;
     if (taskCompleted && executedIntentId) personaAutonomy?.markIntentFired?.([executedIntentId]);
 
     const preferred = isImageArtifact(outbound?.imagePath) ? outbound.imagePath : llmRes.latestImg;
     const artifact = taskCompleted && (evidence.length || preferred)
       ? selectArtifact({ files: evidence, preferred,
-        projectId: target?.id || llmRes.projectId || corrId, bestVersion: llmRes.bestVersion,
+        projectId: recordedProjectId || linked?.creativeProjectId || target?.id || llmRes.projectId || corrId, bestVersion: llmRes.bestVersion,
         creativeReview, verify: taskLedger?.verify }) : null;
     let artifactDelivered = false;
     const parsedIntents = parseIntentDirectives(planning ? '无须打扰' : llmRes.text || '');
@@ -1175,6 +1222,7 @@ export function createAutonomousLoop({
           const sent = await qqService.sendOwnerMessage(replyText, { signal, correlationId: corrId, preferVoice,
             ...(artifact ? attachmentOptions(artifact.artifactPath) : { imagePath: outbound?.imagePath }), expectedOwner: cfg.qq?.ownerQQ,
             mood, dailyProactiveVoiceCount });
+          if (sent?.interrupted && !chosen) wake.interrupted = true;
           artifactDelivered = Boolean(artifact && sent?.ok && !sent.interrupted);
           if (stopped()) return;
           replyText = deliveredText(sent, replyText);

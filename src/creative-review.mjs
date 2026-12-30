@@ -61,15 +61,43 @@ export function createCreativeReview({ dataDir, desk, clock = () => new Date(), 
     if (!entry) throw Error('项目或版本不存在');
     return { p, entry };
   }
+  function highestVerified(p) {
+    return p.versions.reduce((best, v) => v.verified && Number.isFinite(v.score)
+      && (!best || v.score > best.score) ? v : best, null);
+  }
+  function getBestArtifact(projectId) {
+    const p = getProject(projectId);
+    if (!p) return null;
+    const manual = p.manualBest && p.versions.find(v => v.version === p.bestVersion && v.verified);
+    const best = manual || highestVerified(p);
+    if (!best) return null;
+    const { version, artifactPath, score } = best;
+    return { version, artifactPath, score, manualSelected: Boolean(manual) };
+  }
+  function buildRevisionBrief(projectId) {
+    const p = getProject(projectId);
+    const review = p?.versions.findLast(v => Number.isFinite(v.score));
+    if (!review?.nextFix) return '';
+    const latest = p.versions.at(-1);
+    const { roundsUsed, maxRounds } = canIterateMore(projectId);
+    return [
+      '创作复评 ' + projectId + '，最新 ' + latest.version + '（' + latest.artifactPath + '），最佳 ' + (p.bestVersion || '待定'),
+      review.version + ' 自评 ' + review.score + ' 分，缺点：' + (review.flaws.join('、').slice(0, 300) || '未列出'),
+      '下一版 nextFix：' + review.nextFix.slice(0, 500),
+      '今日剩余 ' + Math.max(0, maxRounds - roundsUsed) + ' 轮' + (roundsUsed >= maxRounds ? '，今天停止重绘' : '，请另存新版并复评'),
+    ].join('。');
+  }
   function recordReview({ projectId, version, visualCritique, score, strengths, flaws, nextFix }) {
     const { p, entry } = lookup(projectId, version);
     if (!Number.isFinite(score) || score < 0 || score > 10 || !clean(visualCritique)) throw Error('需要具体评语和 0–10 分评分');
     Object.assign(entry, { visualCritique: clean(visualCritique), score, strengths: notes(strengths),
       flaws: notes(flaws), nextFix: clean(nextFix) });
     if (!p.manualBest) {
-      const best = p.versions.filter(v => v.score !== null).reduce((a, b) => b.score > a.score ? b : a);
+      const best = highestVerified(p);
+      if (!best) return commit(p);
       p.bestVersion = best.version;
-      p.bestReason = best === entry ? version + ' 自评最高（' + score + ' 分）' :
+      p.bestReason = !entry.verified ? version + ' 未通过验收，保留 ' + best.version :
+        best === entry ? version + ' 自评最高（' + score + ' 分）' :
         version + '（' + score + ' 分）未超过 ' + best.version + '（' + best.score + ' 分），保留 ' + best.version;
     }
     return commit(p);
@@ -81,5 +109,5 @@ export function createCreativeReview({ dataDir, desk, clock = () => new Date(), 
     p.manualBest = true;
     return commit(p);
   }
-  return { recordVersion, recordReview, selectBestVersion, canIterateMore, listProjects, getProject };
+  return { buildRevisionBrief, getBestArtifact, recordVersion, recordReview, selectBestVersion, canIterateMore, listProjects, getProject };
 }

@@ -69,7 +69,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
     if (task.userId && owner && String(owner) !== String(task.userId)) return { ok: false, error: '主人账号已变更' };
     const content = ['从断点继续，先核对已有文件，避免重复执行。', '原目标：' + task.goal,
       '产物：' + JSON.stringify(task.artifacts.map(taskLedger.verify)), '下一步：' + task.nextStep,
-      '上次错误：' + task.lastError].join('\n');
+      '上次错误：' + task.lastError, creativeReview?.buildRevisionBrief?.(task.projectId || task.id)].filter(Boolean).join('\n');
     return startTask({ convKey: task.convKey || id, userId: task.userId || owner, userText: task.goal,
       messages: [{ role: 'user', content }], onDone, maxSteps: task.stepBudget || 48 }, task);
   }
@@ -106,7 +106,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
       try {
         signal.throwIfAborted();
         const result = await agentToolbox.runToolLoop({
-          scope: 'qq_owner_private', creativeProjectId: t.id, creativeTitle: userText, isOwner: true, allowBrowser: true, memoryGateContext, maxSteps, signal,
+          scope: 'qq_owner_private', creativeProjectId: prior?.projectId || t.id, creativeTitle: userText, isOwner: true, allowBrowser: true, memoryGateContext, maxSteps, signal,
           messages: messages || [{ role: 'user', content: userText }],
           systemPrompt: systemPrompt ?? personaEngine?.buildSystemPrompt({ channel: 'qq_private', useAgentTools: true, queryText: userText }).prompt ?? '',
           llmChat: opts => llmEngine.chat({ ...opts, channel: 'qq', role, correlationId: t.id, signal }),
@@ -116,6 +116,10 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
             t.lastTool = row.name;
             t.lastOk = row.ok;
             const files = row.files || (row.result?.path ? [row.result.path] : []);
+            if (row.creativeProjectId) {
+              t.projectId = row.creativeProjectId;
+              taskLedger?.updateTask(t.id, { projectId: t.projectId });
+            }
             taskLedger?.recordStep(t.id, { ...row, files, stage: '执行中' });
             if (!row.ok) return;
             t.files = [...new Set([...t.files, ...files])];
@@ -146,13 +150,13 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
         taskLedger?.updateTask(t.id, { status, lastError, stage: status === 'completed' ? '已完成' : '已停下',
           nextStep: status === 'completed' ? '' : result.nextStep || result.progressSummary || '核对已有成果，完成剩余步骤' });
         t.status = status;
-        const artifact = status === 'completed' && outboxDrafts && t.files.length && (!result.imageStamp || imagePath)
+        const artifact = status === 'completed' && (outboxDrafts || creativeReview) && t.files.length && (!result.imageStamp || imagePath)
           ? selectArtifact({ files: t.files, preferred: imagePath, creativeReview, verify: taskLedger?.verify,
-            projectId: result.projectId || t.id, bestVersion: result.bestVersion }) : null;
+            projectId: t.projectId || result.projectId || prior?.projectId || t.id, bestVersion: result.bestVersion }) : null;
         const content = text || (artifact || imagePath ? '老爹，看看这一版。' : '这次没拿到可交付的结果。');
         finalAttempted = true;
         try {
-          if (artifact && outboxDrafts.isQuiet?.()) {
+          if (artifact && outboxDrafts?.isQuiet?.()) {
             t.deliveryStatus = 'pending';
           } else {
             if (invalid) await deliver('作品暂未通过验收，已保存断点。');
@@ -163,7 +167,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
           t.deliveryStatus = 'failed';
           t.deliveryError = String(err.message || err).slice(0, 300);
         }
-        if (artifact && t.deliveryStatus !== 'delivered') {
+        if (artifact && outboxDrafts && t.deliveryStatus !== 'delivered') {
           const draft = outboxDrafts.saveDraft({ ...artifact, topic: userText.trim().slice(0, 80) || '完成的作品',
             relatedProjectId: artifact.projectId, taskId: t.id, expectedOwner: userId,
             content, relevance: 1, sourceEvent: t.id, reasonToShare: t.deliveryError || '安静时段暂存' });

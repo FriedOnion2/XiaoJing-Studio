@@ -1,3 +1,4 @@
+import { isImageArtifact } from './outbox-drafts.mjs';
 import { imageStamp } from './background-worker.mjs';
 import { createPersonalSpace, accents } from './personal-space.mjs';
 import path from 'node:path';
@@ -107,7 +108,8 @@ export function createAgentToolbox({
         case 'record_version': return addVersion(args, ctx);
         case 'record_review': return creativeReview.recordReview(args);
         case 'select_best': return creativeReview.selectBestVersion(args);
-        case 'status': return projectId ? { ...creativeReview.canIterateMore(projectId), project: creativeReview.getProject(projectId) }
+        case 'status': return projectId ? { ...creativeReview.canIterateMore(projectId), project: creativeReview.getProject(projectId),
+          revisionBrief: creativeReview.buildRevisionBrief?.(projectId) }
           : creativeReview.listProjects().map(({ projectId, title, bestVersion }) => ({ projectId, title, bestVersion }));
         default: throw Error('未知自评操作');
       }
@@ -128,6 +130,10 @@ export function createAgentToolbox({
     if (bound && result.ok && result.path) {
       result.review = addVersion({ projectId, title: a.title || ctx.creativeTitle, kind,
         artifactPath: result.path, scriptPath: a.scriptPath, verified: result.verified }, ctx);
+      if (result.review.score == null && result.review.iteration.allowed) {
+        const inspect = kind === 'blender' ? '用 desk_inspect_image 看看成品' : '检查 Godot 工程校验结果';
+        result.reviewHint = inspect + '，再用 creative_review 的 record_review 给 ' + result.review.version + ' 打分，记录 flaws 和下版 nextFix。';
+      }
     }
     return result;
   };
@@ -319,6 +325,16 @@ export function createAgentToolbox({
       const latestImg = latestImage();
       return { results, steps: results.length, budgetExhausted, progressSummary, stalled, files: [...files], latestImg, imageStamp: images.get(latestImg) };
     }
+    function deliveryText(text) {
+      if (!ctx.privateAccess || ctx.autonomous || !creativeReview || !/SEND_IMAGE/i.test(text)) return text;
+      return text.replace(/\[\[\s*SEND_IMAGE\s*[:：]\s*([^\]]+?)\s*\]\]/gi, (directive, file) => {
+        const row = results.findLast(r => r.ok && r.creativeProjectId && r.files?.includes(file.trim()));
+        if (!row) return directive;
+        const best = creativeReview.getBestArtifact?.(row.creativeProjectId);
+        if (!best || !isImageArtifact(best.artifactPath) || !taskLedger?.verify?.(best.artifactPath)?.ok) return directive;
+        return '[[SEND_IMAGE: ' + best.artifactPath + ']]';
+      });
+    }
     let reply;
     while (results.length < limit) {
       signal?.throwIfAborted();
@@ -326,7 +342,7 @@ export function createAgentToolbox({
       signal?.throwIfAborted();
       if (typeof reply === 'string') reply = { text: reply };
       const calls = parseCalls(reply.text || '', limit - results.length);
-      if (!calls.length) return { ...reply, ...progress(false) };
+      if (!calls.length) return { ...reply, ...progress(false), text: deliveryText(reply.text) };
       if (!results.length && options.compactToolPrompt) system = fullSystem();
       if (results.length === 0 && typeof onProgressText === 'function') {
         const preface = String(reply.text || '').replace(/\[\[\s*TOOL:[\s\S]*?\]\]/gi, '').trim();
@@ -357,6 +373,19 @@ export function createAgentToolbox({
               const stamp = imageStamp(desk, file, turnStartMs);
               if (stamp) images.set(file, stamp);
             }
+          }
+          if (row.ok && ((['blender_run', 'godot_run'].includes(name) && result?.review?.projectId)
+              || (name === 'creative_review' && args.action === 'record_version'))) {
+            row.creativeProjectId = result.review?.projectId || result.projectId;
+            ctx.creativeProjectId = row.creativeProjectId;
+            if (name === 'creative_review') {
+              row.files = [result.artifactPath];
+              files.add(result.artifactPath);
+            }
+          }
+          if (name === 'creative_review' && args.action === 'record_review') {
+            row.action = args.action;
+            row.version = args.version;
           }
           if (name === 'goal_manage' || name === 'project_manage') row.action = args.action;
           if (row.ok && name === 'project_manage' && Array.isArray(result?.artifacts)) row.files = result.artifacts;
@@ -432,7 +461,7 @@ export function createAgentToolbox({
       } catch {}
     }
     signal?.throwIfAborted();
-    return { ...reply, ...progress(!stalled), exhausted: !stalled, text: finalText };
+    return { ...reply, ...progress(!stalled), exhausted: !stalled, text: deliveryText(finalText) };
   }
 
   function hasMatchingSkill(text) {

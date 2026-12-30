@@ -32,14 +32,15 @@ export function selectArtifact({ files, projectId, creativeReview, verify, prefe
   const project = creativeReview?.getProject?.(projectId) || creativeReview?.listProjects?.()
     .find(p => p.versions.some(v => candidates.some(f => key(f) === key(v.artifactPath))));
   const versions = project?.versions.filter(v => v.verified) || [];
-  const best = versions.find(v => v.version === project?.bestVersion);
+  const best = creativeReview?.getBestArtifact?.(project?.projectId || projectId)
+    ?? versions.find(v => v.version === project?.bestVersion);
   const order = [best?.artifactPath, preferred, ...candidates.filter(isImageArtifact), ...candidates].filter(Boolean);
   for (const file of new Set(order)) {
     if (project?.versions.some(v => key(v.artifactPath) === key(file)) &&
         !versions.some(v => key(v.artifactPath) === key(file))) continue;
     const check = verify(file);
     if (!check?.ok) continue;
-    const version = versions.findLast(v => key(v.artifactPath) === key(file));
+    const version = file === best?.artifactPath ? best : versions.findLast(v => key(v.artifactPath) === key(file));
     return { artifactPath: file, projectId: project?.projectId || projectId,
       bestVersion: version?.version || bestVersion || 'v1', artifactSize: check.size, artifactUpdatedAt: check.updatedAt };
   }
@@ -148,7 +149,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
     const byRecency = rows.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     return [...new Set([...direct, ...byRecency])].slice(0, 2);
   }
-  function pickReadyForProactive(nowMs = +clock(), { verifyArtifact, owner } = {}) {
+  function pickReadyForProactive(nowMs = +clock(), { verifyArtifact, owner, creativeReview } = {}) {
     const check = fn => typeof fn === 'function' ? fn(nowMs) : fn;
     if (check(isQuietHours) || !check(canPushOwner)) return null;
     const rows = pruneExpired(nowMs).sort((a, b) => b.relevance - a.relevance);
@@ -157,6 +158,19 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
           d.relevance < 0.5 || Date.parse(d.createdAt) > nowMs ||
           (owner && d.expectedOwner && String(owner) !== String(d.expectedOwner))) continue;
       try {
+        const best = d.projectId && creativeReview?.getBestArtifact?.(d.projectId);
+        if (best && key(best.artifactPath) !== key(d.artifactPath)) {
+          const check = verifyArtifact?.(best.artifactPath);
+          if (!check?.ok) continue;
+          const duplicate = rows.find(other => other !== d && other.projectId === d.projectId &&
+            other.expectedOwner === d.expectedOwner && other.deliveryState !== 'expired' &&
+            other.artifactPath && key(other.artifactPath) === key(best.artifactPath));
+          if (duplicate) continue;
+          Object.assign(d, { artifactPath: best.artifactPath, bestVersion: best.version,
+            artifactSize: check.size, artifactUpdatedAt: check.updatedAt });
+          write(rows);
+          return d;
+        }
         const result = verifyArtifact?.(d.artifactPath);
         if (result === true || (result?.ok && (!d.artifactSize || result.size === d.artifactSize)
           && (!d.artifactUpdatedAt || result.updatedAt === d.artifactUpdatedAt))) return d;
