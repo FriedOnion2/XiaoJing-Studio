@@ -5,7 +5,13 @@ import {randomUUID} from 'node:crypto'
 import {execFile} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 import {atomicWriteFile} from './config.mjs'
-const lab=(process.env.XIAOJING_SKILL_LAB||'F:/skill-lab/').replace(/[\\/]*$/,'/')
+export function resolveSkillLab(appRoot, explicit = process.env.XIAOJING_SKILL_LAB) {
+  if (explicit?.trim()) return path.resolve(explicit.trim())
+  const candidates = [path.join(appRoot, 'skill-lab'), path.resolve(appRoot, '..', 'skill-lab'),
+    path.join(path.parse(appRoot).root, 'skill-lab')]
+  return candidates.find(dir => fs.existsSync(path.join(dir, 'runtime'))) || candidates[0]
+}
+const lab = resolveSkillLab(path.resolve(import.meta.dirname, '..')) + path.sep
 const bin=lab+'runtime/Scripts/'
 function findFfmpegBinDir(){
   const pkgRoot=path.join(process.env.LOCALAPPDATA||'','Microsoft/WinGet/Packages')

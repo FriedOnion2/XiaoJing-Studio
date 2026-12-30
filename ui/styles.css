@@ -751,6 +751,15 @@ body.studio {
 .review-versions .best { border-color: var(--ocean); background: var(--wash); }
 .review-versions button { margin: 8px 6px 0 0; }
 .review-versions img { max-width: 100%; }
+.review-versions input { width: 100%; min-width: 0; margin-top: 8px; }
+.growth-section { grid-column: 1 / -1; padding-block: 12px; min-width: 0; }
+.growth-section > small, .growth-section article small { color: var(--ocean); }
+.growth-section article h4, .growth-section article p { margin: 6px 0; }
+#growthReview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: 18px; }
+#growthReview > div { min-width: 0; }
+#growthReview > div > h4 { color: var(--ocean); margin: 8px 0; }
+#growthReview article { padding: 12px 0; border-top: 1px solid var(--edge); }
+#growthReview article, #creativeProjects, #lifeTimeline, #lifeGoals { overflow-wrap: anywhere; }
 .review-versions pre { white-space: pre-wrap; }
 .space-cover {
   grid-column: 1/-1; display: flex; align-items: center; gap: 20px; flex-wrap: wrap;

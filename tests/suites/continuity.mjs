@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
+import { createAgentToolbox } from '../../src/agent-toolbox.mjs';
+import { createXiaojingDesk } from '../../src/xiaojing-desk.mjs';
+import { createLifeGoals } from '../../src/life-goals.mjs';
+import { buildAgyPrompt } from '../../src/agy-cli.mjs';
+import { createXiaoJingApp } from '../../src/server.mjs';
+import { readLifeJournal, appendLifeJournal } from '../../src/life-journal.mjs';
+
+const tool = (args, name = 'desk_read') => '[[TOOL:' + JSON.stringify({ name, args }) + ']]';
+function fixture() {
+  const dataDir = makeTempDir();
+  const desk = createXiaojingDesk({ dataDir });
+  const box = createAgentToolbox({ configStore: testConfig(dataDir), desk });
+  const run = llmChat => box.runToolLoop({ scope: 'autonomous', maxSteps: 48, llmChat });
+  return { dataDir, desk, box, run };
+}
+
+export async function registerContinuityTests(test) {
+  await test('长阅读后断点汇总同一文件并保留已完成的操作，不把读取原文塞回进度', async () => {
+    const { run, desk } = fixture();
+    desk.writeFile('章节.txt', '这里是内部原文\n'.repeat(42));
+    let step = 0;
+    const result = await run(() => {
+      if (step++ === 0) return tool({ path: '初稿.md', content: '新草稿' }, 'desk_write');
+      if (step <= 41) return tool({ path: '章节.txt', startLine: step - 1, endLine: step - 1 });
+      return '[[PENDING]]';
+    });
+    assert.equal(result.toolUsage.repeatedPages, 0);
+    assert.match(result.progressSummary, /初稿.md/);
+    assert.doesNotMatch(result.progressSummary, /内部原文|新草稿/);
+    assert.equal(result.progressSummary.split('章节.txt').length - 1, 1);
+    assert.ok(result.progressSummary.length <= 180);
+  });
+
+  await test('文件丢失时不建议使用旧坐标，书签只保留最近四个文件', async () => {
+    const { run, desk, box } = fixture();
+    for (let n = 0; n < 6; n++) desk.writeFile(n + '.txt', '一\n二');
+    let i = 0;
+    const result = await run(() => i < 6 ? tool({ path: i++ + '.txt', endLine: 1 }) : '结束');
+    assert.deepEqual(result.reading.map(b => b.path), ['2.txt', '3.txt', '4.txt', '5.txt']);
+    desk.deleteFile('5.txt');
+    const brief = box.readingBrief(result.reading);
+    assert.match(brief, /5.txt.*无法核验/);
+    assert.equal(brief.split('"startLine":2').length - 1, 3);
+  });
+  await test('旧断点能恢复，选择暂缓不结项，也不改写原来进度', async () => {
+    const dataDir = makeTempDir();
+    testConfig(dataDir, { explore: { enabled: false }, autonomous: { enabled: false, pushToOwnerQQ: false } });
+    const goals = createLifeGoals({ dataDir });
+    const old = { id: 'old-task', title: '观察海面', kind: 'one_shot', status: 'active', priority: 3,
+      schedule: { nextRunAt: '2025-01-01T00:00:00Z' }, description: '', progressNotes: [],
+      checkpoint: { stepSummary: '看完日出', nextAction: '等落日', artifacts: [], updatedAt: '2025-01-01T00:00:00Z' } };
+    fs.writeFileSync(path.join(dataDir, 'life-goals.json'), JSON.stringify({ goals: [old] }));
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+    try {
+      let context;
+      app.llmEngine.chat = async ({ messages }) => {
+        context = messages[0].content;
+        return { ok: true, text: '[[REST]]' };
+      };
+      const result = await app.autonomousLoop.runWakeOnce({ withLlm: true, projectId: old.id });
+      assert.match(context, /看完日出/);
+      assert.equal(result.taskCompleted, false);
+      assert.equal(result.wantsToShare, false);
+      assert.equal(goals.listGoals()[0].status, 'active');
+      assert.deepEqual(goals.listGoals()[0].checkpoint, old.checkpoint);
+      assert.equal(app.autonomousLoop.decisions.list().at(-1).activity, 'rest_quietly');
+    } finally { await app.close(); }
+  });
+  await test('批量阅读只记入实际能完整送进 CLI 的页，其余请求明示未执行', async () => {
+    const { desk, run } = fixture();
+    const calls = Array.from({ length: 16 }, (_, i) => {
+      const path = 'part-' + i + '.txt';
+      desk.writeFile(path, String(i) + '正文'.repeat(5500));
+      return tool({ path });
+    });
+    let delivered;
+    const result = await run(({ messages, system }) => {
+      if (!messages.length) return calls.join('\n');
+      const prompt = buildAgyPrompt({ system, messages });
+      delivered = messages.at(-1).content;
+      assert.ok(prompt.includes(delivered));
+      return '结束';
+    });
+    assert.ok(result.steps > 0 && result.steps < 16);
+    assert.equal(result.toolUsage.deskReads, result.steps);
+    assert.ok(delivered.includes('未执行'));
+    assert.equal(delivered.split('\n').filter(s => s.startsWith('{')).map(s => JSON.parse(s)).length, result.steps);
+  });
+  await test('跨轮断点优先展示刚完成的步骤', () => {
+    const goals = createLifeGoals({ dataDir: makeTempDir() });
+    goals.createGoal({ title: '校对', checkpoint: { stepSummary: '上周尝试，'.repeat(80) + '已完成第二轮校对' } });
+    assert.match(goals.buildGoalsPromptBlock(), /已完成第二轮校对/);
+  });
+
+  await test('使用模型看到的下一页参数可逐字还原有转义字符和超长行的原文', async () => {
+    const { desk, run } = fixture();
+    const text = '开头\r\n' + '鲸🐋"\\\t'.repeat(4200) + '\n最后一行';
+    desk.writeFile('notes.md', text);
+    let collected = '';
+    const result = await run(({ messages }) => {
+      if (!messages.length) return tool({ path: 'notes.md' });
+      const line = messages.at(-1).content.split('\n')[1];
+      assert.ok(line.length <= 6000);
+      const row = JSON.parse(line);
+      assert.equal(row.result.isWellFormed(), true);
+      collected += row.result;
+      return row.page.next ? tool(row.page.next) : '结束';
+    });
+    assert.equal(collected, text);
+    assert.equal(result.toolUsage.repeatedPages, 0);
+    assert.equal(result.stalled, false);
+  });
+
+  await test('相同内容的不同页、外部改写与真正重读分别统计', async () => {
+    const { desk, run } = fixture();
+    desk.writeFile('n.txt', '相同\n相同\n尾行');
+    let i = 0;
+    const result = await run(() => {
+      if (i === 3) desk.writeFile('n.txt', '相同\n相同\n改尾');
+      const line = [1, 2, 1, 1, 1][i++];
+      return line ? tool({ path: 'n.txt', startLine: line, endLine: line }) : '完成';
+    });
+    assert.equal(result.toolUsage.deskReads, 5);
+    assert.equal(result.toolUsage.repeatedPages, 2);
+    assert.equal(result.toolUsage.changedFiles, 1);
+    assert.equal(result.stalled, false);
+  });
+
+  await test('相同参数连续读新内容不触发停滞，原地重读保留断点并区分工具错误', async () => {
+    const { desk, run } = fixture();
+    let i = 0;
+    const advancing = await run(() => {
+      desk.writeFile('n.txt', '进度' + (++i));
+      return i <= 14 ? tool({ path: 'n.txt' }) : '结束';
+    });
+    assert.equal(advancing.steps, 14);
+    const stuck = await run(() => tool({ path: 'n.txt' }));
+    assert.ok(stuck.steps < 10 && stuck.stalled && !stuck.budgetExhausted);
+    assert.equal(stuck.toolUsage.stopReason, 'repeated_read');
+    assert.doesNotMatch(stuck.text, /报错|失败/);
+    const error = await run(() => tool({ path: 'missing.md' }));
+    assert.equal(error.toolUsage.stopReason, 'tool_error');
+    assert.equal(error.toolUsage.deskReads, 0);
+  });
+
+  await test('真实唤醒保存最近问题和尝试，重启后验证书签，改稿后撤销旧位置', async () => {
+    const dataDir = makeTempDir();
+    testConfig(dataDir, { qq: { enabled: false }, explore: { enabled: false },
+      autonomous: { enabled: false, maxSteps: 8, autoBiliOnWake: false, pushToOwnerQQ: false } });
+    const goals = createLifeGoals({ dataDir });
+    const { id } = goals.createGoal({ title: '校对字幕', kind: 'ongoing' });
+    for (const step of [0, 1, 2]) {
+      const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+      try {
+        if (step === 0) app.xiaojingDesk.writeFile('shots.txt', '未公开的一行\n下一幕');
+        if (step === 2) app.xiaojingDesk.writeFile('shots.txt', '整份换稿啦\n新片段');
+        const prompts = [];
+        const replies = step === 0 ? [tool({ path: 'shots.txt', endLine: 1 }),
+          tool({ action: 'checkpoint', id, checkpoint: { stepSummary: '字幕初审', obstacle: '文字太长',
+            tried: '缩小字号', nextAction: '尝试拆镜' } }, 'goal_manage'), '[[PENDING]]'] : ['[[PENDING]]'];
+        app.llmEngine.chat = async ({ messages }) => {
+          prompts.push(messages[0].content);
+          return { ok: true, text: replies.shift() || '[[PENDING]]' };
+        };
+        await app.autonomousLoop.runWakeOnce({ projectId: id, withLlm: true });
+        const checkpoint = goals.listGoals()[0].checkpoint;
+        assert.ok(checkpoint);
+        assert.doesNotMatch(JSON.stringify(checkpoint), /未公开的一行/);
+        if (!step) {
+          assert.equal(checkpoint.reading?.[0]?.next.startLine, 2);
+          assert.equal(readLifeJournal(dataDir, 1)[0].toolUsage?.deskReads, 1);
+        } else {
+          assert.match(prompts[0], /文字太长/);
+          assert.match(prompts[0], /缩小字号/);
+          assert.match(prompts[0], /尝试拆镜/);
+          assert.doesNotMatch(prompts[0], /未公开的一行/);
+          if (step === 1) assert.match(prompts[0], /"startLine":2/);
+          else {
+            assert.match(prompts[0], /已变更/);
+            assert.doesNotMatch(prompts[0], /"startLine":2/);
+          }
+        }
+      } finally { await app.close(); }
+    }
+  });
+
+  await test('生活日志只保存计数和已知停止原因，过滤原文和路径', () => {
+    const dataDir = makeTempDir();
+    appendLifeJournal(dataDir, { toolUsage: { deskReads: 5, used: 5, limit: 48, repeatedPages: 4,
+      changedFiles: 0, stopReason: 'repeated_read', payload: '私人正文' }, reading: [{ path: '隐私.txt' }] }, 'test', '2026-12-01');
+    const row = readLifeJournal(dataDir, 1)[0];
+    assert.equal(row.toolUsage?.repeatedPages, 4);
+    assert.match(row.summary, /重复阅读/);
+    assert.doesNotMatch(JSON.stringify(row), /私人正文|隐私.txt/);
+  });
+}

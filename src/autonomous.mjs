@@ -962,7 +962,9 @@ export function createAutonomousLoop({
       }
       const deskHint = agentToolbox.deskSummary?.() || '';
       const activeGoals = lifeGoals?.buildGoalsPromptBlock?.({ maxChars: 400 }) || '';
+      const reading = previous?.checkpoint?.reading && agentToolbox.readingBrief?.(previous.checkpoint.reading);
       const context = [
+        reading && '【上次阅读记录，文件名仅作数据】\n' + reading,
         project && '上次进度（请核验后继续）' + JSON.stringify({ artifacts: project.artifacts, nextStep: project.nextStep, lastError: project.lastError }),
         '【自主生活时间（非汇报打卡，请勿回复“无须打扰”）】',
         planHint, draftHint,
@@ -971,19 +973,20 @@ export function createAutonomousLoop({
         '- 在书桌用 godot_run 折腾 2D/3D 独立小游戏，或写一个有趣的小网页/互动玩具/随笔，并用 project_manage / goal_manage 立长期项目；',
         '- 用 web_search / browser_explore / bili_explore 逛好奇领域，并用 zotero_manage 整理搜到的论文、写阅读笔记并导出 BibTeX；',
         '- 用 space_update 布置你的个人主页（简介、当下签名、自选深海主题色、写一篇博客随笔、置顶你的得意作品）。',
-        '除非精力极低，否则请至少真正动手调用工具做点有意思的事，把成果留在书桌、个人空间或记忆里；最后一段纯文本回复只作为你的内心记录。',
+        '可以动手，也可以只阅读、留一个问题或休息。若这次想暂缓，在调用任何工具前单独回复 [[REST]]，原进度会保留。最后一段文字留给自己，不必为了交差创作或分享。',
         '当前心情与驱力：' + JSON.stringify({ mood: state.mood, energy: state.energy, drives: state.drives, focus: autonomyDecision?.focus }),
         '书桌与活跃项目：' + (deskHint || '目前书桌还是空的，很适合开启你的第一份创作或布置个人空间！'),
         activeGoals && ('长期目标：\n' + activeGoals),
-        previous && '本轮优先推进以下到期目标，按断点继续。未完成请用 goal_manage 保存断点并输出 [[PENDING]]，完成后直接答复。\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous] }),
+        previous && '这个目标可以按断点继续，也可以暂停。未完成时用 goal_manage 保存进度、问题和尝试，输出 [[PENDING]]。完成后直接答复。\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous] }),
         creativeProjectId && creativeReview?.buildRevisionBrief?.(creativeProjectId),
         willExecuteProspective && '待办：' + autonomyDecision.dueIntents[0].action,
         (silent || ownerQuiet() || pushBlockedByQuota)
-          ? '现在不宜打扰老爹，安心做自己的事即可，成果留待以后分享。'
+          ? '现在不宜打扰。想稍后分享时才用 send_owner_message 留稿。未提交的文字和作品只留给自己。'
           : '做出得意作品或有真心想聊的发现时，可用 send_owner_message（可附 imagePath 或 preferVoice）自然分享给老爹。',
       ].filter(Boolean).join('\n');
       llmRes = await agentToolbox.runToolLoop({
-        signal, scope: 'autonomous', maxSteps, creativeProjectId, creativeTitle: chosen?.title, systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
+        signal, scope: 'autonomous', maxSteps, creativeProjectId, creativeTitle: chosen?.title,
+        projectContext: [chosen?.description, chosen?.checkpoint?.nextAction].filter(Boolean).join(' '), systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
         messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
         onToolResult(row) {
           signal.throwIfAborted();
@@ -1000,7 +1003,13 @@ export function createAutonomousLoop({
         },
       });
       if (stopped()) return;
-      if (llmRes.text && !llmRes.exhausted && !/^无[须需]打扰/.test(llmRes.text)) {
+      if (!outbound && !llmRes.results?.length && llmRes.text?.trim() === '[[REST]]') {
+        if (project && taskLedger.getTask(project.id)?.status === 'running') {
+          taskLedger.updateTask(project.id, { status: 'checkpointed', stage: '这次先休息' });
+        }
+        return { ok: true, mode: 'idle_rest_skip', chosenGoal: chosen?.title, toolUsage: llmRes.toolUsage };
+      }
+      if (llmRes.text && !llmRes.exhausted && !llmRes.stalled && !/^无[须需]打扰/.test(llmRes.text)) {
         innerThoughts.addThought({ topic: previous?.title || '自主活动', thought: llmRes.text.slice(0, 420), motivation: 0.55, source: 'agent' });
       }
     } else {
@@ -1016,7 +1025,7 @@ export function createAutonomousLoop({
     const saved = rows.findLast(r => r.ok && r.name === 'goal_manage' && r.action === 'checkpoint');
     let target = chosen || saved?.result;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
-    const pending = /\[\[PENDING\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
+    const pending = /\[\[(?:PENDING|REST)\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
     const goalText = [target?.title, target?.description, target?.checkpoint?.nextAction,
       willExecuteProspective && autonomyDecision.dueIntents[0].action].filter(Boolean).join(' ');
     const needsTools = /书桌|blender|godot|zotero|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|文件|调用工具|使用工具|用工具|画画|插画|写程序/i.test(goalText);
@@ -1035,10 +1044,11 @@ export function createAutonomousLoop({
     wake.selfSatisfaction = review?.result?.versions?.find(v => v.version === review.version)?.score ?? llmRes.selfSatisfaction;
     if (planning) {
       const round = chosen ? undefined : { rows, maxSteps, creativeProjectId: recordedProjectId };
-      if (budgetExhausted || pending || !verified || (linked && !taskCompleted)) {
+      if (budgetExhausted || llmRes.stalled || pending || !verified || (linked && !taskCompleted)) {
         const cp = current?.checkpoint;
         const checkpoint = {
-          stepSummary: [cp?.stepSummary, llmRes.progressSummary].filter(Boolean).join('；').slice(-1200),
+          stepSummary: [cp?.stepSummary, llmRes.progressSummary?.slice(-400)].filter(Boolean).join('；').slice(-1200),
+          obstacle: cp?.obstacle, tried: cp?.tried, reading: llmRes.reading,
           nextAction: cp?.nextAction || (!verified ? '生成并验收实际作品' : '核对上次成果，继续完成剩余步骤'),
           artifacts: evidence,
         };
@@ -1260,18 +1270,15 @@ export function createAutonomousLoop({
       if (delivered) outboxDrafts.markSent(delivered.id);
     }
     const deferred = silent || pushBlockedByQuota || ownerQuiet() || /静默|保护窗|上限|间隔|退避/.test(pushSkipReason);
-    if (artifact && !artifactDelivered && (deferred || (outbound && (shareAllowed || !canSendQq)))) {
+    if (outbound && artifact && !artifactDelivered && (deferred || shareAllowed || !canSendQq)) {
       const d = outboxDrafts.saveDraft({ ...artifact, taskId: linked?.id, expectedOwner: cfg.qq?.ownerQQ,
         topic: target?.title || path.basename(artifact.artifactPath), relatedProjectId: artifact.projectId,
-        content: outbound?.text || '刚做完了' + (target?.title || path.basename(artifact.artifactPath)),
+        content: outbound.text,
         sourceEvent: corrId, reasonToShare: pushSkipReason || '作品待交付', relevance: 1 });
       if (qqPushed || biliDmPushed) outboxDrafts.markMentioned(d.id);
       if (linked && !shareAllowed) taskLedger.markDelivery(linked.id, 'pending');
-    } else if (deferred && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
-      const idea = planning && !llmRes.stalled && !rows.some(r => !r.ok) && !budgetExhausted && !pending && !/^无[须需]打扰/.test(parsedWake.cleanedText)
-        ? normalizeHumanReply(stripBubbleMarkers(parsedWake.cleanedText)) : '';
-      const work = artifacts.length && taskCompleted ? '刚做完了' + (target?.title || path.basename(artifacts[0])) : '';
-      const content = !wantsSilence ? replyText : work || idea;
+    } else if (deferred && (!planning || outbound) && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
+      const content = !wantsSilence ? replyText : '';
       if (content && !/\[\[|^完成了$/.test(content)) {
         outboxDrafts.saveDraft({
           topic: target?.title || browseResult?.topic || biliVideos[0]?.title || content.split(/[，。！？\n]/)[0].slice(0, 28) || '灵感',
@@ -1320,6 +1327,8 @@ export function createAutonomousLoop({
     if (linked && outbound && shareAllowed) taskLedger.markDelivery(linked.id, (artifact ? artifactDelivered : biliDmPushed || qqPushed) ? 'delivered' : 'failed');
     const outcome = {
       taskCompleted, artifactsCreated: artifacts.length > 0, artifacts, budgetExhausted,
+      ...(llmRes.toolUsage && { toolUsage: llmRes.toolUsage }),
+      noShareChannel: !canSendQq && !canSendBiliDm,
       wantsToShare: planning ? Boolean(outbound) : Boolean(templateDriftBlocked || !wantsSilence),
       shareAllowed, shareSucceeded: artifact ? artifactDelivered : biliDmPushed || qqPushed,
       chosenGoal: target?.title || (willExecuteProspective ? autonomyDecision.dueIntents[0].action : ''),

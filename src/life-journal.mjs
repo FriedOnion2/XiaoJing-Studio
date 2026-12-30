@@ -8,18 +8,50 @@ function label(value) {
   return redactSensitiveText(s).slice(0, 120);
 }
 
+const shareLabels = {
+  delivered: '已送达', delivery_failed: '发送未成功', no_request: '未提交分享',
+  quiet: '静默时段', privacy: '暂不打扰', active_chat: '正在对话', serious: '严肃对话保护',
+  daily_limit: '当天额度已满', cooldown: '仍在冷却', duplicate: '与最近分享重复',
+  no_channel: '通道未开放', filtered: '内容已过滤', blocked: '分享受限',
+};
+
+function shareOutcome(result) {
+  if (result.shareSucceeded) return 'delivered';
+  if (!result.wantsToShare) return 'no_request';
+  if (result.shareAllowed) return 'delivery_failed';
+  const reason = result.entry?.pushSkipReason || '';
+  if (/静默/.test(reason)) return 'quiet';
+  if (/想静静/.test(reason)) return 'privacy';
+  if (/活跃私聊/.test(reason)) return 'active_chat';
+  if (/严肃对话/.test(reason)) return 'serious';
+  if (/已达上限/.test(reason)) return 'daily_limit';
+  if (/间隔|退避/.test(reason)) return 'cooldown';
+  if (/重复/.test(reason)) return 'duplicate';
+  if (result.noShareChannel) return 'no_channel';
+  return reason ? 'filtered' : 'blocked';
+}
+
 // Only project metadata. Never serialize tool payloads, replies, thought text or exceptions.
 export function appendLifeJournal(dataDir, result, reason, at) {
   const { taskCompleted, artifactsCreated, wantsToShare, shareAllowed, shareSucceeded } = result;
   const shareDecision = shareSucceeded ? 'sent' : !wantsToShare ? 'silent' : shareAllowed ? 'failed' : 'blocked';
-  const shareReason = { sent: '已送达', silent: '未提交分享', failed: '发送未成功', blocked: '静默、限额或通道限制' }[shareDecision];
+  const shareCode = shareOutcome(result);
+  const shareReason = shareLabels[shareCode];
   const chosenGoal = label(result.chosenGoal);
   const toolsUsed = result.toolsUsed || [];
-  const status = result.budgetExhausted ? '工具额度用尽，已保存断点' : taskCompleted ? '已完成'
+  const usage = result.toolUsage;
+  const toolUsage = usage && Object.fromEntries(['limit', 'used', 'deskReads', 'repeatedPages', 'changedFiles']
+    .filter(k => Number.isSafeInteger(usage[k]) && usage[k] >= 0 && usage[k] <= 80).map(k => [k, usage[k]]));
+  if (usage && ['budget', 'repeated_read', 'repeated_tool', 'tool_error', 'returned'].includes(usage.stopReason))
+    toolUsage.stopReason = usage.stopReason;
+  const status = toolUsage?.stopReason === 'repeated_read' ? '重复阅读，已暂停'
+    : toolUsage?.stopReason === 'repeated_tool' ? '工具结果重复，已暂停'
+    : toolUsage?.stopReason === 'tool_error' ? '工具连续报错'
+    : result.budgetExhausted ? '工具额度用尽，已保存断点' : taskCompleted ? '已完成'
     : result.mode === 'error' ? '唤醒异常' : '未完成或休息';
   const row = {
-    at, reason, chosenGoal, toolsUsed, taskCompleted, artifactsCreated, wantsToShare, shareAllowed, shareSucceeded,
-    artifacts: (result.artifacts || []).map(label), nextPlan: label(result.nextPlan), shareDecision, shareReason,
+    at, reason, chosenGoal, toolsUsed, ...(toolUsage && { toolUsage }), taskCompleted, artifactsCreated, wantsToShare, shareAllowed, shareSucceeded,
+    artifacts: (result.artifacts || []).map(label), nextPlan: label(result.nextPlan), shareDecision, shareCode, shareReason,
     summary: [chosenGoal || result.mode || '自主唤醒', status, toolsUsed.join('、')].filter(Boolean).join(' · '),
   };
   fs.mkdirSync(dataDir, { recursive: true });

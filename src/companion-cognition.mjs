@@ -51,6 +51,16 @@ function outsideScope(it, { viewer, scopeKey, scope, allowedScopes, channel }) {
   return !!key && !viewer.privateKeys?.includes(key) && key !== viewer.groupId;
 }
 
+function presentFeeling(query) {
+  return /^(?:唉[，,]?)?(?:我)?(?:今天|现在|刚刚|这会儿?)?(?:我)?(?:有点儿?|有些|很|太|好|挺|真|特别)?(?:累|疲惫|困|乏|难受|烦|难过|开心|低落|没精神|想休息)(?:了|啊|呀|哦|呢|啦|死了|透了)?[。.!！…~～]*$/u.test(query.trim());
+}
+
+function justMentioned(item, recent = []) {
+  const phrases = [item.text, item.body, item.line].filter(v => typeof v === 'string' && v.trim().length >= 7);
+  return phrases.length && Array.isArray(recent) && recent.slice(-6).some(m =>
+    m.role === 'assistant' && phrases.some(v => String(m.content || '').includes(v.trim())));
+}
+
 export function reconsiderMemoryItems(items = [], context = {}) {
   const { queryText = '', mood = '' } = context;
   const tone = context.tone || classifyConversationTone(queryText, mood);
@@ -64,6 +74,12 @@ export function reconsiderMemoryItems(items = [], context = {}) {
         || asList(context.doNotMention).includes(it.id) || outsideScope(it, context)
         || it.forgotten || it.payload?.tombstone || ['forgotten','deleted','superseded'].includes(it.status)
         || it.trusted === false || ['low','untrusted'].includes(it.trustLevel)) return decide('reject');
+    if (presentFeeling(queryText) || (justMentioned(it, context.recentMessages) &&
+        !/再说|再讲|重复|重述|复述|记得|上次|回忆|之前/.test(queryText))) return decide('defer');
+    if (/现在|今天|暂时|这会/.test(queryText) && /不想|不要|不喜欢/.test(queryText) && /喜欢|偏好/.test(body))
+      return decide('background', '尊重当下意愿，保留改变主意的空间。');
+    if (it.topic?.length >= 2 && /上次|记得|回忆|之前/.test(queryText) &&
+        context.focusedTopics?.length && !context.focusedTopics.includes(it.topic)) return decide('defer');
     const negative = NEGATIVE_MEM_RE.test(body) || topicGroups.some(re => re.test(body)) || it.negative || it.valence === 'negative';
     const requested = sharedTopic(queryText, body) || [it.title, it.topic, it.body, it.text].some(t => t?.length >= 2 && queryText.includes(t));
     if (affect.disturbLevel === 'quiet' || context.disturbLevel === 'quiet') return decide('defer');
@@ -91,7 +107,8 @@ export function gateChatMemory(recalled, blocks, context) {
   const forbiddenTopics = [...asList(context.forbiddenTopics), ...asList(recalled.forbiddenTopics),
     ...items.filter(it => it.doNotMention || it.payload?.doNotMention).flatMap(it => [it.title, it.body, it.text, it.topic, it.payload?.text]).filter(Boolean)];
   const affect = analyzeTurnAffect({ text: context.queryText, recentMessages: context.recentMessages });
-  const ctx = { ...context, forbiddenTopics, affect };
+  const focusedTopics = items.map(it => it.topic).filter(t => typeof t === 'string' && t.length >= 2 && context.queryText?.includes(t));
+  const ctx = { ...context, focusedTopics, forbiddenTopics, affect };
   const decisions = reconsiderMemoryItems(items, ctx);
   const usedIds = decisions.filter(d => d.text && ['mention','background'].includes(d.decision)).map(d => d.id);
   const gated = reconsiderContextBlocks({ ...blocks,

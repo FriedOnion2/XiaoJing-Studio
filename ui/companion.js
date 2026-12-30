@@ -221,10 +221,35 @@
       return button;
     });
   }
+  function renderGrowth({ interests, reflections }) {
+    const root = $('growthReview');
+    const states = { exploring: '关注中', liked: '曾表示喜欢', paused: '暂时搁置' };
+    const changes = { question: '提问', connect: '联想', pause: '搁置', revisit: '重访', like: '喜欢' };
+    const topics = node('div'), notes = node('div');
+    topics.append(node('h4', '兴趣变化'));
+    notes.append(node('h4', '最近判断'));
+    if (!interests.length) topics.append(node('p', '还没有自选兴趣记录'));
+    if (!reflections.length) notes.append(node('p', '还没有成长手记'));
+    for (const { topic, state, activeDays, latest } of interests) {
+      topics.append(card(topic, [states[state], activeDays > 0 && '关注过 ' + activeDays + ' 天'].filter(Boolean).join(' · '),
+        [latest?.at && stamp(latest.at), changes[latest?.action], latest?.detail, latest?.related].filter(Boolean).join(' · ')));
+    }
+    for (const r of reflections) {
+      const result = r.state === 'withdraw' ? '判断已撤回' : r.judgment || '仍在思考';
+      notes.append(card(r.question, [stamp(r.updated), r.revisions && '修订 ' + r.revisions + ' 次'].filter(Boolean).join(' · '),
+        result, r.uses ? '本次判断 · 有效 ' + r.worked + ' · 无效 ' + r.failed + ' · 未定 ' + (r.uses - r.worked - r.failed) : '',
+        r.lastChecked && '最近核对 · ' + stamp(r.lastChecked)));
+    }
+    root.replaceChildren(topics, notes);
+  }
   function renderReviews({ projects }) {
     list('creativeProjects', projects, '还没有创作版本，完成第一版后会出现在这里。', p => {
       const label = v => (v.version === p.bestVersion ? '★ ' : '') + v.version;
-      const item = card(p.title, p.kind + ' · ' + p.versions.map(label).join(' → '), p.bestReason);
+      const preference = (who, choice) => choice && [who, choice.version, choice.reason].filter(Boolean).join(' · ');
+      const item = card(p.title, p.kind + ' · ' + p.versions.map(label).join(' → '),
+        preference('小鲸的选择', p.selfChoice), preference('你的选择', p.ownerChoice),
+        preference('历史选择', p.legacyChoice || (p.manualBest && !p.selfChoice && !p.ownerChoice && { version: p.bestVersion, reason: p.bestReason })),
+        !p.manualBest && p.bestReason);
       const grid = node('div');
       grid.className = 'review-versions';
       for (const v of p.versions) {
@@ -237,14 +262,26 @@
           v.flaws.length && '不足 · ' + v.flaws.join('、'), v.nextFix && '下一版 · ' + v.nextFix]) {
           if (line) panel.append(node('p', line));
         }
-        const select = node('button', best ? (p.manualBest ? '★ 已选最佳' : '★ 固定为最佳') : '☆ 选为最佳');
+        const mine = v.version === p.ownerChoice?.version;
+        const reason = node('input');
+        reason.type = 'text';
+        reason.maxLength = 240;
+        reason.placeholder = '喜欢的理由（选填）';
+        reason.setAttribute('aria-label', v.version + ' 喜欢的理由');
+        reason.value = mine ? p.ownerChoice.reason : '';
+        const select = node('button', mine ? '已选这版' : '选为我的偏好');
         select.className = 'btn btn-ghost';
-        select.disabled = best && p.manualBest;
+        select.disabled = mine;
+        reason.oninput = () => {
+          if (!mine) return;
+          select.disabled = reason.value.trim() === p.ownerChoice.reason;
+          select.textContent = select.disabled ? '已选这版' : '更新理由';
+        };
         select.onclick = async () => {
           select.disabled = true;
           try {
             await api('/api/creative/projects/' + encodeURIComponent(p.projectId) + '/select-best',
-              { method: 'POST', body: { version: v.version } });
+              { method: 'POST', body: { version: v.version, reason: reason.value.trim() } });
             await refresh('reviews');
           } catch (e) { select.disabled = false; toast(e.message, true); }
         };
@@ -259,7 +296,7 @@
           } catch (e) { pane.textContent = e.message; }
           finally { preview.disabled = false; }
         };
-        panel.append(select, preview, pane);
+        panel.append(reason, select, preview, pane);
         grid.append(panel);
       }
       item.append(grid);
@@ -270,6 +307,8 @@
     const labels = { active: '进行中', completed: '已完成', abandoned: '已停止', paused: '已暂停' };
     list('lifeGoals', goals, '还没有长期目标', g => card(g.title, labels[g.status] || g.status,
       g.description, g.checkpoint?.stepSummary || g.progressNotes?.at(-1),
+      g.checkpoint?.obstacle && '遇到的问题 · ' + g.checkpoint.obstacle,
+      g.checkpoint?.tried && '尝试过 · ' + g.checkpoint.tried,
       g.checkpoint?.nextAction && '下一步 · ' + g.checkpoint.nextAction,
       g.checkpoint?.artifacts?.join(' · ')));
   }
@@ -277,7 +316,9 @@
     const today = new Date().toDateString();
     list('lifeTimeline', entries, '还没有自主活动记录', e => card(
       e.chosenGoal || e.summary, (new Date(e.at).toDateString() === today ? '今天 · ' : '') + stamp(e.at),
-      e.chosenGoal && e.summary?.split(' · ').slice(1).join(' · '),
+      e.chosenGoal && e.summary?.split(' · ').slice(1, e.toolUsage ? 2 : undefined).join(' · '),
+      e.toolUsage && '工具 ' + e.toolUsage.used + ' / ' + e.toolUsage.limit + ' · 阅读 ' + e.toolUsage.deskReads
+        + ' · 重读 ' + e.toolUsage.repeatedPages + ' · 发现变更 ' + e.toolUsage.changedFiles,
       e.artifacts?.join(' · '), e.nextPlan && '接下来 · ' + e.nextPlan, e.shareReason));
   }
   function renderRequests({ requests }) {
@@ -406,6 +447,7 @@
     lab: ['/api/evolution/lab', 'evolutionSummary', renderLab],
     progress: ['/api/tasks/ledger', 'taskProgress', renderProgress],
     today: ['/api/life/today', 'todayTrail', renderToday],
+    growth: ['/api/life/growth', 'growthReview', renderGrowth],
     reviews: ['/api/creative/projects', 'creativeProjects', renderReviews],
     profile: ['/api/space', 'spaceStatus', renderSpace],
     goals: ['/api/life-goals', 'lifeGoals', renderGoals],
@@ -416,7 +458,7 @@
   };
   const versions = {};
   async function refresh(tab) {
-    const keys = tab === 'space' ? ['profile', 'reviews', 'goals', 'journal', 'progress', 'today', 'cognition', 'lab'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
+    const keys = tab === 'space' ? ['profile', 'growth', 'reviews', 'goals', 'journal', 'progress', 'today', 'cognition', 'lab'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
     await Promise.all(keys.map(async key => {
       const [url, id, render] = panels[key];
       if (!$(id)) return;

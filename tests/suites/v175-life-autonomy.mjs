@@ -6,6 +6,7 @@ import { createOutboxDrafts } from '../../src/outbox-drafts.mjs';
 import { createLifeDecisionHistory, decideLifeActivity } from '../../src/life-decision.mjs';
 import { assembleContextBlocks } from '../../src/context-budget.mjs';
 import { createPersonaEngine } from '../../src/persona.mjs';
+import { readLifeJournal } from '../../src/life-journal.mjs';
 
 export async function registerV175Tests(test) {
   await test('v175 草稿合并、跨项目隔离、过期与上限', () => {
@@ -103,6 +104,9 @@ export async function registerV175Tests(test) {
       };
       const wake = () => app.autonomousLoop.runWakeOnce({ withLlm: true });
       const first = await wake();
+      const latest = () => readLifeJournal(dataDir, 1)[0];
+      assert.equal(latest().shareCode, 'quiet');
+      assert.doesNotMatch(JSON.stringify(latest()), /画成了一片海/);
       assert.ok(plan.includes(first.lifeDecision.reason));
       assert.equal(calls, 0);
       const response = await fetch(url + '/api/life/today', { headers: { 'x-xj-token': token } });
@@ -112,14 +116,17 @@ export async function registerV175Tests(test) {
       assert.equal(body.decisions[0].reason, first.lifeDecision.reason);
       store.save({ autonomous: { quietHoursStart: 0, quietHoursEnd: 0 } });
       const retry = await wake();
+      assert.equal(latest().shareCode, 'delivery_failed');
       assert.equal(retry.lifeDecision.targetDraftId, body.drafts[0].id);
       assert.match(plan, /可选分享素材.*鲸歌/);
       assert.equal(calls, 1);
       assert.equal(app.outboxDrafts.listDrafts()[0].status, 'pending');
       delivered = true;
       assert.equal((await wake()).qqPushed, true);
+      assert.equal(latest().shareCode, 'delivered');
       assert.equal(app.outboxDrafts.listDrafts()[0].status, 'sent');
       const throttled = await wake();
+      assert.equal(latest().shareCode, 'cooldown');
       assert.match(throttled.entry.pushSkipReason, /间隔|上限/);
       assert.deepEqual(app.outboxDrafts.listDrafts().map(d => d.status), ['sent']);
       message = '海星，今天画了五个角';

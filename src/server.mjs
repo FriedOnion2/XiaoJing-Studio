@@ -263,7 +263,7 @@ export function createXiaoJingApp({
   });
   taskLedger.recoverInterruptedTasks();
   observe(() => cognitiveWorld.syncFromEvidence({ creativeReview, taskLedger, selfSkills }));
-  const agentToolbox = createAgentToolbox({ taskLedger, creativeReview,
+  const agentToolbox = createAgentToolbox({ taskLedger, creativeReview, interestLoop,
     desk: xiaojingDesk, creativeStudio, visionEngine, stickerStore, selfSkills, webExplorer, egoExplorer, biliExplorer, memory: memoryEngine,
     reminders: { addReminder: args => reminderService.addReminder(args) },
     onGoalsChange: () => autonomousLoop.refreshSchedule(),
@@ -346,7 +346,7 @@ export function createXiaoJingApp({
     ...createEvolutionRoutes({
       selfSkills, selfEvolution,
     }),
-    ...createCompanionRoutes({ cognitiveWorld, evolutionLab, selfEvolution, memoryEngine, taskLedger, creativeReview, creativeStudio, configStore, autonomousLoop, backgroundWorker,
+    ...createCompanionRoutes({ interestLoop, cognitiveWorld, evolutionLab, selfEvolution, memoryEngine, taskLedger, creativeReview, creativeStudio, configStore, autonomousLoop, backgroundWorker,
       xiaojingDesk,
       stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, duplexVoice, agentWatcher, personaAutonomy, traceHub,
     }),

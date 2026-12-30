@@ -53,10 +53,51 @@ export function createInterestLoop({
   visionEngine = null,
   biliExplorer = null,
   traceHub,
+  clock = () => new Date(),
 }) {
   const graphFile = path.join(configStore.dataDir, 'interest-graph.json');
   const cardsFile = path.join(configStore.dataDir, 'knowledge-cards.md');
   const curiosityInFlight = new Set();
+  const historyFile = path.join(configStore.dataDir, 'interest-history.json');
+  const localDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' });
+
+  function histories() {
+    if (!fs.existsSync(historyFile)) return [];
+    const items = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+    if (!Array.isArray(items)) throw Error('兴趣记录格式异常');
+    return items;
+  }
+  function interestHistory(topic) {
+    return describeInterest(histories().find(i => i.topic === topic));
+  }
+  function describeInterest(item) {
+    if (!item) return null;
+    return { ...item, activeDays: new Set(item.events.filter(e => e.action !== 'pause')
+      .map(e => localDay.format(new Date(e.at)))).size };
+  }
+  function reflectInterest({ topic, action, detail, related }) {
+    const clean = value => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ').slice(0, 120) : '';
+    topic = clean(topic);
+    detail = clean(detail);
+    if (!topic || !detail || !['question', 'like', 'pause', 'revisit', 'connect'].includes(action))
+      throw Error('请注明主题、变化和具体原因');
+    related = action === 'connect' ? clean(related) : '';
+    if (action === 'connect' && (!related || related === topic)) throw Error('请注明关联话题');
+    const list = histories();
+    const current = list.find(i => i.topic === topic) || { topic, state: 'exploring', events: [] };
+    const now = new Date(clock()), prev = current.events.at(-1);
+    if (prev && prev.action === action && prev.detail === detail && prev.related === related &&
+        localDay.format(now) === localDay.format(new Date(prev.at))) return { topic, state: current.state, duplicate: true };
+    if (action === 'pause') current.state = 'paused';
+    else if (action === 'like') current.state = 'liked';
+    else if (current.state === 'paused') current.state = 'exploring';
+    current.events = [...current.events, { at: now.toISOString(), action, detail, related }].slice(-50);
+    atomicWriteFile(historyFile, JSON.stringify([current, ...list.filter(i => i.topic !== topic)].slice(0, 200)), { mode: 0o600 });
+    return { topic, state: current.state, count: current.events.length };
+  }
+  function pausedTopics() {
+    return new Set(histories().filter(i => i.state === 'paused').map(i => i.topic));
+  }
 
   function readDaemonTopics() {
     const autoDir = configStore.load()?.paths?.autonomousDir || '';
@@ -302,12 +343,14 @@ export function createInterestLoop({
     if (topic.trim()) {
       chosen = { id: '', topic: topic.trim(), sourceHint: sourceHint || 'auto' };
     } else {
-      let queued = g.topics.filter((t) => t.status === 'queued' && !isTopicCoolingDown(t)).sort((a, b) => (b.priority || 0) - (a.priority || 0));
+      const paused = pausedTopics();
+      const eligible = t => t.status === 'queued' && !paused.has(t.topic) && !isTopicCoolingDown(t);
+      let queued = g.topics.filter(eligible).sort((a, b) => (b.priority || 0) - (a.priority || 0));
       chosen = queued[0];
       if (!chosen && autoReplenish) {
         await replenishCuriosityQueue({ useLlm });
         g = loadGraph();
-        queued = g.topics.filter((t) => t.status === 'queued' && !isTopicCoolingDown(t)).sort((a, b) => (b.priority || 0) - (a.priority || 0));
+        queued = g.topics.filter(eligible).sort((a, b) => (b.priority || 0) - (a.priority || 0));
         chosen = queued[0];
       }
       if (!chosen) throw new Error('兴趣探索队列已空，且未能自动续添新主题');
@@ -590,17 +633,22 @@ export function createInterestLoop({
 
   function getInterestSummaryText({ maxChars = 360 } = {}) {
     const g = loadGraph();
-    const isSeed = (t) => ['t-ocean', 't-ai-mem', 't-anime'].includes(t.id);
-    const sorted = [...(g.topics || [])]
-      .sort((a, b) => (b.weight || (isSeed(b) ? 0.1 : b.priority / 58) || 0) - (a.weight || (isSeed(a) ? 0.1 : a.priority / 58) || 0));
-    if (!sorted.length) return '';
-    const labels = sorted.map((t) => {
-      const w = Number(t.weight || 0);
-      return w > 1.05 ? `${t.topic}(权重${w.toFixed(1)})` : t.topic;
-    });
-    const text = `【我自己的兴趣偏好】\n我平时喜欢并主动关注的话题：${labels.join('、')}。当被问起“你喜欢什么/对什么感兴趣/昨晚想看啥方向”时直接按这个回答，不要说不知道。`;
-    return text.slice(0, maxChars);
+    const records = histories();
+    const known = new Set(records.map(t => t.topic));
+    const active = records.filter(t => t.state !== 'paused');
+    const candidates = g.topics.filter(t => !known.has(t.topic) && !['t-ocean', 't-ai-mem', 't-anime'].includes(t.id));
+    const summary = [
+      ...active.slice(0, 5).map(t => (t.state === 'liked' ? '曾表示喜欢 ' : '曾主动关注 ') + t.topic),
+      ...candidates.slice(0, 8).map(t => (t.lastExploredAt ? '浏览过 ' : '候选 ') + t.topic +
+        (Number(t.weight) > 1.05 ? '(权重' + Number(t.weight).toFixed(1) + ')' : '')),
+    ];
+    if (!summary.length) return '';
+    return ('【兴趣线索】候选和浏览记录不代表喜好，可以改变主意。\n' + summary.join('、')).slice(0, maxChars);
   }
 
-  return { loadGraph, addTopic, removeTopic, updateFilters, replenishCuriosityQueue, runCuriosityCycle, getInterestSummaryText, cardsFile };
+  function recentInterests() {
+    return histories().slice(0, 5).map(describeInterest).map(({ topic, state, activeDays, events }) =>
+      ({ topic, state, activeDays, latest: events.at(-1) }));
+  }
+  return { recentInterests, reflectInterest, interestHistory, loadGraph, addTopic, removeTopic, updateFilters, replenishCuriosityQueue, runCuriosityCycle, getInterestSummaryText, cardsFile };
 }

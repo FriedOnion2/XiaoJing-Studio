@@ -20,6 +20,28 @@ async function invoke(box, options, name, args) {
 }
 
 export async function registerV180Tests(test) {
+  await test('界面选择与小鲸的独立偏好分开归档，重启和改选均不串改', async () => {
+    const dataDir = makeTempDir();
+    const creativeReview = createCreativeReview({ dataDir });
+    creativeReview.recordVersion(draft);
+    creativeReview.recordVersion({ ...draft, artifactPath: '岛/2.png' });
+    creativeReview.selectBestVersion({ projectId, version: 'v1', reason: '色彩更好' });
+    const box = createAgentToolbox({ creativeReview });
+    const choose = (version, reason) => invoke(box, { scope: 'autonomous' }, 'creative_review',
+      { action: 'select_best', projectId, version, reason, by: 'owner' });
+    assert.ok((await choose('v2', '构图更好')).ok);
+    const other = createCreativeReview({ dataDir });
+    assert.equal(other.getBestArtifact(projectId).version, 'v1');
+    const project = other.getProject(projectId);
+    assert.equal(project.selfChoice?.version, 'v2');
+    assert.equal(project.ownerChoice?.reason, '色彩更好');
+    assert.match(other.buildRevisionBrief(projectId), /构图更好/);
+    assert.ok((await choose('v1', '今天更喜欢留白')).ok);
+    const saved = createCreativeReview({ dataDir }).getProject(projectId);
+    assert.deepEqual(saved.choices.map(x => x.by), ['owner', 'self', 'self']);
+    assert.equal(saved.ownerChoice.reason, '色彩更好');
+    assert.equal(saved.selfChoice.reason, '今天更喜欢留白');
+  });
   await test('v180 低分保留旧版、高分晋级、手选跨重启保留', () => {
     const dataDir = makeTempDir();
     const r = createCreativeReview({ dataDir });

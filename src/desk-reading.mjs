@@ -1,0 +1,109 @@
+import { createHash } from 'node:crypto';
+
+function source(desk, path) {
+  const text = desk.readFile(path, { maxChars: 512 * 1024 });
+  return { text, version: createHash('sha256').update(text).digest('hex') };
+}
+
+function coordinate(n, fallback) {
+  if (n == null) return fallback;
+  if (!Number.isSafeInteger(+n) || +n < 1) throw Error('行号和列号从 1 开始');
+  return +n;
+}
+
+// Return exactly the contiguous text that fits in the serialized tool response.
+function pageOf(text, path, args, limit) {
+  const starts = [0];
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+  const startLine = coordinate(args.startLine, 1);
+  const startColumn = coordinate(args.startColumn, 1);
+  const endLine = Math.min(coordinate(args.endLine, starts.length), starts.length);
+  const from = starts[startLine - 1] + startColumn - 1;
+  if (startLine > endLine || from >= (starts[startLine] ?? text.length + 1) || /[\uDC00-\uDFFF]/.test(text.charAt(from)))
+    throw Error('阅读位置越界，请核对文件和行列号');
+  const until = starts[endLine] ?? text.length;
+  const page = { path, startLine, startColumn, totalLines: starts.length, next: null };
+  const preview = args.endLine == null && args.startLine == null && text.length > limit
+    ? { tailPreview: '中段已省略，仅预览文末 ' + Array.from(text.slice(-96)).slice(-40).join('') } : {};
+  const reserved = JSON.stringify({ name: 'desk_read', ok: true, result: '', ...preview, page: { ...page,
+    next: { path, startLine: 999999, startColumn: 999999, endLine: 999999 } } }).length;
+  if (reserved + 16 > limit) throw Error('路径过长，请单独读取此文件');
+  let hi = Math.min(until, from + limit - reserved), lo = from;
+  while (lo < hi) {
+    const mid = Math.ceil((hi + lo) / 2);
+    if (JSON.stringify(text.slice(from, mid)).length - 2 <= limit - reserved) lo = mid;
+    else hi = mid - 1;
+  }
+  let to = lo;
+  if (to < until) {
+    if (/[\uDC00-\uDFFF]/.test(text.charAt(to)) || (text[to - 1] === '\r' && text[to] === '\n')) to--;
+    const boundary = text.lastIndexOf('\n', to - 1) + 1;
+    if (boundary > (from + to) / 2) to = boundary;
+  }
+  if (to < text.length) {
+    let line = startLine;
+    while (line < starts.length && starts[line] <= to) line++;
+    page.next = { path, startLine: line, startColumn: to - starts[line - 1] + 1 };
+    if (to < until && endLine < starts.length) page.next.endLine = endLine;
+  }
+  return { result: text.slice(from, to), page, from, to, preview };
+}
+
+export function createDeskReading(desk) {
+  const recent = new Map(), seen = new Set();
+  const counts = { deskReads: 0, repeatedPages: 0, changedFiles: 0 };
+  let repeatStreak = 0;
+
+  function read(args, limit) {
+    const { text, version } = source(desk, args.path);
+    const path = args.path.replaceAll('\\', '/').split('/').filter(p => p && p !== '.').join('/');
+    const { result, page, from, to, preview } = pageOf(text, path, args, limit);
+    const key = JSON.stringify([path, version, from, to]);
+    const previous = recent.get(path);
+    counts.deskReads++;
+    if (previous && previous.version !== version) counts.changedFiles++;
+    if (seen.has(key)) {
+      counts.repeatedPages++;
+      repeatStreak++;
+    } else {
+      seen.add(key);
+      repeatStreak = 0;
+    }
+    recent.delete(path);
+    recent.set(path, { ...page, version });
+    return { result, page, ...preview };
+  }
+
+  return {
+    read, counts,
+    get repeatStreak() { return repeatStreak; },
+    advance() { repeatStreak = 0; },
+    bookmarks: () => [...recent.values()].slice(-4),
+  };
+}
+
+export function mergeBookmarks(...groups) {
+  const pages = new Map();
+  const valid = n => Number.isSafeInteger(n) && n > 0 && n <= 524289;
+  for (const item of groups.filter(Array.isArray).flatMap(list => list.slice(-4))) {
+    const { path, version, startLine, startColumn, next } = item || {};
+    if (typeof path !== 'string' || !path || path.length > 300 || /[\x00-\x1f<>:|?*"]/.test(path)
+        || !valid(startLine) || !valid(startColumn) || typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version)) continue;
+    if (next && (!valid(next.startLine) || !valid(next.startColumn))) continue;
+    pages.delete(path);
+    pages.set(path, { path, version, startLine, startColumn, next: next ? { path,
+      startLine: next.startLine, startColumn: next.startColumn, ...(valid(next.endLine) && { endLine: next.endLine }) } : null });
+  }
+  return [...pages.values()].slice(-4);
+}
+
+export function readingBrief(desk, items) {
+  return mergeBookmarks(items).map(({ path, version, next, startLine, startColumn }) => {
+    const file = JSON.stringify(path);
+    try {
+      if (source(desk, path).version !== version) return file + ' 已变更，旧书签作废，请重新核对。';
+    } catch { return file + ' 当前无法核验，旧位置不可用。'; }
+    return file + ' 未变，上次返回从' + startLine + '行' + startColumn + '列开始的片段。'
+      + (next ? '可续读 ' + JSON.stringify(next) : '片段到达文件末尾。');
+  }).join('\n');
+}

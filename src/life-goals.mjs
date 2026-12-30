@@ -1,3 +1,4 @@
+import { mergeBookmarks } from './desk-reading.mjs';
 import { roundProgress } from './task-ledger.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -98,7 +99,9 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
       id: old.id || randomUUID(), title: clip(title), description: clip(description, 1500),
       kind, status, priority, schedule, ...(intentId ? { intentId: clip(intentId) } : {}),
       checkpoint: checkpoint ? {
-        stepSummary: clip(checkpoint.stepSummary, 1200), nextAction: clip(checkpoint.nextAction),
+        stepSummary: String(checkpoint.stepSummary ?? '').trim().slice(-1200), nextAction: clip(checkpoint.nextAction),
+        obstacle: clip(checkpoint.obstacle, 180), tried: clip(checkpoint.tried, 180),
+        reading: mergeBookmarks(old.checkpoint?.reading, checkpoint.reading),
         artifacts: strings(checkpoint.artifacts), updatedAt: checkpoint === old.checkpoint ? checkpoint.updatedAt : stamp,
       } : null,
       progressNotes: notes.slice(-50), createdAt: old.createdAt || stamp, updatedAt: stamp,
@@ -181,8 +184,9 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     return goals.map(g => {
       const cp = g.checkpoint;
       return [g.id, g.kind, clip(g.title, 100), cp && '下一步 ' + clip(cp.nextAction, 140),
-        cp && '成果 ' + clip(cp.artifacts.join(', '), 100), cp && '断点 ' + clip(cp.stepSummary, 180),
-        clip(g.description, 100), clip(g.progressNotes.at(-1), 80)].filter(Boolean).join(' ');
+        cp?.obstacle && '问题 ' + clip(cp.obstacle, 90), cp?.tried && '尝试过 ' + clip(cp.tried, 90),
+        cp && '最近断点 ' + String(cp.stepSummary || '').slice(-180),
+        cp && '成果 ' + clip(cp.artifacts.join(', '), 100), clip(g.description, 100), clip(g.progressNotes.at(-1), 80)].filter(Boolean).join(' ');
     }).join('\n').slice(0, Math.max(0, maxChars));
   }
   return { restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, upsertCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun };

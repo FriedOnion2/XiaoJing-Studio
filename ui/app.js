@@ -1018,6 +1018,7 @@
     setFieldValueSafe('autoStartH', autoCfg.activeHoursStart ?? 0);
     setFieldValueSafe('autoEndH', autoCfg.activeHoursEnd ?? 0);
     setFieldValueSafe('chkAutoUseLlm', Boolean(autoCfg.useLlmOnWake));
+    setFieldValueSafe('chkGrowthRecall', autoCfg.growthRecall !== false);
 
     const outbox = auto.outbox || [];
     $('autoOutboxList').innerHTML = outbox.length
@@ -1665,6 +1666,7 @@
             activeHoursStart: Number.isFinite(startRaw) ? startRaw : 0,
             activeHoursEnd: Number.isFinite(endRaw) ? endRaw : 0,
             useLlmOnWake: $('chkAutoUseLlm').checked,
+            growthRecall: $('chkGrowthRecall').checked,
           },
         },
       });

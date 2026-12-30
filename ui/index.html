@@ -188,6 +188,9 @@
           <section class="card"><small>TODAY　/　上海时间</small><h3>今天的小鲸</h3>
             <div id="studioLights"></div><div id="todayTrail"></div>
           </section>
+          <section class="growth-section"><small>GROWTH　/　回顾</small><h3>成长手记与兴趣</h3>
+            <div id="growthReview" aria-live="polite"></div>
+          </section>
           <section class="card cognition-card">
             <small>COGNITION　/　v2.0</small><h3>小鲸认知画像 &amp; 进化实验室</h3>
             <div id="cognitivePortrait"></div>
@@ -562,6 +565,7 @@
                 <label>活跃时段起（北京时间 0-23）<input id="autoStartH" type="number" min="0" max="23" /></label>
                 <label>活跃时段止（北京时间 0-23）<input id="autoEndH" type="number" min="0" max="23" /></label>
                 <label class="check-label align-end"><input type="checkbox" id="chkAutoUseLlm" /> 定时唤醒调用模型</label>
+                <label class="check-label align-end"><input type="checkbox" id="chkGrowthRecall" /> 自主项目回想相关手记</label>
               </div>
               <div class="row wrap gap-8 mt-12">
                 <button class="btn btn-primary" id="btnSaveAutoCfg">保存</button>

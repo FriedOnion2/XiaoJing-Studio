@@ -191,15 +191,35 @@ export async function registerV220Tests(test) {
     } finally { await app.close(); }
   });
 
-  await test('v220 自主创作静默留稿，文件缺失不发送，补发无需模型', async () => {
+  for (const withFile of [false, true]) await test('静默期间没有提交分享时不补发' + (withFile ? '个人作品' : '私人文字'), async () => {
+    const { app, store, sent } = fixture();
+    try {
+      const hour = (new Date().getUTCHours() + 8) % 24;
+      store.save({ autonomous: { quietHoursStart: hour, quietHoursEnd: (hour + 2) % 24 } });
+      app.agentToolbox.runToolLoop = async () => {
+        if (withFile) app.xiaojingDesk.writeFile('私人手记.md', '留给自己');
+        return { text: '今天只想把这段感想留给自己', files: withFile ? ['私人手记.md'] : [],
+          results: [{ name: withFile ? 'desk_write' : 'desk_list', ok: true }] };
+      };
+      const first = await app.autonomousLoop.runWakeOnce({ withLlm: true });
+      assert.equal(first.wantsToShare, false);
+      assert.equal(app.outboxDrafts.listDrafts().length, 0);
+      store.save({ autonomous: { quietHoursStart: 0, quietHoursEnd: 0 } });
+      await app.autonomousLoop.runWakeOnce({ withLlm: false });
+      assert.equal(sent.length, 0);
+    } finally { await app.close(); }
+  });
+
+  await test('v220 自主创作明确申请分享才静默留稿，文件缺失不发送，补发无需模型', async () => {
     const { app, store, sent } = fixture();
     try {
       const hour = (new Date().getUTCHours() + 8) % 24;
       store.save({ autonomous: { quietHoursStart: hour, quietHoursEnd: (hour + 2) % 24 } });
       let runs = 0;
-      app.agentToolbox.runToolLoop = async () => {
+      app.agentToolbox.runToolLoop = async ({ queueOwnerMessage }) => {
         runs++;
         app.xiaojingDesk.writeFile('海.md', '潮声');
+        queueOwnerMessage({ text: '想让你看看这段潮声' });
         return { text: '写好了', files: ['海.md'], results: [{ name: 'desk_write', ok: true }] };
       };
       await app.autonomousLoop.runWakeOnce({ withLlm: true });

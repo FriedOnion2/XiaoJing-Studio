@@ -66,7 +66,7 @@ elif mode == 'film':
         image.save(f'{i}.png')
     import os
     import subprocess
-    sys.path.insert(0, data.get('openmontageDir') or 'F:/skill-lab/sources/openmontage')
+    sys.path.insert(0, data['openmontageDir'])
     from tools.video.video_stitch import VideoStitch
     if data.get('bin'):
         os.environ['PATH'] = data['bin'] + os.pathsep + os.environ['PATH']

@@ -4,15 +4,17 @@
 
 # 小鲸独立舱 · XiaoJing Studio
 
-## v3.1.0 · 成长手记
+## v3.2.0 · 接着昨天做，也可以改主意
 
-试着在主人私聊里问她「翻翻成长手记，有哪个想法是你后来改变的？」她可以从同一个问题的几次记录中找出当时的依据、遇到的反例和仍然没把握的地方。没有记录时，允许问题暂时留白。
+小鲸昨晚校对了一半字幕。今天再打开项目，她能看到上次遇到的问题、试过的办法和下一行位置。稿子改过，她会收到重新核对的提示。她也可以暂时放下这件事。
 
-她也可以在自主运行时按兴趣留下问题，实际尝试后再记下新场景的差异与结果。手记按需调用，没有固定任务量。记录保存在本地 `data/growth-journal.json`，不会改写人格文件。关闭书桌创作授权会停用该工具。详情见[版本说明](docs/v3.1.0.md)。
+- 在「小鲸的空间」看近期兴趣、判断修订、项目断点和生活时间线。创作展柜把你的选择和小鲸的选择分开保留。
+- 自主项目可按场景回想一条相关手记，在「QQ 与自主通道」的自主参数中可以关闭。未提出分享的自主文字和作品不再自动排入补发队列。
+- 查看[本版更新与验证说明](docs/v3.2.0.md)及[上一版成长手记](docs/v3.1.0.md)。
 
-**一个零第三方依赖、无需本地显卡/本地模型、3 分钟凭 1 个云端 API Key 即可开箱运行的独立 AI 伴侣桌面客户端。**
+XiaoJing Studio 是一个本地运行的 AI 伴侣客户端，支持 Windows 桌面和浏览器。可以接入云端模型，无需本地显卡。Windows 桌面使用 WebView2，服务使用 Node.js 和 SQLite。
 
-> 基于 **Node.js 24 原生能力**（`node:http` / `node:sqlite` / `fetch` / 原生 `WebSocket`）+ **Windows WinForms WebView2** 构建：零 `node_modules`、全部配置与记忆 100% 保存在本地，彻底脱离重型宿主进程。
+> 人格、手记和项目记录保存在本机。使用外部模型时，参与生成的对话、召回片段和工具结果会随请求发给所选服务。请根据内容选择合适的服务。
 
 ---
 
@@ -28,9 +30,10 @@
 ### 方式 B：源码启动（Windows / macOS / Linux 通用）
 
 ```bash
-# 1. 克隆仓库（零 npm install，无需第三方 node_modules）
+# 1. 克隆仓库并安装图像处理依赖
 git clone https://github.com/FriedOnion2/XiaoJing-Studio.git
 cd XiaoJing-Studio
+npm install --omit=dev
 
 # 2. 初始化工作区与默认人格（不会覆盖已有 IDENTITY.md）
 npm run setup
@@ -88,7 +91,7 @@ XiaoJing-Studio/
 ├── docs/EXTENSIONS.md              # 可选扩展进阶指南（QQ / TTS / Qwen3 / Ego / MCP）
 ├── launcher/                       # Windows WinForms + WebView2 桌面外壳与打包脚本
 ├── scripts/                        # 辅助工具脚本（如 B 站扫码登录 bili-qr-login.mjs）
-├── src/                            # 零第三方依赖 ESM 核心源码（情绪/记忆v2/看视频/伴随/自进化）
+├── src/                            # ESM 核心源码（情绪/记忆v2/看视频/伴随/自进化）
 ├── ui/                             # 深海月光玻璃控制台与水晶桌宠浮窗 3.0（原生 HTML/CSS/JS）
 ├── tests/                          # 隔离临时目录离线自动化测试套件（100 项，npm test）
 └── package.json

@@ -3,12 +3,13 @@ import { createLifeGoals } from '../life-goals.mjs';
 import { createDreamDiary } from '../dream-and-forget.mjs';
 import path from 'node:path';
 import { mediaTypes } from '../xiaojing-desk.mjs';
+import { createGrowthJournal } from '../growth-journal.mjs';
 import { readLifeJournal } from '../life-journal.mjs';
 import { AUTONOMY_PRESETS, resolveEffectiveAutonomy } from '../config.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
-  cognitiveWorld, evolutionLab, selfEvolution, memoryEngine,
+  cognitiveWorld, evolutionLab, selfEvolution, memoryEngine, interestLoop,
   configStore, autonomousLoop, xiaojingDesk, backgroundWorker, taskLedger, creativeReview, creativeStudio,
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
@@ -99,6 +100,10 @@ export function createCompanionRoutes({
       try { sendJson(res, 200, { ok: true, space: space.update(patch) }); }
       catch (error) { sendJson(res, 400, { ok: false, error: error.message }); }
     }],
+    ['GET /api/life/growth', async (_req, res) => sendJson(res, 200, {
+      ok: true, interests: interestLoop.recentInterests(),
+      reflections: createGrowthJournal(configStore.dataDir)({ action: 'lookback' }),
+    })],
     ['GET /api/life-goals', async (_req, res) => sendJson(res, 200, { ok: true, goals: goals.listGoals() })],
     ['GET /api/life-journal', async (_req, res, url) => {
       sendJson(res, 200, { ok: true, entries: readLifeJournal(configStore.dataDir, url.searchParams.get('limit')) });

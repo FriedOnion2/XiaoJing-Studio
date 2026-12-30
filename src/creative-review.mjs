@@ -77,15 +77,18 @@ export function createCreativeReview({ dataDir, desk, clock = () => new Date(), 
   function buildRevisionBrief(projectId) {
     const p = getProject(projectId);
     const review = p?.versions.findLast(v => Number.isFinite(v.score));
-    if (!review?.nextFix) return '';
+    const choices = [p?.selfChoice && '我偏好 ' + p.selfChoice.version + '，' + p.selfChoice.reason,
+      p?.ownerChoice && '主人选择 ' + p.ownerChoice.version + '，' + p.ownerChoice.reason].filter(Boolean).join('。');
+    if (!review?.nextFix) return choices;
     const latest = p.versions.at(-1);
     const { roundsUsed, maxRounds } = canIterateMore(projectId);
     return [
+      choices,
       '创作复评 ' + projectId + '，最新 ' + latest.version + '（' + latest.artifactPath + '），最佳 ' + (p.bestVersion || '待定'),
       review.version + ' 自评 ' + review.score + ' 分，缺点：' + (review.flaws.join('、').slice(0, 300) || '未列出'),
       '下一版 nextFix：' + review.nextFix.slice(0, 500),
       '今日剩余 ' + Math.max(0, maxRounds - roundsUsed) + ' 轮' + (roundsUsed >= maxRounds ? '，今天停止重绘' : '，请另存新版并复评'),
-    ].join('。');
+    ].filter(Boolean).join('。');
   }
   function recordReview({ projectId, version, visualCritique, score, strengths, flaws, nextFix }) {
     const { p, entry } = lookup(projectId, version);
@@ -102,12 +105,22 @@ export function createCreativeReview({ dataDir, desk, clock = () => new Date(), 
     }
     return commit(p);
   }
-  function selectBestVersion({ projectId, version, reason }) {
-    const { p } = lookup(projectId, version);
-    p.bestVersion = version;
-    p.bestReason = clean(reason) || '手动选定';
+  function choose({ projectId, version, reason }, by) {
+    const { p, entry } = lookup(projectId, version);
+    if (by === 'self' && !entry.verified) throw Error('先核验作品再选版本');
+    if (p.manualBest && !p.ownerChoice && !p.selfChoice && !p.legacyChoice) {
+      p.legacyChoice = { version: p.bestVersion, reason: p.bestReason };
+    }
+    const choice = { by, version, reason: clean(reason).slice(0, 240), at: new Date(clock()).toISOString() };
+    p[by === 'owner' ? 'ownerChoice' : 'selfChoice'] = choice;
+    p.choices = [...(p.choices || []), choice].slice(-32);
+    const selected = p.ownerChoice || p.legacyChoice || p.selfChoice;
+    p.bestVersion = selected.version;
+    p.bestReason = selected.reason || '手动选定';
     p.manualBest = true;
     return commit(p);
   }
-  return { buildRevisionBrief, getBestArtifact, recordVersion, recordReview, selectBestVersion, canIterateMore, listProjects, getProject };
+  const selectBestVersion = input => choose(input, 'owner');
+  const selectSelfVersion = input => choose(input, 'self');
+  return { buildRevisionBrief, getBestArtifact, recordVersion, recordReview, selectBestVersion, selectSelfVersion, canIterateMore, listProjects, getProject };
 }
