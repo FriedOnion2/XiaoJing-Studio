@@ -241,13 +241,20 @@ export function createXiaoJingApp({
   const creativeReview = createCreativeReview({ dataDir, desk: xiaojingDesk,
     onVerified: () => observe(() => cognitiveWorld.syncFromEvidence({ creativeReview })) });
   const creativeStudio = createCreativeStudio({ heavyScheduler: createHeavyScheduler(), desk: xiaojingDesk, fetchImpl, traceHub });
-  const taskLedger = createTaskLedger({ dataDir, desk: xiaojingDesk, onStatus: task => observe(() => {
-    if (task.status === 'completed') cognitiveWorld.syncFromEvidence({ taskLedger });
-    if (['failed', 'paused_budget', 'checkpointed', 'delivery_failed'].includes(task.status))
-      evolutionLab.captureFailure({ source: 'task_ledger', category: task.status,
-        summary: task.lastError || task.stage || task.status, evidence: { taskId: task.id, at: task.updatedAt },
-        targetScope: task.lastTool || 'task' });
-  }) });
+  const taskLedger = createTaskLedger({ dataDir, desk: xiaojingDesk,
+    onDeliveryFailed: ({ task, error }) => observe(() => evolutionLab.captureFailure({
+      source: 'task_ledger', category: 'delivery_failed', summary: String(error || 'delivery_failed'),
+      evidence: { taskId: task.id, at: task.updatedAt, deliveryStatus: task.deliveryStatus },
+      targetScope: task.lastTool || 'task',
+    })),
+    onStatus: task => observe(() => {
+      if (task.status === 'completed') cognitiveWorld.syncFromEvidence({ taskLedger });
+      if (['failed', 'paused_budget', 'checkpointed', 'delivery_failed'].includes(task.status))
+        evolutionLab.captureFailure({ source: 'task_ledger', category: task.status,
+          summary: task.lastError || task.stage || task.status, evidence: { taskId: task.id, at: task.updatedAt },
+          targetScope: task.lastTool || 'task' });
+    }),
+  });
   taskLedger.recoverInterruptedTasks();
   observe(() => cognitiveWorld.syncFromEvidence({ creativeReview, taskLedger, selfSkills }));
   const agentToolbox = createAgentToolbox({ taskLedger, creativeReview,
@@ -263,6 +270,7 @@ export function createXiaoJingApp({
   });
   const outboxDrafts = createWakeDrafts(configStore);
   const qqService = createQqOneBotService({
+    onReplyFailure: failure => observe(() => evolutionLab.captureFailure(failure)),
     outboxDrafts, agentToolbox, backgroundWorker,
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,

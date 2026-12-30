@@ -19,7 +19,7 @@ const transitions = {
 const deliveries = ['pending', 'delivered', 'partial', 'failed', 'not_required'];
 const paths = items => [...new Set(items.filter(p => typeof p === 'string' && p.trim()))];
 
-export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onStatus }) {
+export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onStatus, onDeliveryFailed }) {
   const file = path.join(dataDir, 'task-ledger.json');
   const now = () => new Date(clock()).toISOString();
   const verify = rel => verifyArtifact(desk, rel);
@@ -79,7 +79,9 @@ export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onSt
     return updateTask(id, { artifacts: [...artifacts, rel], artifactChecks: [...artifacts, rel].map(verify) });
   }
   function markDelivery(id, deliveryStatus, error = '') {
-    return updateTask(id, { deliveryStatus, deliveryError: error });
+    const task = updateTask(id, { deliveryStatus, deliveryError: error });
+    if (deliveryStatus === 'failed') onDeliveryFailed?.({ task: structuredClone(task), deliveryStatus, error });
+    return task;
   }
   function recoverInterruptedTasks() {
     const recovered = [];

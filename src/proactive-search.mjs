@@ -1,3 +1,4 @@
+import { isTransientNetworkError, waitForRetry } from './network-retry.mjs';
 /**
  * 主动联网检索编排器（模型自主触发 + 知识盲区兜底，最多 1 轮，防死循环）。
  *
@@ -570,6 +571,7 @@ export async function runChatWithProactiveSearch({
 
   let currentExtra = initialOnline?.text || '';
   let roundsUsed = 0;
+  let delivered = false;
 
   while (true) {
     const promptPack = personaEngine.buildSystemPrompt({
@@ -586,22 +588,37 @@ export async function runChatWithProactiveSearch({
       mcpToolsText,
     });
     const canAskMore = canDirectiveProbe && roundsUsed < roundLimit && allDirectives.length < totalLookupLimit;
-    const guard = stream ? createStreamDirectiveGuard(onDelta) : null;
+    const generate = async () => {
+      signal?.throwIfAborted();
+      let active = true;
+      const guard = stream ? createStreamDirectiveGuard(delta => {
+        if (signal?.aborted || !onDelta) return;
+        delivered = true;
+        onDelta(delta);
+      }) : null;
+      try {
+        const reply = await llmEngine.chat({
+          channel, signal, role: (roundsUsed > 0 && proactiveRole) ? proactiveRole : role,
+          providerId, system: promptPack.prompt, messages, stream, correlationId,
+          onDelta: guard ? delta => { if (active) guard.onDelta(delta); } : null,
+        });
+        signal?.throwIfAborted();
+        return { reply, guard };
+      } finally { active = false; }
+    };
 
-    signal?.throwIfAborted();
-    const reply = await llmEngine.chat({
-      channel, signal,
-      role: (roundsUsed > 0 && proactiveRole) ? proactiveRole : role,
-      providerId,
-      system: promptPack.prompt,
-      messages,
-      stream,
-      correlationId,
-      onDelta: stream ? (guard ? guard.onDelta : onDelta) : null,
+    let recovered = false;
+    const { reply, guard } = await generate().catch(async error => {
+      signal?.throwIfAborted();
+      if (!evidenceBlocks.length || delivered || !isTransientNetworkError(error)) throw error;
+      await waitForRetry(0, signal);
+      recovered = true;
+      return generate();
     });
     signal?.throwIfAborted();
 
-    let directives = canAskMore ? parseProactiveDirectives(reply.text, perRoundLimit) : [];
+    // A recovery is terminal. Never dispatch directives from the recovered answer.
+    let directives = canAskMore && !recovered ? parseProactiveDirectives(reply.text, perRoundLimit) : [];
     if (!directives.length && canAskMore && roundsUsed === 0 && !initialOnline?.text && !stream) {
       const fb = detectKnowledgeGapFallback(reply.text, userText);
       if (fb) directives = [fb];

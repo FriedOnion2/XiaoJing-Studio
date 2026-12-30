@@ -6,6 +6,8 @@
  *   2. 告别盲 400：捕获并脱敏记录完整 HTTP 状态码、x-request-id、cf-ray、上游错误 type/code/message；
  *   3. 单一真相源每日额度：直接读 config.budget + data/usage-YYYY-MM-DD.json，消除“双额度文件互相覆盖”。
  */
+import { isTransientNetworkError, waitForRetry } from './network-retry.mjs';
+export { isTransientNetworkError };
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
@@ -157,14 +159,10 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
 
   function isRetryableFallbackError(err) {
     if (!err || err.code === 'BUDGET_BLOCKED') return false;
-    if (isAgyAuthError(err)) return true;
+    if (isAgyAuthError(err) || isTransientNetworkError(err)) return true;
     if (err.diagnostics?.httpStatus === 429) return true;
     const msg = String(err.message || err);
     return /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests|invalid model selection|FAILED_PRECONDITION|User location is not supported|响应超时|timeout|ETIMEDOUT|aborted|fetch failed|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up/i.test(msg);
-  }
-
-  function isTransientNetworkError(err) {
-    return /fetch failed|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up/i.test(String(err?.message || err));
   }
 
   const memoryNetCircuit = new Map(); // key: `${baseURL}|${model}` -> { fails, until }
@@ -234,7 +232,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
       })
       .filter(Boolean)
       .sort((a, b) => b.score - a.score);
-    return textOnly ? all.filter(t => !isAgyCliProvider(t.provider)) : all.slice(0, 3);
+    return textOnly ? all.filter(t => !isAgyCliProvider(t.provider)) : all;
   }
 
   function estimateCost(provider, promptTokens, completionTokens) {
@@ -323,13 +321,19 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
       ? [...healthyFallbacks, primaryResolved]
       : [primaryResolved, ...fallbacks];
 
+    const budgetMs = Math.max(1, Math.ceil(Number(primaryResolved.provider.timeoutMs ?? llmCfg.timeoutMs) || 90000));
+    const timeout = AbortSignal.timeout(budgetMs);
+    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const limit = textOnly ? queue.length : Math.min(queue.length, 4);
+    let networkFailed = false;
     let emitted = false;
     const trackDelta = stream && typeof onDelta === 'function'
-      ? (d) => { if (d) { emitted = true; onDelta(d); } }
+      ? (d) => { if (d && !signal.aborted) { emitted = true; onDelta(d); } }
       : onDelta;
 
     let lastErr = null;
-    for (let idx = 0; idx < queue.length; idx += 1) {
+    for (let idx = 0; idx < limit && idx < queue.length; idx += 1) {
+      signal.throwIfAborted();
       const target = queue[idx];
       if (isAgyCliProvider(target.provider) && Date.now() < (agyAuthState.blockedUntil || 0)) {
         const authErr = new Error('agy CLI 登录凭据已过期（冷却熔断中，已跳过启动防连续弹窗），请手动在终端执行一次 agy 登录后恢复');
@@ -337,66 +341,51 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         lastErr = authErr;
         continue;
       }
+      const execute = () => executeSingleProvider({
+        provider: target.provider, apiKey: target.apiKey, llmCfg, channel, role, system,
+        messages, temperature, maxTokens, stream, onDelta: trackDelta, correlationId, signal,
+      });
       try {
-        const res = await executeSingleProvider({
-          provider: target.provider,
-          apiKey: target.apiKey,
-          llmCfg,
-          channel,
-          role,
-          system,
-          messages,
-          temperature,
-          maxTokens,
-          stream,
-          onDelta: trackDelta,
-          correlationId,
-          signal,
-        });
+        let res;
+        try {
+          res = await execute();
+        } catch (err) {
+          signal.throwIfAborted();
+          // CLI owns its own retry loop. Never replay a partially delivered stream.
+          if (emitted || isAgyCliProvider(target.provider) || !isTransientNetworkError(err)) throw err;
+          await waitForRetry(0, signal, 500);
+          signal.throwIfAborted();
+          res = await execute();
+        }
+        signal.throwIfAborted();
         recordMemoryNetResult(target.provider, role, true);
         return res;
       } catch (err) {
-        signal?.throwIfAborted();
-        // A brief network hiccup should not silently drop the only configured provider.
-        // Retry once on the same provider before considering a configured fallback.
-        if (!emitted && isTransientNetworkError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          try {
-            signal?.throwIfAborted();
-            const retryRes = await executeSingleProvider({
-              provider: target.provider,
-              apiKey: target.apiKey,
-              llmCfg,
-              channel,
-              role,
-              system,
-              messages,
-              temperature,
-              maxTokens,
-              stream,
-              onDelta: trackDelta,
-              correlationId,
-              signal,
-            });
-            recordMemoryNetResult(target.provider, role, true);
-            return retryRes;
-          } catch (retryErr) {
-            signal?.throwIfAborted();
-            err = retryErr;
-          }
-        }
+        signal.throwIfAborted();
         lastErr = err;
         recordMemoryNetResult(target.provider, role, false, err);
         markCooldown(target.provider, err);
         const authErr = isAgyAuthError(err);
-        const hasMore = queue.slice(idx + 1).some((q) => !(authErr && isAgyCliProvider(q.provider)));
+        if (!emitted && isTransientNetworkError(err)) {
+          networkFailed = true;
+          // Rank before applying the three-fallback cap, preserving score order within each tier.
+          const independent = ({ provider }) => !isAgyCliProvider(provider)
+            && !isInCooldown(provider) && !isMemoryNetInCooldown(provider, role, Date.now())
+            && (isAgyCliProvider(target.provider) || provider.baseURL !== target.provider.baseURL);
+          const rest = queue.splice(idx + 1);
+          queue.push(...rest.sort((a, b) => Number(independent(b)) - Number(independent(a))));
+        }
+        if (authErr) {
+          const rest = queue.splice(idx + 1);
+          queue.push(...rest.filter(q => !isAgyCliProvider(q.provider)));
+        }
+        const hasMore = idx + 1 < Math.min(limit, queue.length);
         if (textOnly && !emitted) continue;
         const canRetry = !emitted && hasMore && isRetryableFallbackError(err);
         if (!canRetry) throw err;
-        const nextIdx = queue.findIndex((q, j) => j > idx && !(authErr && isAgyCliProvider(q.provider)));
-        const next = queue[nextIdx].provider;
+        const next = queue[idx + 1].provider;
         const errMsg = String(err?.message || '');
-        const reasonTag = authErr
+        const reasonTag = isTransientNetworkError(err) ? '网络瞬断' : authErr
           ? '需重新登录'
           : (/FAILED_PRECONDITION|User location is not supported/i.test(errMsg)
             ? '地区受限'
@@ -411,10 +400,9 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
           summary: `通道 ${target.provider.model} 触发 ${reasonTag}，自动切换备选：${next.model}`,
           meta: { failedId: target.provider.id, nextId: next.id, reason: reasonTag },
         });
-        idx = nextIdx - 1;
       }
     }
-    if (textOnly && !emitted) return { text: '', localOnly: true };
+    if (textOnly && !emitted) return { text: '', localOnly: !networkFailed };
     throw lastErr;
   }
 
@@ -555,7 +543,7 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         summary: `网络/超时异常：${msg}`,
         meta: { providerId: provider.id, model: provider.model, role, protocol, latencyMs: Date.now() - startedAt },
       });
-      throw new Error(`模型请求失败（网络/超时）：${msg}`);
+      throw new Error(`模型请求失败（网络/超时）：${msg}`, { cause: error });
     }
 
     const stripped = provider.stripThinkTags !== false ? stripReasoningTags(adapterOut.text) : { text: String(adapterOut.text || ''), reasoning: '' };

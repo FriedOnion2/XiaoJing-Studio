@@ -1,3 +1,4 @@
+import { isEofError, isTransientNetworkError, waitForRetry } from './network-retry.mjs';
 /**
  * 官方 Antigravity CLI (`agy`) 适配器（仅用于小鲸独立客户端）。
  *
@@ -168,7 +169,7 @@ function runAgyChatOnce({
       settled = true;
       try { child.kill(); } catch {}
       reject(new Error(`agy CLI 响应超时（>${sec}s）`));
-    }, Math.max(15000, Number(timeoutMs) || 60000));
+    }, timeoutMs);
 
     const makeAuthErr = () => {
       const err = new Error('agy CLI 需要重新登录认证（检测到 OAuth 登录等待，已中止以防连续弹窗）');
@@ -241,26 +242,30 @@ export async function runAgyChat({
   const model = String(provider.model || 'gemini-4-hydrogen-low').trim();
   // Windows CreateProcessW 命令行上限 32,767 字符；由 buildAgyPrompt 智能裁剪中段旧历史，确保 system 与最新工具输出绝不被截断
   const promptText = buildAgyPrompt({ system, messages, maxChars: AGY_MAX_PROMPT_CHARS });
-  const effectiveTimeoutMs = Math.min(Math.max(15000, Number(timeoutMs) || 55000), 90000);
-  const sec = Math.max(15, Math.round(effectiveTimeoutMs / 1000));
+  const effectiveTimeoutMs = Math.min(Math.max(1, Number(timeoutMs) || 55000), 90000);
+  const deadline = Date.now() + effectiveTimeoutMs;
+  const timeout = AbortSignal.timeout(Math.ceil(effectiveTimeoutMs));
+  signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const args = [
     '--model', model,
     '--disable-slash-commands',
     '--output-format', 'text',
-    '--print-timeout', `${sec}s`,
     '-p', promptText,
   ];
-  const retries = maxRetries == null ? (spawnImpl === spawn ? 1 : 0) : Math.max(0, Number(maxRetries) || 0);
+  const retries = Math.min(2, Math.max(0, Math.floor(Number(maxRetries ?? 2) || 0)));
 
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let emittedAny = false;
     try {
       signal?.throwIfAborted();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('agy CLI 响应超时');
+      const sec = Math.ceil(remaining / 1000);
       return await runAgyChatOnce({
         bin,
-        args,
-        timeoutMs: effectiveTimeoutMs,
+        args: ['--print-timeout', sec + 's', ...args],
+        timeoutMs: remaining,
         sec,
         cwd,
         signal, spawnImpl,
@@ -270,10 +275,13 @@ export async function runAgyChat({
     } catch (err) {
       signal?.throwIfAborted();
       lastErr = err;
+      const transient = isTransientNetworkError(err);
       const noRetryErr = err?.code === 'AGY_AUTH_REQUIRED' || AGY_AUTH_RE.test(String(err?.message || ''))
-        || /invalid model selection|not recognized as a known model|429|RESOURCE_EXHAUSTED|quota\s*reached|credits balance|响应超时|timeout/i.test(String(err?.message || ''));
-      if (attempt >= retries || emittedAny || noRetryErr) throw err;
-      await new Promise((r) => setTimeout(r, 800));
+        || /invalid model selection|not recognized as a known model|429|RESOURCE_EXHAUSTED|quota\s*reached|credits balance|响应超时/i.test(String(err?.message || ''))
+        || (!transient && /timeout/i.test(String(err?.message || '')));
+      const limit = isEofError(err) ? 2 : transient || spawnImpl === spawn ? 1 : 0;
+      if (attempt >= Math.min(limit, retries) || emittedAny || noRetryErr) throw err;
+      await waitForRetry(attempt, signal);
     }
   }
   throw lastErr;

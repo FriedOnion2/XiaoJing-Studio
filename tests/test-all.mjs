@@ -21,6 +21,7 @@ import { registerV170Tests } from './suites/v170-task-ledger.mjs';
 import { registerV175Tests } from './suites/v175-life-autonomy.mjs';
 
 import { registerV180Tests } from './suites/v180-creative-review.mjs';
+import { registerV210Tests } from './suites/v210-eof-resilience.mjs';
 import { registerV200Tests } from './suites/v200-cognitive-evolution.mjs';
 
 const results = [];
@@ -50,6 +51,7 @@ try {
   await registerV175Tests(test);
   await registerV180Tests(test);
   await registerV200Tests(test);
+  await registerV210Tests(test);
 } finally {
   cleanupTempDirs();
 }
