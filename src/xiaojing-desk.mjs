@@ -124,8 +124,26 @@ export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nod
     if (fs.statSync(file).size > LIMIT) throw Error('文件超过 512 KB');
     return fs.readFileSync(file, 'utf8');
   }
-  function readFile(rel, { maxChars = 16000 } = {}) {
-    return readText(artifact(rel)).slice(0, Math.max(0, maxChars));
+  function readFile(rel, { maxChars = 16000, startLine = null, endLine = null } = {}) {
+    const raw = readText(artifact(rel));
+    if (startLine != null || endLine != null) {
+      const lines = raw.split(/\r?\n/);
+      const s = Math.max(1, Math.floor(Number(startLine) || 1));
+      const e = Math.min(lines.length, Math.max(s, Math.floor(Number(endLine) || (s + 119))));
+      const body = lines.slice(s - 1, e).map((line, i) => `${s + i}: ${line}`).join('\n');
+      return `[${rel} L${s}-${e}/${lines.length}]\n${body}`.slice(0, Math.max(0, maxChars));
+    }
+    return raw.slice(0, Math.max(0, maxChars));
+  }
+  function editFile(rel, { target, replacement = '', replaceAll = false } = {}) {
+    if (typeof target !== 'string' || !target) throw Error('缺少要替换的 target 文本');
+    if (typeof replacement !== 'string') throw Error('replacement 必须是文本');
+    const file = artifact(rel, { write: true });
+    const raw = readText(file);
+    if (!raw.includes(target)) throw Error('未在文件中找到完全匹配的 target 片段');
+    const next = replaceAll ? raw.replaceAll(target, () => replacement) : raw.replace(target, () => replacement);
+    atomicWriteFile(file, checkText(next));
+    return { ok: true, path: rel, size: Buffer.byteLength(next), totalLines: next.split(/\r?\n/).length };
   }
   function writeFile(rel, content) {
     const file = artifact(rel, { write: true });
@@ -274,6 +292,6 @@ export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nod
     } finally { busy = false; }
   }
 
-  return { deskRoot, readBinaryFile, writeBinaryFile, resolveSafePath, listFiles, readFile, writeFile, appendFile, deleteFile, mkdir,
+  return { deskRoot, readBinaryFile, writeBinaryFile, resolveSafePath, listFiles, readFile, writeFile, editFile, appendFile, deleteFile, mkdir,
     listProjects, createProject, getProject, updateProject, buildDeskSummaryForPrompt, runScript };
 }

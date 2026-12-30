@@ -248,6 +248,7 @@ export function createXiaoJingApp({
   reminderService = createReminderService({ dataDir, qqService, traceHub });
   autonomousLoop = createAutonomousLoop({
     agentToolbox,
+    isOwnerBusy: () => backgroundWorker.listTasks().some((t) => t.status === 'running'),
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, personaAutonomy, traceHub,
   });
 

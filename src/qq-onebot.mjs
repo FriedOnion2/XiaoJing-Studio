@@ -708,8 +708,10 @@ export function createQqOneBotService({
       const ownerInGroupCtx = isOwnerInGroup
         ? `【群内身份核验：当前在群里发言的人就是你的${ownerTitle}本人（群昵称「${senderNick}」），请自然认出并称呼${ownerTitle}，切勿当成陌生路人或拒认；注意当前仍是公开群聊，严禁透露私聊隐私、真名、QQ号或本机路径】`
         : '';
+      const deskSnap = isOwnerPrivate ? (agentToolbox?.deskSummary?.({ maxChars: 180 }) || '') : '';
+      const deskCtx = deskSnap ? `【我的书桌最新进度（你之前已经做出来的成果，别忘了）】${deskSnap}` : '';
       const initialOnlineMerged = {
-        text: [isOwnerPrivate && smartSearchHint(cfg.explore), voiceContext, versionCtx, ownerInGroupCtx, ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
+        text: [isOwnerPrivate && smartSearchHint(cfg.explore), deskCtx, voiceContext, versionCtx, ownerInGroupCtx, ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
         info: online.info,
       };
 

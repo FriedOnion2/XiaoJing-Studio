@@ -87,6 +87,7 @@ export function createAutonomousLoop({
   selfSkills = null,
   humanVerify = null,
   personaAutonomy = null,
+  isOwnerBusy = null,
   clock = () => new Date(),
   traceHub,
 }) {
@@ -280,6 +281,15 @@ export function createAutonomousLoop({
   async function executeWakeOnce({ withLlm = null, withBrowse = null, withBili = null, forcePush = false, forceReflect = false, fromTimer = false, consolidate = false } = {}) {
     const cfg = configStore.load();
     if (!agentToolbox && !forcePush && ownerQuiet()) return { ok: true, skipped: true, reason: 'owner_quiet', qqPushed: false };
+    if (fromTimer && !forcePush) {
+      const seenCheck = readBiliSeen();
+      const lastReplyMs = seenCheck.lastOwnerReplyAt ? Date.parse(seenCheck.lastOwnerReplyAt) : 0;
+      const ownerRecentlyActive = Number.isFinite(lastReplyMs) && lastReplyMs > 0 && (Date.now() - lastReplyMs) < 3 * 60 * 1000;
+      if (isOwnerBusy?.() || ownerRecentlyActive) {
+        traceHub?.record({ channel: 'autonomous', stage: 'info', summary: '主人正在 QQ 互动或后台长任务运行中，本轮定时唤醒自动顺延防撞车' });
+        return { ok: true, skipped: true, reason: 'owner_task_busy', qqPushed: false };
+      }
+    }
     const corrId = traceHub.newCorrelationId('auto');
     const local = inspectLocalState();
     lastWakeAt = new Date().toISOString();

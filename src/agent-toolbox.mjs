@@ -75,7 +75,8 @@ export function createAgentToolbox({
     return { statusLine, themeAccent, pinnedArtifacts, postCount: blogPosts.length };
   });
   register('desk_list', 'path?', a => desk.listFiles(a.path));
-  register('desk_read', 'path', a => desk.readFile(a.path));
+  register('desk_read', 'path,startLine?,endLine?(大文件请按行号分段读)', a => desk.readFile(a.path, { startLine: a.startLine, endLine: a.endLine }));
+  register('desk_edit', 'path,target,replacement,replaceAll?(局部改代码优先用它,别重写全文)', a => desk.editFile(a.path, a));
   register('desk_write', 'path,content,append?', a => {
     if (typeof a.content !== 'string') throw Error('缺少文本 content');
     return a.append ? desk.appendFile(a.path, a.content) : desk.writeFile(a.path, a.content);
@@ -208,7 +209,7 @@ export function createAgentToolbox({
       if (name === 'desk_inspect_image' && (!visionEngine?.describeImages || cfg.vision?.enabled === false)) continue;
       if (name === 'sticker_save' && (!stickerStore?.saveDeskSticker || cfg.autonomous?.deskCreationAutoApproved === false)) continue;
       if (name === 'desk_run' && cfg.autonomous?.scriptAutoApproved === false) continue;
-      if (cfg.autonomous?.deskCreationAutoApproved === false && ['desk_write', 'project_manage'].includes(name)) continue;
+      if (cfg.autonomous?.deskCreationAutoApproved === false && ['desk_write', 'desk_edit', 'project_manage'].includes(name)) continue;
       if (name === 'send_owner_message' && !autonomous) continue;
       if (name === 'mcp_call' && !mcpClient?.getServers?.().length) continue;
       if (tool.scope === SAFE && cfg.explore?.enabled === false) continue;
@@ -368,5 +369,5 @@ export function createAgentToolbox({
   }
   return { runToolLoop, hasMatchingSkill, isFreeMode: () => configStore?.load?.()?.autonomyLevel === 'free',
     buildToolboxPromptSection: opts => prompt(available(opts)),
-    deskSummary: () => desk?.buildDeskSummaryForPrompt?.() || '' };
+    deskSummary: (opts) => desk?.buildDeskSummaryForPrompt?.(opts) || '' };
 }
