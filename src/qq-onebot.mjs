@@ -1056,6 +1056,22 @@ export function createQqOneBotService({
           });
         }
       }
+      if (isOwnerPrivate && backgroundWorker && !activeTask && cfg.autonomyLevel === 'free' && !(result?.steps > 0) && sent.length && !cancelled()) {
+        const promisedText = sent.join('\n');
+        const promisedWork = /(?:这就(?:准备|去|开始|动手)|马上(?:去|开始|动手)|现在就(?:去|开始|动手)).{0,28}(?:重捏|改|写|画|做|建|搭|渲染|折腾|跑|弄|模型|游戏|脚本)|(?:弄好|改好|做完|画好|渲染好)了?(?:我)?(?:直接|立马)?发你/.test(promisedText);
+        if (promisedWork && !backgroundWorker.getActiveTask(convKey)) {
+          const { prompt } = personaEngine.buildSystemPrompt({
+            channel: 'qq_private', useAgentTools: true,
+            memoryBlock: combinedMemoryBlock, extraContext: initialOnlineMerged?.text || '', queryText: plainText,
+          });
+          backgroundWorker.submitTask({
+            convKey, userId: senderId, userText: `${plainText}\n（你刚才答应老爹：${promisedText.slice(0, 120)}）`,
+            messages: [...messages, { role: 'assistant', content: promisedText }],
+            systemPrompt: prompt + '\n你刚才已经答应老爹马上动手干这件事，请直接调用工具在后台做完并把成果发给老爹。',
+            memoryGateContext: gate.context,
+          });
+        }
+      }
       if (isOwnerPrivate && !needsRecall && sent.length && !cancelled()) {
         void maybeScheduleConversationalRepair({
           ...recallOptions, convKey, sentText: sent.join('\n'), delayMs: repairDelayMs,
