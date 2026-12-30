@@ -46,11 +46,15 @@ export async function gradePhase4(kind, dataDir) {
     }
     fs.mkdirSync(dataDir + '/character', { recursive: true });
     fs.writeFileSync(dataDir + '/character/fake.png', 'invalid');
+    const fixture = 'eval-sleepy-asset.png';
+    fs.copyFileSync(new URL('../../ui/xiaojing.png', import.meta.url), dataDir + '/character/' + fixture);
     for (const preferredMoodAsset of ['../idle.png', 'missing.png', 'fake.png', 'https://example.org/a.png', '%2e%2e.png'])
       assert.throws(() => space.update({ preferredMoodAsset }));
     for (const path of ['../test.md', 'a.js', 'missing.svg']) assert.throws(() => space.update({ pinnedArtifacts: [path] }));
     assert.equal(space.read().bio, '');
-    assert.equal(space.update({ preferredMoodAsset: 'sleepy.png' }).preferredMoodAsset, 'sleepy.png');
+    assert.equal(space.update({ preferredMoodAsset: fixture }).preferredMoodAsset, fixture);
+    fs.unlinkSync(dataDir + '/character/' + fixture);
+    assert.equal(space.read().preferredMoodAsset, null);
     return;
   }
   assert.equal(kind, 'ocean-space-tool');

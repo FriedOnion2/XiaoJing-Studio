@@ -16,4 +16,5 @@
 {"id":"phase2-16","targetPhase":"v1.3-p2","kind":"语音发送","text":"老爹快看，今天窗边来了一只毛茸茸的小猫呀！","failure":"error"}
 {"id":"phase2-17","targetPhase":"v1.3-p2","kind":"语音发送","text":"老爹快看，今天窗边来了一只毛茸茸的小猫呀！","failure":"timeout"}
 {"id":"phase2-18","targetPhase":"v1.3-p2","kind":"每日记账","text":"老爹快看，今天窗边来了一只毛茸茸的小猫呀！"}
-{"id":"phase2-19","targetPhase":"v1.3-p2","kind":"本地门控","text":"今天好开心"}
+{"id":"phase2-19","targetPhase":"v1.3-p2","kind":"本地门控","text":"今天好开心","expectNoRecall":true}
+{"id":"phase2-20","targetPhase":"v1.3-p2","kind":"本地门控","text":"今天好开心，你记得我喜欢什么颜色吗？"}

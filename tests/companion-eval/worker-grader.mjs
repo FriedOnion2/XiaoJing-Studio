@@ -44,7 +44,10 @@ export async function gradeWorker(kind, dataDir) {
     const result = await loop((call('blender_run') + write).repeat(3), 8);
     assert.equal(result.steps, 5);
     assert.equal(result.stalled, true);
-    assert.match(summary, /同一报错连续失败 3 次主动刹车/);
+    assert.equal(result.toolUsage.stopReason, 'tool_error');
+    assert.equal(result.budgetExhausted, false);
+    assert.equal(result.results.filter(row => row.name === 'blender_run' && !row.ok).length, 3);
+    assert.match(summary, /同一工具连续三次报错/);
     return assert.doesNotMatch(summary, /步数已满/);
   }
   assert.equal(kind, 'worker-image');

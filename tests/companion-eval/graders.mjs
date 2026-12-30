@@ -320,8 +320,9 @@ async function gradePhase2(s, dataDir) {
         assertTiming(entry.meta);
         assert.ok(entry.meta.ttsMs >= 10);
       }
-      assert.deepEqual(heat, ['ok']);
-      assert.match(calls[0].system, /喜欢蓝色/);
+      assert.deepEqual(heat, s.expectNoRecall ? [] : ['ok']);
+      if (s.expectNoRecall) assert.doesNotMatch(JSON.stringify(calls), /喜欢蓝色/);
+      else assert.match(calls[0].system, /喜欢蓝色/);
       assert.doesNotMatch(JSON.stringify(calls), /住院/);
       return;
     }
