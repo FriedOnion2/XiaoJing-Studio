@@ -6,6 +6,7 @@
  *   - 使用官方文档支持的 `-p --model <slug> --output-format text` 非交互模式与 `stdin` 传参；
  *   - `agy models` 用于零费用只读连通性与模型列表探测。
  */
+import { StringDecoder } from 'node:string_decoder';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -59,7 +60,7 @@ function clipKeepHeadTail(text, maxLen) {
 
 export function buildAgyPrompt({ system = '', messages = [], maxChars = AGY_MAX_PROMPT_CHARS } = {}) {
   const limit = Math.max(2000, Number(maxChars) || AGY_MAX_PROMPT_CHARS);
-  const footer = '请直接以小鲸的身份回复 <CURRENT_MESSAGE>。只输出回复正文，不要调用任何工具、不要读写文件、不要输出 XML 标签或解释。';
+  const footer = '请直接以小鲸的身份回复 <CURRENT_MESSAGE>。只输出回复正文，不要调用 agy CLI 自身内置工具或直接读写文件，小鲸的 [[TOOL:...]] 文本协议按系统指令使用。不要输出 XML 标签或解释。';
   const clean = (messages || []).filter((m) => m && m.role && m.content != null);
   const history = clean.slice(0, -1);
   const latest = clean[clean.length - 1];
@@ -124,6 +125,23 @@ function extractUsefulAgyError(stderrText, code) {
   return clean.length > 420 ? clean.slice(-420) : clean;
 }
 
+function readPipe(pipe, stopped, append, overflow) {
+  const decoder = new StringDecoder('utf8');
+  let bytes = 0;
+  pipe?.on('data', chunk => {
+    if (stopped()) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buf.length;
+    if (bytes > 2 * 1024 * 1024) return overflow();
+    const text = decoder.write(buf);
+    if (text) append(text);
+  });
+  return () => {
+    const tail = decoder.end();
+    if (tail && !stopped()) append(tail);
+  };
+}
+
 function runAgyChatOnce({
   bin,
   args,
@@ -154,32 +172,28 @@ function runAgyChatOnce({
 
     const makeAuthErr = () => {
       const err = new Error('agy CLI 需要重新登录认证（检测到 OAuth 登录等待，已中止以防连续弹窗）');
+      err.partialText = stdout.trim();
       err.code = 'AGY_AUTH_REQUIRED';
       err.diagnostics = { httpStatus: 401, errorType: 'agy_auth_required', errorCode: '401', errorMessage: 'agy CLI 登录已过期，需重新登录' };
       return err;
     };
 
-    child.stdout?.on('data', (chunk) => {
-      const text = chunk.toString('utf8');
+    function fail(err) {
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch {}
+      reject(err);
+    }
+    const overflow = () => fail(Object.assign(new Error('agy CLI 输出超过 2 MiB'), { partialText: stdout.trim() }));
+    const endOut = readPipe(child.stdout, () => settled, text => {
       stdout += text;
-      if (!settled && AGY_AUTH_RE.test(`${stdout}\n${stderr}`)) {
-        settled = true;
-        clearTimeout(timer);
-        try { child.kill(); } catch {}
-        reject(makeAuthErr());
-        return;
-      }
-      if (typeof onDelta === 'function' && text) onDelta(text);
-    });
-    child.stderr?.on('data', (chunk) => {
-      stderr += chunk.toString('utf8');
-      if (!settled && AGY_AUTH_RE.test(`${stdout}\n${stderr}`)) {
-        settled = true;
-        clearTimeout(timer);
-        try { child.kill(); } catch {}
-        reject(makeAuthErr());
-      }
-    });
+      if (AGY_AUTH_RE.test(stdout)) return fail(makeAuthErr());
+      if (typeof onDelta === 'function') onDelta(text);
+    }, overflow);
+    const endErr = readPipe(child.stderr, () => settled, text => {
+      stderr += text;
+      if (AGY_AUTH_RE.test(stderr)) fail(makeAuthErr());
+    }, overflow);
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -187,14 +201,16 @@ function runAgyChatOnce({
       reject(new Error(`无法启动 agy CLI：${redactSensitiveText(err?.message || String(err))}`));
     });
     child.on('close', (code) => {
+      endOut();
+      endErr();
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       const reply = stdout.trim();
-      if (code !== 0 && !reply) {
-        if (AGY_AUTH_RE.test(stderr)) return reject(makeAuthErr());
+      if (code !== 0) {
         const detail = extractUsefulAgyError(stderr, code);
         const err = new Error(`agy CLI 返回错误（exit ${code}）：${detail}`);
+        err.partialText = reply;
         err.diagnostics = { httpStatus: 0, errorType: 'agy_cli_error', errorCode: String(code), errorMessage: detail };
         reject(err);
         return;
@@ -289,8 +305,14 @@ export function probeAgyModels(provider, { spawnImpl = spawn } = {}) {
       resolve({ ok: false, latencyMs: Date.now() - startedAt, errorMessage: 'agy models 探测超时（>20s）' });
     }, 20000);
 
-    child.stdout?.on('data', (c) => { out += c.toString('utf8'); });
-    child.stderr?.on('data', (c) => { errOut += c.toString('utf8'); });
+    const overflow = () => {
+      done = true;
+      clearTimeout(timer);
+      try { child.kill(); } catch {}
+      resolve({ ok: false, latencyMs: Date.now() - startedAt, errorMessage: 'agy models 输出超过 2 MiB' });
+    };
+    const endOut = readPipe(child.stdout, () => done, text => { out += text; }, overflow);
+    const endErr = readPipe(child.stderr, () => done, text => { errOut += text; }, overflow);
     child.on('error', (err) => {
       if (done) return;
       done = true;
@@ -298,6 +320,8 @@ export function probeAgyModels(provider, { spawnImpl = spawn } = {}) {
       resolve({ ok: false, latencyMs: Date.now() - startedAt, errorMessage: redactSensitiveText(err?.message || String(err)) });
     });
     child.on('close', (code) => {
+      endOut();
+      endErr();
       if (done) return;
       done = true;
       clearTimeout(timer);

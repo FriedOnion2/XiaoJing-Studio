@@ -221,7 +221,7 @@ export async function registerMemoryGraphPprTests(test) {
           return Response.json({
             status: 'ok',
             retcode: 0,
-            data: { message_type: 'private', user_id: 20000002, raw_message: '刚刷到 HippoRAG 论文' },
+            data: { message_type: 'private', user_id: 20000002, target_id: 10000001, raw_message: '刚刷到 HippoRAG 论文' },
           });
         }
         return Response.json({ status: 'ok', retcode: 0, data: { message_id: 1 } });

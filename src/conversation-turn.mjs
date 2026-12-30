@@ -1,5 +1,9 @@
 ﻿import { setTimeout as sleep } from 'node:timers/promises';
 
+export function isTaskControl(text) {
+  return /^(?:小鲸[，,\s]*)?(?:请|麻烦你|快|先|立刻|立即)?(?:停一下|停下来|停止任务|取消任务|别做了|停掉任务|停止|取消|快停)[吧啦啊。！! ]*$/u.test(String(text ?? '').trim());
+}
+
 export function inboundDelay(text, hasImage = false, debounceMs) {
   const line = String(text ?? '').trim();
   if (/^(?:小鲸[，,\s]*)?(?:请|麻烦你|快|先|立刻|立即)?(?:停止|取消|马上|帮我查|紧急|快停|\/)/u.test(line)) return 0;
@@ -38,20 +42,18 @@ export function createPrivateTurns({ now = Date.now, debounceMs, schedule = setT
       seen.set(fingerprint, time);
       if (seen.size > 4096) seen.delete(seen.keys().next().value);
     }
-    const previous = token(key);
-    previous.controller.abort();
-    tokens.set(key, { turnEpoch: previous.turnEpoch + 1, controller: new AbortController() });
-
-    // Legacy callers without OneBot IDs expect one invocation per event.
-    if (legacy && id == null && debounceMs == null) {
-      flush(key);
-      return dispatch([event], token(key));
-    }
+    const control = isTaskControl(text);
+    const immediate = legacy && id == null && debounceMs == null;
     let batch = batches.get(key);
-    if (batch && time >= batch.deadline) {
+    const previous = token(key);
+    if (batch && (control || immediate || time >= batch.deadline)) {
       flush(key);
       batch = null;
+    } else if (!immediate || control) {
+      previous.controller.abort();
     }
+    tokens.set(key, { turnEpoch: previous.turnEpoch + 1, controller: new AbortController() });
+    if (immediate) return dispatch([event], token(key));
     if (!batch) {
       batch = { ...Promise.withResolvers(), events: [], deadline: time + 3000, dispatch };
       batches.set(key, batch);
@@ -60,7 +62,7 @@ export function createPrivateTurns({ now = Date.now, debounceMs, schedule = setT
     batch.events.push(event);
     clear(batch.timer);
     const delay = Math.min(batch.deadline - time, inboundDelay(text, hasImage, debounceMs));
-    if (delay <= 0) flush(key);
+    if (control || delay <= 0) flush(key);
     else batch.timer = schedule(() => flush(key), delay);
     return batch.promise;
   }

@@ -110,7 +110,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
         const imagePath = file && result.imageStamp && imageStamp(desk, file, t.startedAt) === result.imageStamp ? file : undefined;
         await deliver(text || (imagePath ? '老爹，看看这一版。' : '这次没拿到可交付的结果。'), imagePath);
         signal.throwIfAborted();
-        t.status = result.stalled ? 'failed' : 'completed';
+        t.status = result.stalled ? 'failed' : (result.budgetExhausted || result.exhausted) ? 'paused_budget' : 'completed';
       } catch (error) {
         if (!signal.aborted) {
           t.status = 'failed';

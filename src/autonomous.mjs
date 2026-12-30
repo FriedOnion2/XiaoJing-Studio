@@ -95,6 +95,9 @@ export function createAutonomousLoop({
   let timer = null;
   let dmTimer = null;
   let inFlight = null;
+  let wakeEpoch = 0;
+  let wakeAbortController = null;
+  let ownerReplyEpoch = 0;
   let dmPollInFlight = null;
   let running = false;
   let lastWakeAt = null;
@@ -180,6 +183,16 @@ export function createAutonomousLoop({
     }, null, 2)}\n`, { mode: 0o600 });
   }
 
+  function updateSeenState(mutator) {
+    const state = readBiliSeen();
+    mutator(state);
+    writeBiliSeen(state);
+  }
+
+  function deliveredText(sent, draft) {
+    return String(sent?.deliveredText ?? (sent?.ok && !sent.interrupted ? draft : '')).trim();
+  }
+
   function computeEffectivePushGapMs(baseMinGapMs, unrepliedStreak) {
     const s = Math.max(0, Number(unrepliedStreak) || 0);
     if (s <= 1) return baseMinGapMs;
@@ -262,23 +275,33 @@ export function createAutonomousLoop({
     const reason = opts.fromTimer ? 'timer' : opts.forcePush ? 'push' : opts.forceReflect ? 'reflection' : 'manual';
     const defaults = { taskCompleted: false, artifactsCreated: false, wantsToShare: false, shareAllowed: false, shareSucceeded: false };
     let outcome = { ...defaults, mode: 'error' };
-    inFlight = executeWakeOnce(opts).then(result => {
+    wakeAbortController = new AbortController();
+    const wake = { epoch: wakeEpoch, signal: wakeAbortController.signal, scheduledExplicitWake: false };
+    inFlight = executeWakeOnce(opts, wake).catch(error => {
+      if (!wake.signal.aborted) throw error;
+      return { skipped: true, reason: 'stopped' };
+    }).then(result => {
+      if (wake.signal.aborted) return { ...defaults, skipped: true, reason: 'stopped' };
       outcome = { ...defaults, ...result };
       lastResult = outcome;
       return outcome;
     }).finally(() => {
+      if (wake.epoch !== wakeEpoch) return;
+      wakeAbortController = null;
       inFlight = null;
       try {
         appendLifeJournal(configStore.dataDir, outcome, reason, clock().toISOString());
       } catch {
         traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '生活记录写入失败' });
       }
-      if (running && agentToolbox) scheduleNextWake({ deferOverdue: true });
+      if (running && agentToolbox && !wake.scheduledExplicitWake) scheduleNextWake({ deferOverdue: true });
     });
     return inFlight;
   }
 
-  async function executeWakeOnce({ withLlm = null, withBrowse = null, withBili = null, forcePush = false, forceReflect = false, fromTimer = false, consolidate = false } = {}) {
+  async function executeWakeOnce({ withLlm = null, withBrowse = null, withBili = null, forcePush = false, forceReflect = false, fromTimer = false, consolidate = false } = {}, wake) {
+    const { signal } = wake;
+    const stopped = () => signal.aborted || wake.epoch !== wakeEpoch;
     const cfg = configStore.load();
     if (!agentToolbox && !forcePush && ownerQuiet()) return { ok: true, skipped: true, reason: 'owner_quiet', qqPushed: false };
     if (fromTimer && !forcePush) {
@@ -364,6 +387,7 @@ export function createAutonomousLoop({
       } catch {}
     }
 
+    if (stopped()) return;
     const planning = Boolean(agentToolbox && useLlm && !forcePush && !forceReflect
       && withBili === null && withBrowse === null && (!newOwnerDmKeys.length || ownerQuiet()));
     const chosen = planning ? lifeGoals.pickDueGoals(clock())[0] : null;
@@ -414,6 +438,7 @@ export function createAutonomousLoop({
         ? String(openQuestionLoops[0].text).replace(/^(?:复核|跟进|排查|核查|查询|老爹待办\/交代：|我承诺跟进：)\s*/, '').slice(0, 44)
         : '';
       for (let bi = 0; bi < topicsBudget; bi += 1) {
+        if (stopped()) return;
         try {
           const modeLabel = (bi === 0 && deepDiveQuestion) ? '带着疑问深挖' : '自由逛营养内容';
           const cycleRes = await interestLoop.runCuriosityCycle({
@@ -421,6 +446,7 @@ export function createAutonomousLoop({
             useLlm: useBrowseLlm,
             saveToMemory: true,
           });
+          if (stopped()) return;
           if (cycleRes?.ok) {
             if (!browseResult) browseResult = cycleRes;
             else extraBrowseResults.push(cycleRes);
@@ -449,6 +475,7 @@ export function createAutonomousLoop({
       }
     }
 
+    if (stopped()) return;
     if (isWebSpotlight && !browseResult?.ok && autoBiliAllowed) {
       shouldBili = true;
     }
@@ -467,7 +494,9 @@ export function createAutonomousLoop({
         if (key && hitText.includes(key)) memoryLifecycle.resolveOpenLoop(lp.id);
       }
     }
+    if (stopped()) return;
     let biliVideos = shouldBili ? await browseBiliCandidates(corrId) : [];
+    if (stopped()) return;
 
     // 跨时间语义联想桥（Semantic Echo）：仅对高信任且距今 >= 3 天的老记忆做高阈值 (>=0.74) 只读比对，
     // 命中后带 sourceMemoryId 写入内心念头池（7 天防复读冷却），零新表且绝不篡改老记忆
@@ -488,6 +517,7 @@ export function createAutonomousLoop({
         limit: 1,
         highTrustOnly: true,
       }).catch(() => []);
+      if (stopped()) return;
       if (echoes.length > 0 && reconsiderMemoryItems([echoes[0]], {
         tone: 'light', forbiddenTopics: cfg.memory?.forbiddenTopics, doNotMention: cfg.memory?.doNotMention,
       })[0].decision === 'mention') {
@@ -513,11 +543,13 @@ export function createAutonomousLoop({
     }
 
     async function finishWake(result, { forceLlmConsolidate = false } = {}) {
+      if (stopped()) return;
       if (planning && quietNow) forceLlmConsolidate = true;
       if (memoryLifecycle && (fromTimer || consolidate || forceLlmConsolidate || memoryLifecycle.status().stagingCount > 0)) {
         const useMemLlm = forceLlmConsolidate || Boolean(configStore.load().memory?.llm?.autoConsolidateWithLlm);
         result.consolidation = await memoryLifecycle.consolidateStaging({ useLlm: useMemLlm });
       }
+      if (stopped()) return;
       const reflectHour = Number(cfg.autonomous?.reflectHourStart ?? 22);
       if ((fromTimer || forceReflect) && selfEvolution?.runCognitiveReflection && cfg.autonomous?.autoReflectDaily !== false) {
         const curSeen = readBiliSeen();
@@ -538,8 +570,8 @@ export function createAutonomousLoop({
                 ? `错峰补跑昨日（${yesterdayStr}）复盘：对话偏好、错漏教训与新兴趣沉淀`
                 : '每日夜间复盘：对话偏好、错漏教训与新兴趣沉淀',
             });
-            curSeen.lastReflectDay = reflectTargetDay;
-            writeBiliSeen(curSeen);
+            if (stopped()) return;
+            updateSeenState(state => { state.lastReflectDay = reflectTargetDay; });
             // 夜间复盘若明确识别出低风险网页/解析/摘要类缺陷，自动尝试一次方案 B 受控自愈（每日限 1 次）
             if (cfg.evolution?.enabled !== false && selfEvolution.runSelfHeal) {
               const candNotes = [
@@ -550,9 +582,9 @@ export function createAutonomousLoop({
               if (codeBugNote) {
                 try {
                   const notifyOwner = qqService?.sendOwnerMessage
-                    ? (msg) => (ownerQuiet() || quietNow || pushBlockedByQuota || result.qqPushed || result.biliDmPushed)
+                    ? (msg) => (stopped() || ownerQuiet() || quietNow || pushBlockedByQuota || result.qqPushed || result.biliDmPushed)
                       ? { ok: false, reason: 'outbound_deferred' }
-                      : qqService.sendOwnerMessage(msg, { correlationId: corrId })
+                      : qqService.sendOwnerMessage(msg, { signal, correlationId: corrId })
                     : null;
                   result.selfHeal = await selfEvolution.runSelfHeal({
                     goal: codeBugNote.slice(0, 260),
@@ -578,6 +610,7 @@ export function createAutonomousLoop({
       return result;
     }
 
+    if (stopped()) return;
     if (quietNow) {
       if (personaAutonomy?.runSleepTimeCompute) {
         const sleepNotes = [
@@ -586,6 +619,7 @@ export function createAutonomousLoop({
         ].filter(Boolean).join('\n\n');
         await personaAutonomy.runSleepTimeCompute({ llmEngine, recentNotes: sleepNotes, correlationId: corrId }).catch(() => {});
       }
+      if (stopped()) return;
       try {
         const latestDream = dreamDiary.list(1)[0];
         if (!latestDream || latestDream.dayKey !== local.today) {
@@ -622,6 +656,7 @@ export function createAutonomousLoop({
           traceHub.record({ correlationId: corrId, channel: 'memory', stage: 'info', level: 'warn', summary: `每日公开记忆胶囊更新失败：${String(err?.message || err).slice(0, 120)}` });
         }
       }
+      if (stopped()) return;
       // 30 天失联存续协议每日巡检（25天发1次QQ确认，满30天且满5天缓冲期才执行三镜像强脱敏存续）
       try {
         await continuitySurvival.evaluateAndRun();
@@ -639,6 +674,7 @@ export function createAutonomousLoop({
       }, { forceLlmConsolidate: true });
     }
 
+    if (stopped()) return;
     if (!useLlm) {
       if (browseResult?.ok) {
         const box = readOutbox();
@@ -705,11 +741,13 @@ export function createAutonomousLoop({
       local.wakeCard.slice(0, 120),
     ].filter(Boolean).join(' ').slice(0, 320) || '最近在做什么';
 
+    if (stopped()) return;
     const recalled = await memoryEngine.recall({
       query: autoRecallQuery, deferHeatRecord: true,
       viewer: { includeGlobal: true, privateKeys: ownerPrivateKeys },
       maxChars: 2200,
     });
+    if (stopped()) return;
     const openLoopsBlock = memoryLifecycle?.buildOpenLoopsBlock?.({ maxChars: 320 }) || '';
     const isProactiveBiliShare = biliVideos.length > 0 && sharedBvids.length === 0 && newOwnerDmKeys.length === 0;
     const recentBiliTexts = biliVideos.length
@@ -791,7 +829,7 @@ export function createAutonomousLoop({
       role: (!isBiliCasual && cfg.thinking?.applyToAutonomous !== false) ? 'thinking' : 'chat',
       stream: false,
       correlationId: corrId,
-      ...opts,
+      ...opts, signal,
     });
     let outbound = null;
     let llmRes;
@@ -818,14 +856,15 @@ export function createAutonomousLoop({
           : '做出得意作品或有真心想聊的发现时，可用 send_owner_message（可附 imagePath 或 preferVoice）自然分享给老爹。',
       ].filter(Boolean).join('\n');
       llmRes = await agentToolbox.runToolLoop({
-        scope: 'autonomous', systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
-        messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake, lifeGoals,
+        signal, scope: 'autonomous', systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
+        messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
         queueOwnerMessage({ text, preferVoice, artifactSummary, imagePath }) {
           if (outbound || !text?.trim()) throw Error('消息为空或本轮已提交');
           outbound = { imagePath, text: [text, artifactSummary].filter(Boolean).join('\n'), preferVoice: typeof preferVoice === 'boolean' ? preferVoice : undefined };
           return { queued: true, delivered: false };
         },
       });
+      if (stopped()) return;
       if (llmRes.text && !llmRes.exhausted && !/^无[须需]打扰/.test(llmRes.text)) {
         innerThoughts.addThought({ topic: previous?.title || '自主活动', thought: llmRes.text.slice(0, 420), motivation: 0.55, source: 'agent' });
       }
@@ -833,6 +872,7 @@ export function createAutonomousLoop({
       llmRes = await chat({ system: promptPack.prompt, messages: [{ role: 'user', content: wakeUserMsg }] });
     }
 
+    if (stopped()) return;
     const rows = llmRes.results || [];
     const budgetExhausted = Boolean(llmRes.exhausted || llmRes.budgetExhausted);
     const artifacts = rows.filter(r => r.ok && (r.name === 'desk_write' || (r.name === 'project_manage' && ['create', 'update'].includes(r.action))))
@@ -841,7 +881,10 @@ export function createAutonomousLoop({
     let target = chosen || saved?.result;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
     const pending = /\[\[PENDING\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
-    const taskCompleted = !budgetExhausted && (current?.status === 'completed' ||
+    const goalText = [target?.title, target?.description, target?.checkpoint?.nextAction,
+      willExecuteProspective && autonomyDecision.dueIntents[0].action].filter(Boolean).join(' ');
+    const needsTools = /书桌|blender|godot|zotero|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|文件|调用工具|使用工具|用工具|画画|插画|写程序/i.test(goalText);
+    const taskCompleted = !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0) && (current?.status === 'completed' ||
       (!pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
         && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning)));
     if (planning) {
@@ -863,7 +906,7 @@ export function createAutonomousLoop({
 
     const parsedIntents = parseIntentDirectives(planning ? '无须打扰' : llmRes.text || '');
     const parsedMood = parseMoodDirectives(parsedIntents.cleanedText || '');
-    const parsedWake = parseNextWakeDirective(parsedMood.cleanedText || '');
+    const parsedWake = parseNextWakeDirective((planning ? llmRes.text : parsedMood.cleanedText) || '');
     for (const it of parsedIntents.intents) {
       personaAutonomy?.addProspectiveIntent?.({ ...it, source: 'autonomous_self' });
     }
@@ -872,8 +915,9 @@ export function createAutonomousLoop({
     }
     if (parsedWake.nextWake && running) {
       scheduleNextWake({ requestedMinutes: parsedWake.nextWake.minutes, requestedReason: parsedWake.nextWake.reason });
+      wake.scheduledExplicitWake = true;
     }
-    let replyText = normalizeHumanReply(stripBubbleMarkers(outbound?.text || parsedWake.cleanedText));
+    let replyText = normalizeHumanReply(stripBubbleMarkers(planning ? outbound?.text || '无须打扰' : parsedWake.cleanedText));
     let templateDriftBlocked = '';
     if (isProactiveBiliShare && replyText && !/^无[须需]打扰/.test(replyText)) {
       const drift = detectBiliTemplateDrift(replyText, { recentTexts: recentBiliTexts, modeId: shareMode.id });
@@ -886,6 +930,7 @@ export function createAutonomousLoop({
         });
         try {
           const rw = await llmEngine.chat({
+            signal,
             channel: 'autonomous',
             role: 'chat',
             system: promptPack.prompt,
@@ -911,16 +956,14 @@ export function createAutonomousLoop({
         replyText = attachBiliLinkIfMissing(replyText, biliVideos[0]);
       }
     }
+    if (stopped()) return;
     const explicitSilence = /^无[须需]打扰/.test(replyText);
     const wantsSilence = !replyText || explicitSilence || Boolean(templateDriftBlocked);
 
     // 记录已看过的 B 站 BV 号（私信 key 仅在实际送达或模型明确判断无需回复时才记为已处理，失败时留待下轮重发）
     const seenState = readBiliSeen();
-    for (const v of biliVideos) {
-      if (v?.bvid && !seenState.seenBvids.includes(v.bvid)) seenState.seenBvids.push(v.bvid);
-    }
-    if (biliVideos.length > 0) seenState.lastShareKind = 'bili';
-    else if (browseResult?.ok) seenState.lastShareKind = 'web';
+    const replyEpoch = ownerReplyEpoch;
+    let push = null;
 
     // 分流发送：逛 B 站看的视频走「B 站专属私信」，其余非 B 站发现才按配置走 QQ 私信（均带每日上限与冷却防刷屏）
     let biliDmPushed = false;
@@ -952,7 +995,7 @@ export function createAutonomousLoop({
         : false;
       // 发送前实时二次检查：主人正在活跃私聊（5 分钟内刚发过消息）或处于严肃对话保护窗时，绝不贸然插播娱乐/闲逛外发
       const livePersona = personaAutonomy?.load?.() || null;
-      const lastInboundMs = livePersona?.lastOwnerInboundAt ? Date.parse(livePersona.lastOwnerInboundAt) : 0;
+      const lastInboundMs = Date.parse(livePersona?.lastInboundAt || livePersona?.lastOwnerInboundAt);
       const ownerActiveNow = !forcePush && !newOwnerDmKeys.length && Number.isFinite(lastInboundMs) && (Date.now() - lastInboundMs) < 5 * 60_000;
       const seriousHoldUntilMs = livePersona?.seriousUntil ? Date.parse(livePersona.seriousUntil) : 0;
       const inSeriousHoldNow = !forcePush && !newOwnerDmKeys.length && Number.isFinite(seriousHoldUntilMs) && Date.now() < seriousHoldUntilMs;
@@ -983,14 +1026,10 @@ export function createAutonomousLoop({
             protectedNames: cfg.qq?.protectedNames || [],
             correlationId: corrId,
           });
+          if (stopped()) return;
           if (sent?.ok) {
             biliDmPushed = true;
-            seenState.unrepliedStreak = newOwnerDmKeys.length > 0 ? 1 : (Number(seenState.unrepliedStreak) || 0) + 1;
-            seenState.pushes.push({ at: lastWakeAt, day: todayKey, channel: 'bilibili_dm', bvid: biliVideos[0]?.bvid || '', mode: shareMode?.id || '' });
-            if (shareMode?.id) {
-              if (!Array.isArray(seenState.recentShareModes)) seenState.recentShareModes = [];
-              seenState.recentShareModes.push(shareMode.id);
-            }
+            push = { at: lastWakeAt, day: todayKey, channel: 'bilibili_dm', bvid: biliVideos[0]?.bvid || '', mode: shareMode?.id || '' };
             // 仅写 direct 短期对话 + 跨端便签（不再镜像写进 qq:private，避免四端重复占槽）
             memoryLifecycle?.appendConversationTurn?.('direct', { assistantContent: `（我在B站私信主动对老爹说）${replyText}`, keepRecent: 16 });
             memoryLifecycle?.recordCrossChannelNote?.('bilibili_dm', `小鲸(B站私信): ${replyText}`);
@@ -1002,7 +1041,7 @@ export function createAutonomousLoop({
                 platform: 'bili',
                 scopeKey: 'pet',
                 importance: 65,
-                sourceKind: 'autonomous_owner_push',
+                speaker: 'assistant', evidenceType: 'assistant_reply', sourceKind: 'autonomous_owner_push',
                 tags: ['autonomous', 'bilibili', 'bili_dm'],
               });
             } catch {}
@@ -1021,12 +1060,13 @@ export function createAutonomousLoop({
           const preferVoice = outbound?.preferVoice ?? chooseExpressionMedium({
             mood, text: replyText, channel: 'qq_owner_private', isProactive: true, hour: shanghaiHour(sendTime), dailyProactiveVoiceCount, config: cfg,
           }) === 'voice';
-          const sent = await qqService.sendOwnerMessage(replyText, { correlationId: corrId, preferVoice, imagePath: outbound?.imagePath, mood, dailyProactiveVoiceCount });
-          if (!sent?.ok) pushSkipReason = sent?.reason || 'qq_send_failed';
-          if (sent?.ok) {
+          const sent = await qqService.sendOwnerMessage(replyText, { signal, correlationId: corrId, preferVoice, imagePath: outbound?.imagePath, mood, dailyProactiveVoiceCount });
+          if (stopped()) return;
+          replyText = deliveredText(sent, replyText);
+          if (!replyText) pushSkipReason = sent?.reason || 'qq_send_failed';
+          if (replyText) {
             qqPushed = true;
-            seenState.unrepliedStreak = newOwnerDmKeys.length > 0 ? 1 : (Number(seenState.unrepliedStreak) || 0) + 1;
-            seenState.pushes.push({ at: sendTime.toISOString(), day: todayKey, channel: 'qq_private', medium: sent.medium || 'text', bvid: '' });
+            push = { at: sendTime.toISOString(), day: todayKey, channel: 'qq_private', medium: sent.medium || 'text', bvid: '' };
             memoryLifecycle?.recordCrossChannelNote?.('qq_private', `小鲸(QQ私信): ${replyText}`);
             try {
               memoryEngine.addMemory({
@@ -1036,7 +1076,7 @@ export function createAutonomousLoop({
                 platform: 'qq',
                 scopeKey: 'pet',
                 importance: 65,
-                sourceKind: 'autonomous_owner_push',
+                speaker: 'assistant', evidenceType: 'assistant_reply', sourceKind: 'autonomous_owner_push',
                 tags: ['autonomous'],
               });
             } catch {}
@@ -1047,11 +1087,8 @@ export function createAutonomousLoop({
         }
       }
     }
+    if (stopped()) return;
     if ((!planning && explicitSilence) || biliDmPushed || qqPushed) {
-      if (newOwnerDmKeys.length > 0) {
-        seenState.lastOwnerReplyAt = lastWakeAt;
-        if (!biliDmPushed && !qqPushed) seenState.unrepliedStreak = 0;
-      }
       for (const m of newOwnerDmMessages) {
         memoryLifecycle?.appendConversationTurn?.('direct', {
           userContent: `（老爹在B站私信对我说）${m.text}`,
@@ -1059,11 +1096,28 @@ export function createAutonomousLoop({
           ownerChannel: 'bilibili_dm',
         });
       }
-      for (const k of newOwnerDmKeys) {
-        if (k && !seenState.seenDmKeys.includes(k)) seenState.seenDmKeys.push(k);
-      }
     }
-    writeBiliSeen(seenState);
+    updateSeenState(state => {
+      for (const v of biliVideos) {
+        if (v?.bvid && !state.seenBvids.includes(v.bvid)) state.seenBvids.push(v.bvid);
+      }
+      if (biliVideos.length) state.lastShareKind = 'bili';
+      else if (browseResult?.ok) state.lastShareKind = 'web';
+      const handledDm = newOwnerDmKeys.length && ((!planning && explicitSilence) || push);
+      if (handledDm) {
+        for (const key of newOwnerDmKeys) if (key && !state.seenDmKeys.includes(key)) state.seenDmKeys.push(key);
+      }
+      if (push) {
+        state.pushes.push(push);
+        if (push.mode) state.recentShareModes.push(push.mode);
+      }
+      if (ownerReplyEpoch !== replyEpoch || state.lastOwnerReplyAt !== seenState.lastOwnerReplyAt) return;
+      if (handledDm) {
+        state.lastOwnerReplyAt = lastWakeAt;
+        state.unrepliedStreak = 0;
+      }
+      if (push) state.unrepliedStreak++;
+    });
 
     if (browseResult?.ok) personaAutonomy?.stepDrives?.({ event: 'browsed' });
     if (biliDmPushed || qqPushed) {
@@ -1108,6 +1162,7 @@ export function createAutonomousLoop({
   }
 
   async function sendMorningBriefCore({ force = false, useLlm = null, now = Date.now() } = {}) {
+    const epoch = wakeEpoch;
     const cfg = configStore.load();
     if (!force && ownerQuiet(now)) return { ok: false, reason: 'owner_quiet' };
     if (!force && cfg.autonomous?.morningBriefEnabled === false) return { ok: false, reason: 'disabled' };
@@ -1175,12 +1230,12 @@ export function createAutonomousLoop({
         : '早啊老爹，昨晚我在后台做了夜间整理，有几条近况记在笔记里了，醒来慢点聊。';
     }
     if (!force && ownerQuiet(Math.max(now, Date.now()))) return { ok: false, reason: 'owner_quiet' };
+    if (epoch !== wakeEpoch) return { ok: false, reason: 'stopped' };
     const sent = await qqService.sendOwnerMessage(briefText, { correlationId: corrId });
-    if (!sent?.ok) return { ok: false, reason: sent?.reason || 'qq_send_failed' };
-
-    const curSeen = readBiliSeen();
-    curSeen.lastMorningBriefDay = today;
-    writeBiliSeen(curSeen);
+    if (epoch !== wakeEpoch) return { ok: false, reason: 'stopped' };
+    briefText = deliveredText(sent, briefText);
+    if (!briefText) return { ok: false, reason: sent?.reason || 'qq_send_failed' };
+    updateSeenState(state => { state.lastMorningBriefDay = today; });
     memoryLifecycle?.recordCrossChannelNote?.('qq_private', `小鲸(QQ早报): ${briefText}`);
     const box = readOutbox();
     box.push({ id: corrId, at: new Date(now).toISOString(), text: briefText, model: shouldUseLlm ? 'morning-brief-llm' : 'morning-brief-local', qqPushed: true, read: true, mode: 'morning_brief' });
@@ -1192,13 +1247,11 @@ export function createAutonomousLoop({
   function recordOwnerReply(channel = 'owner') {
     try {
       continuitySurvival.recordOwnerAlive();
-      const cur = readBiliSeen();
-      if (cur.unrepliedStreak !== 0 || !cur.lastOwnerReplyAt) {
-        cur.unrepliedStreak = 0;
-        cur.lastOwnerReplyAt = new Date().toISOString();
-        writeBiliSeen(cur);
-        traceHub.record({ channel: 'autonomous', stage: 'info', summary: `检测到老爹在 ${channel} 回复，主动外发未回复退避计数已清零` });
-      }
+      ownerReplyEpoch++;
+      updateSeenState(state => {
+        state.unrepliedStreak = 0;
+        state.lastOwnerReplyAt = new Date().toISOString();
+      });
       return true;
     } catch {
       return false;
@@ -1207,8 +1260,10 @@ export function createAutonomousLoop({
 
   async function pollOwnerBiliDmOnce() {
     if (!running || inFlight || dmPollInFlight) return false;
+    const epoch = wakeEpoch;
     dmPollInFlight = (async () => {
       await sendMorningBriefOnce().catch(() => {});
+      if (!running || epoch !== wakeEpoch) return false;
       if (!biliExplorer?.fetchOwnerDmHistory) return false;
       try {
         const dmRes = await biliExplorer.fetchOwnerDmHistory({ size: 5 });
@@ -1218,7 +1273,7 @@ export function createAutonomousLoop({
           const key = m.msgKey || m.seqno || `${m.timestamp}:${String(m.text || '').slice(0, 24)}`;
           return Boolean(m.fromOwner && key && !seenSet.has(key));
         });
-        if (!hasNew || ownerQuiet()) return false;
+        if (!running || epoch !== wakeEpoch || !hasNew || ownerQuiet()) return false;
         traceHub.record({ channel: 'autonomous', stage: 'info', summary: '轻量轮询检测到老爹新的 B 站私信，立即唤醒接茬回复' });
         await runWakeOnce({ withLlm: true, withBrowse: false, withBili: false, forcePush: true });
         return true;
@@ -1247,7 +1302,7 @@ export function createAutonomousLoop({
         requestedMinutes,
         requestedReason,
       })
-      : { minutes: baseMins, reason: '默认定时节律', selfChosen: false };
+      : { minutes: requestedMinutes ?? baseMins, reason: requestedReason || '默认定时节律', selfChosen: requestedMinutes != null };
     syncPlan();
     const chosen = agentToolbox && cfg.autonomous?.useLlmOnWake
       && Date.parse(nextWakePlan?.at) <= clock().getTime() + plan.minutes * 60000
@@ -1303,6 +1358,10 @@ export function createAutonomousLoop({
 
   function stop() {
     running = false;
+    wakeEpoch++;
+    wakeAbortController?.abort();
+    wakeAbortController = null;
+    inFlight = null;
     nextWakeAt = null;
     nextWakeReason = '';
     if (timer) {

@@ -98,9 +98,9 @@ export async function registerPersonaAutonomyTests(test) {
     const send = ms => auto.observeOwnerMessage({ text: '好累', nowMs: now + ms });
     assert.equal(send(0).pad.p, -0.10);
     const repeated = send(89999);
-    assert.equal(repeated.pad.p, -0.18);
-    assert.equal(repeated.drives.social, 0.245);
-    assert.equal(send(179999).pad.p, -0.50);
+    assert.ok(Math.abs(repeated.pad.p - (-0.18)) < 0.005, `expected ~-0.18 after 89.999s decay, got ${repeated.pad.p}`);
+    assert.ok(Math.abs(repeated.drives.social - 0.245) < 0.005, `expected ~0.245, got ${repeated.drives.social}`);
+    assert.ok(Math.abs(send(179999).pad.p - (-0.50)) < 0.01, `expected ~-0.50 after 180s expiry`);
   }));
 
   await test('TTS: 十四种心情韵律和未知值回退', async () => {

@@ -294,9 +294,16 @@ export function createMemoryLifecycle({
     const safeTags = Array.isArray(tags) ? tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 8) : [];
     const trust = resolveMemoryTrust({ sourceKind, visibility, scopeKey });
     const summaryText = `${speakerLabel}说：${String(userText).slice(0, 220)} | 我回：${String(replyText).slice(0, 260)}`;
+    const owner = trust.trustLevel === 'high' && visibility !== 'group';
+    const utterances = [
+      { speaker: owner ? 'owner' : 'user', evidenceType: owner ? 'owner_utterance' : 'user_utterance', text: String(userText).slice(0, 220) },
+      { speaker: 'assistant', evidenceType: 'assistant_reply', text: String(replyText).slice(0, 260) },
+    ].filter(part => part.text.trim());
+    const provenance = { speaker: utterances[0]?.speaker, evidenceType: utterances[0]?.evidenceType, utterances };
     if (!useGate || forceImmediate || finalScore >= 65) {
       const saved = memoryEngine.addMemory({
         title,
+        ...provenance,
         text: summaryText,
         quote: evalRes.quote,
         evidence: trust.trustLevel === 'high' ? '一手' : '外源',
@@ -318,6 +325,7 @@ export function createMemoryLifecycle({
       id: `stg-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
       at: new Date().toISOString(),
       title,
+      ...provenance,
       text: summaryText,
       quote: evalRes.quote,
       visibility,
@@ -341,6 +349,7 @@ export function createMemoryLifecycle({
     const run = async () => {
       const cfg = configStore.load();
       const ttlHours = Math.max(1, Number(cfg.memory?.stagingTtlHours ?? 48));
+      const startForgetEpoch = memoryEngine.getForgetEpoch?.();
       const st = loadStaging();
       const nowMs = Date.now();
       let expired = 0;
@@ -443,11 +452,17 @@ export function createMemoryLifecycle({
             } catch {}
           }
 
+          // Never promote a summary computed from a stale set of sources.
+          if (memoryEngine.getForgetEpoch?.() !== startForgetEpoch) break;
+          const liveIds = new Set(loadStaging().items.map(item => item.id));
+          if (!group.every(item => item.id && liveIds.has(item.id))) continue;
+          const utterances = group.flatMap(item => item.utterances || []).slice(0, 12);
           const groupTrust = sample.trustLevel === 'high' && sample.visibility !== 'group' ? 'high' : 'low';
           const mergedGroupTags = [...new Set(group.flatMap((g) => (Array.isArray(g.tags) ? g.tags : [])))].slice(0, 8);
           memoryEngine.addMemory({
             title: group.length > 1 ? `${sample.title}（整合${group.length}轮）` : sample.title,
             text: consolidatedText,
+            speaker: 'summary', evidenceType: 'chat_summary', utterances,
             quote: consolidatedQuote,
             evidence: groupTrust === 'high' ? (usedLlmSuccess ? '提炼' : '一手') : '外源',
             visibility: sample.visibility,

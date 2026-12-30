@@ -40,6 +40,7 @@ const DEFAULT_STATE = () => ({
   energy: 0.78,
   drives: { ...DRIVES_BASELINE },
   lastAction: '',
+  lastInboundAt: '', lastAffectUpdateAt: '', lastOwnerMsgHashAt: '', lastSavedAt: '',
   lastOwnerChatAt: '',
   lastOwnerInboundAt: '',
   quietUntil: '',
@@ -139,6 +140,10 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
       const merged = {
         ...def,
         ...raw,
+        lastInboundAt: raw.lastInboundAt ?? (raw.lastOwnerInboundAt || raw.lastOwnerChatAt || ''),
+        lastAffectUpdateAt: raw.lastAffectUpdateAt ?? raw.updatedAt ?? '',
+        lastOwnerMsgHashAt: raw.lastOwnerMsgHashAt ?? raw.lastOwnerChatAt ?? '',
+        lastSavedAt: raw.lastSavedAt ?? raw.updatedAt ?? '',
         version: 2,
         pad: sanitizePad(raw?.pad),
         energy: clamp01(raw?.energy, def.energy),
@@ -163,7 +168,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
   }
 
   function save(st) {
-    st.updatedAt = new Date().toISOString();
+    st.lastSavedAt = st.updatedAt = new Date().toISOString();
     st.prospectiveIntents = (st.prospectiveIntents || []).slice(-30);
     st.evolvingStances = (st.evolvingStances || []).slice(-20);
     st.sleepInsights = (st.sleepInsights || []).slice(-12);
@@ -312,7 +317,8 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
   }
 
   function applyContinuousDecay(st, nowMs) {
-    const prevMs = st.updatedAt ? Date.parse(st.updatedAt) : NaN;
+    const prevMs = Date.parse(st.lastAffectUpdateAt);
+    st.lastAffectUpdateAt = new Date(nowMs).toISOString();
     const dtMs = Number.isFinite(prevMs) && nowMs > prevMs ? (nowMs - prevMs) : 0;
     st.pad = applyPadStep(st.pad, {}, dtMs);
     for (const k of ['curiosity', 'social', 'reflection', 'mastery']) {
@@ -363,8 +369,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     const st = load();
     const nowIso = new Date(nowMs).toISOString();
     updateQuietWindow(st, text, nowMs);
-    st.lastOwnerInboundAt = nowIso;
-    st.lastOwnerChatAt = nowIso;
+    st.lastInboundAt = nowIso;
     st.lastOwnerChannel = String(channel || 'direct').slice(0, 24);
     const ser = classifySeriousContext(text, '');
     if (ser.serious) {
@@ -392,10 +397,10 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     applyContinuousDecay(st, nowMs);
     const clean = String(text || '').trim();
     const msgHash = crypto.createHash('sha1').update(clean.slice(0, 200)).digest('hex').slice(0, 12);
-    const prevChatMs = st.lastOwnerChatAt ? Date.parse(st.lastOwnerChatAt) : 0;
-    const isRepeat = Boolean(clean && msgHash === st.lastOwnerMsgHash && Number.isFinite(prevChatMs) && (nowMs - prevChatMs) < 90000);
+    const prevChatMs = Date.parse(st.lastOwnerMsgHashAt);
+    const isRepeat = Boolean(clean && msgHash === st.lastOwnerMsgHash && Number.isFinite(prevChatMs) && nowMs >= prevChatMs && (nowMs - prevChatMs) < 90000);
     st.lastOwnerChatAt = new Date(nowMs).toISOString();
-    st.lastOwnerInboundAt = st.lastOwnerChatAt;
+    st.lastInboundAt = st.lastOwnerInboundAt = st.lastOwnerMsgHashAt = st.lastOwnerChatAt;
     st.lastOwnerChannel = String(channel || 'direct').slice(0, 24);
     updateQuietWindow(st, clean, nowMs);
     st.lastOwnerMsgHash = msgHash;
@@ -490,7 +495,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     applyContinuousDecay(st, nowMs);
     const d = st.drives;
     if (event === 'wake') {
-      const prevChatMs = st.lastOwnerChatAt ? Date.parse(st.lastOwnerChatAt) : NaN;
+      const prevChatMs = Date.parse(st.lastInboundAt || st.lastOwnerChatAt);
       const hoursSinceChat = Number.isFinite(prevChatMs) ? Math.max(0, (nowMs - prevChatMs) / 3600000) : 6;
       d.curiosity = clamp01(d.curiosity + 0.12);
       d.social = clamp01(d.social + (hoursSinceChat > 4 ? 0.14 : 0.06));
@@ -547,7 +552,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
    * 条件：距离上次聊天超过 minIdleHours（或社交驱力 >= 0.60），且意图已沉淀超过 minAgeHours、通过时机门控。
    */
   function pickProactiveTopicIntent(st, { nowMs = Date.now(), minIdleHours = 2, minAgeHours = 2, ownerBusy = false } = {}) {
-    const lastChatMs = st.lastOwnerChatAt ? Date.parse(st.lastOwnerChatAt) : 0;
+    const lastChatMs = Date.parse(st.lastInboundAt || st.lastOwnerChatAt);
     const idleHours = Number.isFinite(lastChatMs) && lastChatMs > 0 ? (nowMs - lastChatMs) / 3_600_000 : 99;
     const canProactivelyBringUp = idleHours >= minIdleHours || (st.drives?.social ?? 0) >= 0.6;
     if (!canProactivelyBringUp) return null;

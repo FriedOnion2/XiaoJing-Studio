@@ -580,7 +580,7 @@ await test('interest-verify-self-awareness: 同步真实兴趣权重、验证完
         fetchImpl: async (u, opts) => {
           const s = String(u);
           if (s.includes('get_image')) return Response.json({ status: 'ok', retcode: 0, data: { url: 'https://img.example.com/avatar1.png' } });
-          if (s.includes('get_msg')) return Response.json({ status: 'ok', retcode: 0, data: { message: [{ type: 'image', data: { url: 'https://img.example.com/quoted.png' } }] } });
+          if (s.includes('get_msg')) return Response.json({ status: 'ok', retcode: 0, data: { group_id: 856688211, message: [{ type: 'image', data: { url: 'https://img.example.com/quoted.png' } }] } });
           return Response.json({ status: 'ok', retcode: 0, data: {} });
         },
       });
@@ -647,7 +647,7 @@ await test('interest-verify-self-awareness: 同步真实兴趣权重、验证完
         },
         fetchImpl: async (u) => {
           if (String(u).includes('get_msg')) {
-            return Response.json({ status: 'ok', retcode: 0, data: { sender: { card: '张三' }, message: [{ type: 'text', data: { text: '原群友说的一段话' } }] } });
+            return Response.json({ status: 'ok', retcode: 0, data: { group_id: 856688211, sender: { card: '张三' }, message: [{ type: 'text', data: { text: '原群友说的一段话' } }] } });
           }
           return Response.json({ status: 'ok', retcode: 0, data: {} });
         },

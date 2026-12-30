@@ -242,7 +242,7 @@ export function createAgentToolbox({
   }
 
   async function runToolLoop({ messages = [], systemPrompt = '', llmChat, maxSteps, mode, onToolResult, onProgressText, ...options }) {
-    const ctx = { ...options, ...available(options) };
+    const ctx = { ...options, ...available(options), signal: options.signal ?? options.turnSignal };
     const budget = budgets.get(mode) || ctx.cfg.autonomous?.maxSteps || budgets.get(ctx.cfg.autonomous?.mode) || 6;
     const requested = Number.isInteger(maxSteps) ? maxSteps : budget;
     const limit = Number.isInteger(requested) ? Math.min(80, Math.max(1, requested)) : 6;
@@ -259,7 +259,10 @@ export function createAgentToolbox({
     function compact(value, limit) {
       if (value.length <= limit) return value;
       const errors = value.split('\n').filter(line => /"ok":false|error|Traceback/i.test(line));
-      return errors.length ? value.slice(0, 80) + '…' + errors.join('\n').slice(80 - limit) : value.slice(0, limit);
+      if (errors.length) return value.slice(0, 80) + '…' + errors.join('\n').slice(80 - limit);
+      const marker = '…（中段已省略）…';
+      const side = Math.floor(Math.min(limit * .45, (limit - marker.length) / 2));
+      return side > 0 ? value.slice(0, side) + marker + value.slice(-side) : value.slice(-limit);
     }
     function progress(budgetExhausted) {
       const progressSummary = results.map(({ name, ok, result }) => {

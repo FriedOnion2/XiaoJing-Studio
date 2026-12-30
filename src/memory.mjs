@@ -885,6 +885,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           scope: it.scope,
           status: it.status,
           trustLevel: it.trustLevel,
+          speaker: p.speaker, evidenceType: p.evidenceType, utterances: p.utterances,
           sourceChannel: it.sourceChannel || src,
           isAnchor: Boolean(!isLow && (p.pinned || p.firstMet || p.anchor)),
           fromAnchorSection: headerText.includes('锚点'),
@@ -1261,6 +1262,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     text = '',
     quote = '',
     evidence = '',
+    speaker, evidenceType, utterances,
     visibility = 'private',
     platform = 'cross',
     scopeKey = 'pet',
@@ -1298,6 +1300,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       text: cleanText.slice(0, 1500),
       ...(quote ? { quote: String(quote).trim().slice(0, 200) } : {}),
       evidence: inferEvidenceLevel(sourceKind, evidence),
+      ...(speaker && { speaker }),
+      ...(evidenceType && { evidenceType }),
+      ...(utterances?.length && { utterances }),
       pinned: allowAnchor ? Boolean(pinned) : false,
       ...(allowAnchor && firstMet ? { firstMet: true } : {}),
       ...(allowAnchor && anchor ? { anchor: true } : {}),
@@ -1407,6 +1412,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     return out;
   }
 
+  let forgetEpoch = 0;
   function updateMemoryAction(aggregateId, action) {
     const id = String(aggregateId ?? '').trim();
     if (!id) throw new Error('缺少记忆 ID');
@@ -1453,6 +1459,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         );
         if (action === 'forget') removeMemoryGraph(db, id);
         db.exec('COMMIT');
+        if (action === 'forget') forgetEpoch++;
         snapshotCache.invalidate();
         return { ok: true, id, action, eventId };
       } catch (err) {
@@ -1559,6 +1566,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           id: it.id,
           title: String(it.payload?.title || it.payload?.subject || ''),
           text: String(it.payload?.text || it.payload?.summary || it.payload?.content || ''),
+          ...((it.status === 'forgotten' || it.tombstone || it.payload?.tombstone) && {
+            title: '（已遗忘）', text: '（已遗忘）', summary: '（已遗忘）',
+          }),
           status: it.status,
           pinned: Boolean(it.payload?.pinned),
           trustLevel: it.trustLevel,
@@ -1648,6 +1658,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     stats,
     listItems, memoryBatches,
     getTimeline,
+    getForgetEpoch: () => forgetEpoch,
     recall,
     findSemanticEchoes,
     addMemory,

@@ -536,11 +536,11 @@ export async function runChatWithProactiveSearch({
     const result = await agentToolbox.runToolLoop({
       messages, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
       systemPrompt: promptPack.prompt,
-      onProgressText, signal,
+      onProgressText, ...(channel === 'qq' ? { turnSignal: signal } : { signal }),
       llmChat: opts => {
         const useWorkRole = isExplicitWork || toolCallRound > 0;
         toolCallRound += 1;
-        return llmEngine.chat({ ...opts, channel, role: useWorkRole ? 'thinking' : role, providerId: useWorkRole ? '' : providerId, correlationId });
+        return llmEngine.chat({ ...opts, signal: opts.signal ?? signal, channel, role: useWorkRole ? 'thinking' : role, providerId: useWorkRole ? '' : providerId, correlationId });
       },
     });
     return { result, promptPack, onlineInfo: initialOnline?.info || null, proactiveTriggered: false,
@@ -586,8 +586,9 @@ export async function runChatWithProactiveSearch({
     const canAskMore = canDirectiveProbe && roundsUsed < roundLimit && allDirectives.length < totalLookupLimit;
     const guard = stream ? createStreamDirectiveGuard(onDelta) : null;
 
+    signal?.throwIfAborted();
     const reply = await llmEngine.chat({
-      channel,
+      channel, signal,
       role: (roundsUsed > 0 && proactiveRole) ? proactiveRole : role,
       providerId,
       system: promptPack.prompt,
@@ -596,6 +597,7 @@ export async function runChatWithProactiveSearch({
       correlationId,
       onDelta: stream ? (guard ? guard.onDelta : onDelta) : null,
     });
+    signal?.throwIfAborted();
 
     let directives = canAskMore ? parseProactiveDirectives(reply.text, perRoundLimit) : [];
     if (!directives.length && canAskMore && roundsUsed === 0 && !initialOnline?.text && !stream) {

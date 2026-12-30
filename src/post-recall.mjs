@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { gateChatMemory } from './companion-cognition.mjs';
+import { gateChatMemory, reconsiderMemoryItems } from './companion-cognition.mjs';
 import { stripBubbleMarkers } from './conversation-turn.mjs';
 
 const uncertainty = /没记着|没记住|记不清|不记得|(?<!别|没|别给|不要|别把|可别|你)忘了|记不得|想不起来|哪个城市|差几个小时|你在哪(?!里都|儿都|都)|之前说过啥来着/;
@@ -41,8 +41,22 @@ async function newFacts({ memoryEngine, gateContext, viewer, firstRecallIds = []
     const old = new Set(firstRecallIds);
     // Gate the complete result so even excluded items contribute forbidden topics.
     const gate = gateChatMemory(result, {}, { ...gateContext, queryText: userText, viewer });
-    return gate.decisions.filter((d, i) => d.id && !old.has(d.id) && result.items[i].trustLevel === 'high'
-      && d.decision === 'mention' && d.text).map(d => d.text);
+    const preferred = [];
+    const fallback = [];
+    for (const [i, d] of gate.decisions.entries()) {
+      const item = result.items[i];
+      if (!d.id || old.has(d.id) || item.trustLevel !== 'high' || d.decision !== 'mention' || !d.text) continue;
+      if (item.evidenceType === 'confirmed_fact') preferred.push(d.text);
+      else if (item.utterances?.length) {
+        const ownerWords = item.utterances.filter(part => part.evidenceType === 'owner_utterance' && part.text);
+        const decisions = reconsiderMemoryItems(ownerWords.map(part => ({ text: part.text })), gate.context);
+        for (const decision of decisions) {
+          if (decision.decision === 'mention' && decision.text) preferred.push(decision.text);
+        }
+      } else if (item.speaker === 'owner' || item.evidenceType === 'owner_utterance') preferred.push(d.text);
+      else if (item.speaker !== 'assistant' && !['assistant_reply', 'chat_summary'].includes(item.evidenceType)) fallback.push(d.text);
+    }
+    return preferred.length ? preferred : fallback;
   } finally { clearTimeout(timer); }
 }
 
