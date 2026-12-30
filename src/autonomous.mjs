@@ -1,4 +1,4 @@
-import { createLifeGoals } from './life-goals.mjs';
+import { createLifeGoals, acceptsArtifact } from './life-goals.mjs';
 import { appendLifeJournal } from './life-journal.mjs';
 /**
  * 独立自主唤醒循环（替代 DSH 定时 wake，完全本地可观测、默认关闭）。
@@ -78,7 +78,7 @@ export function createAutonomousLoop({
   memoryLifecycle = null,
   memoryVault = null,
   llmEngine,
-  agentToolbox,
+  agentToolbox, taskLedger,
   interestLoop = null,
   biliExplorer = null,
   visionEngine = null,
@@ -118,9 +118,15 @@ export function createAutonomousLoop({
     nextWakePlan = plan;
   }
 
-  const lifeGoals = createLifeGoals({ dataDir: configStore.dataDir, clock });
+  let activeProject = null;
+  const lifeGoals = createLifeGoals({ dataDir: configStore.dataDir, clock, taskLedger });
+  lifeGoals.restoreProjects();
   if (nextWakePlan && !lifeGoals.listGoals().some(g => g.title === nextWakePlan.goal && g.schedule.nextRunAt === nextWakePlan.at)) {
-    lifeGoals.createGoal({ title: nextWakePlan.goal, schedule: { nextRunAt: nextWakePlan.at } });
+    try { lifeGoals.createGoal({ title: nextWakePlan.goal, schedule: { nextRunAt: nextWakePlan.at } }); }
+    catch (error) {
+      if (error.code !== 'PROJECT_LIMIT') throw error;
+      lifeGoals.createGoal({ title: nextWakePlan.goal, status: 'paused', schedule: { nextRunAt: nextWakePlan.at } });
+    }
   }
   function syncPlan() {
     const first = lifeGoals.listGoals().filter(g => g.status === 'active')
@@ -287,6 +293,10 @@ export function createAutonomousLoop({
       return outcome;
     }).finally(() => {
       if (wake.epoch !== wakeEpoch) return;
+      if (wake.project && taskLedger.getTask(wake.project)?.status === 'running') {
+        taskLedger.updateTask(wake.project, { status: 'checkpointed', lastError: '自主活动中断，已保留进度' });
+      }
+      if (activeProject === wake.project) activeProject = null;
       wakeAbortController = null;
       inFlight = null;
       try {
@@ -299,7 +309,7 @@ export function createAutonomousLoop({
     return inFlight;
   }
 
-  async function executeWakeOnce({ withLlm = null, withBrowse = null, withBili = null, forcePush = false, forceReflect = false, fromTimer = false, consolidate = false } = {}, wake) {
+  async function executeWakeOnce({ projectId, withLlm = null, withBrowse = null, withBili = null, forcePush = false, forceReflect = false, fromTimer = false, consolidate = false } = {}, wake) {
     const { signal } = wake;
     const stopped = () => signal.aborted || wake.epoch !== wakeEpoch;
     const cfg = configStore.load();
@@ -390,7 +400,8 @@ export function createAutonomousLoop({
     if (stopped()) return;
     const planning = Boolean(agentToolbox && useLlm && !forcePush && !forceReflect
       && withBili === null && withBrowse === null && (!newOwnerDmKeys.length || ownerQuiet()));
-    const chosen = planning ? lifeGoals.pickDueGoals(clock())[0] : null;
+    const chosen = planning ? lifeGoals.pickDueGoals(clock()).find(g => !projectId || g.id === projectId) : null;
+    if (projectId && !chosen) return { skipped: true, reason: 'project_deferred' };
     const skipIdleNoCuriosity = !planning && fromTimer && !forcePush && !quietNow && withBrowse === null && withBili === null
       && newOwnerDmKeys.length === 0 && autonomyDecision?.focus === 'idle_rest';
     if (skipIdleNoCuriosity) {
@@ -836,9 +847,18 @@ export function createAutonomousLoop({
     if (planning) {
       const state = autonomyDecision?.state || personaAutonomy?.load?.() || {};
       const previous = chosen;
+      const project = chosen && taskLedger?.getTask(chosen.id);
+      if (project) {
+        if (!lifeGoals.listGoals().some(g => g.id === project.id && g.status === 'active')) return;
+        activeProject = wake.project = project.id;
+        taskLedger.updateTask(project.id, { status: 'running', stage: '自主创作',
+          maxSteps: project.stepsDone + (cfg.autonomous?.maxSteps || 6),
+          resumedCount: project.resumedCount + Number(['checkpointed', 'paused_budget', 'failed'].includes(project.status)) });
+      }
       const deskHint = agentToolbox.deskSummary?.() || '';
       const activeGoals = lifeGoals?.buildGoalsPromptBlock?.({ maxChars: 400 }) || '';
       const context = [
+        project && '上次进度（请核验后继续）' + JSON.stringify({ artifacts: project.artifacts, nextStep: project.nextStep, lastError: project.lastError }),
         '【自主生活时间（非汇报打卡，请勿回复“无须打扰”）】',
         '这是完全属于你自己的自由时间！你可以用 [[TOOL:{"name":"工具名","args":{...}}]] 连续调用多步工具真正去创造和探索，比如：',
         '- 在书桌用 Python(已装 Pillow/matplotlib) 画一张小插画/表情包 PNG，或用 blender_run 写 bpy 脚本做 3D 建模与渲染，再用 desk_inspect_image 自己看看效果，满意可 sticker_save 或带 imagePath 发给老爹；',
@@ -858,6 +878,10 @@ export function createAutonomousLoop({
       llmRes = await agentToolbox.runToolLoop({
         signal, scope: 'autonomous', systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
         messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
+        onToolResult(row) {
+          signal.throwIfAborted();
+          if (project) taskLedger.recordStep(project.id, row);
+        },
         queueOwnerMessage({ text, preferVoice, artifactSummary, imagePath }) {
           if (outbound || !text?.trim()) throw Error('消息为空或本轮已提交');
           outbound = { imagePath, text: [text, artifactSummary].filter(Boolean).join('\n'), preferVoice: typeof preferVoice === 'boolean' ? preferVoice : undefined };
@@ -875,8 +899,9 @@ export function createAutonomousLoop({
     if (stopped()) return;
     const rows = llmRes.results || [];
     const budgetExhausted = Boolean(llmRes.exhausted || llmRes.budgetExhausted);
-    const artifacts = rows.filter(r => r.ok && (r.name === 'desk_write' || (r.name === 'project_manage' && ['create', 'update'].includes(r.action))))
-      .flatMap(r => r.result?.artifacts || [r.result?.path || r.result?.title]).filter(Boolean);
+    const artifacts = [...new Set([...(llmRes.files || []), ...rows.filter(r => r.ok).flatMap(r =>
+      r.files || (r.name === 'project_manage' ? r.result?.artifacts || [] :
+        ['desk_write', 'desk_edit', 'blender_run', 'godot_run'].includes(r.name) ? [r.result?.path] : []))].filter(Boolean))];
     const saved = rows.findLast(r => r.ok && r.name === 'goal_manage' && r.action === 'checkpoint');
     let target = chosen || saved?.result;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
@@ -884,21 +909,36 @@ export function createAutonomousLoop({
     const goalText = [target?.title, target?.description, target?.checkpoint?.nextAction,
       willExecuteProspective && autonomyDecision.dueIntents[0].action].filter(Boolean).join(' ');
     const needsTools = /书桌|blender|godot|zotero|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|文件|调用工具|使用工具|用工具|画画|插画|写程序/i.test(goalText);
-    const taskCompleted = !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0) && (current?.status === 'completed' ||
+    const linked = target && taskLedger?.getTask(target.id);
+    const evidence = [...new Set([...(linked?.artifacts || []), ...(current?.checkpoint?.artifacts || []), ...artifacts])];
+    if (linked && linked.status === 'running') taskLedger.updateTask(linked.id, { artifacts: evidence });
+    const verified = acceptsArtifact(goalText, evidence, taskLedger);
+    const taskCompleted = verified && !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0)) && (current?.status === 'completed' ||
       (!pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
         && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning)));
     if (planning) {
-      if (budgetExhausted || pending) {
-        target ||= lifeGoals.createGoal({ title: willExecuteProspective ? autonomyDecision.dueIntents[0].action : '继续上次自主活动',
-          intentId: executedIntentId, description: '根据上次工具结果继续，避免重复执行。' });
+      if (budgetExhausted || pending || !verified || (linked && !taskCompleted)) {
         const cp = current?.checkpoint;
-        if (!current || current.status === 'active') lifeGoals.saveCheckpoint(target.id, {
+        const checkpoint = {
           stepSummary: [cp?.stepSummary, llmRes.progressSummary].filter(Boolean).join('；').slice(-1200),
-          nextAction: cp?.nextAction || '核对上次成果，继续完成剩余步骤',
-          artifacts: [...new Set([...(cp?.artifacts || []), ...artifacts])],
-        });
+          nextAction: cp?.nextAction || (!verified ? '生成并验收实际作品' : '核对上次成果，继续完成剩余步骤'),
+          artifacts: evidence,
+        };
+        if (!target) {
+          const input = { title: willExecuteProspective ? autonomyDecision.dueIntents[0].action : '继续上次自主活动',
+            intentId: executedIntentId, description: '根据上次工具结果继续，避免重复执行。', checkpoint };
+          try { target = lifeGoals.createGoal(input); }
+          catch (error) {
+            if (error.code !== 'PROJECT_LIMIT') throw error;
+            target = lifeGoals.createGoal({ ...input, status: 'paused' });
+          }
+        } else if (current?.status === 'active') lifeGoals.saveCheckpoint(target.id, checkpoint);
       } else if (chosen && taskCompleted && current?.schedule.nextRunAt === chosen.schedule.nextRunAt) {
         lifeGoals.completeRun(chosen.id, clock());
+      }
+      if (target && taskLedger?.getTask(target.id)?.status === 'running') {
+        taskLedger.updateTask(target.id, { status: taskCompleted ? 'queued' : budgetExhausted ? 'paused_budget' : 'checkpointed',
+          stage: taskCompleted ? '等待下次计划' : '保留断点', lastError: verified ? '' : '缺少有效的书桌作品' });
       }
       syncPlan();
     }
@@ -1124,6 +1164,7 @@ export function createAutonomousLoop({
       personaAutonomy?.stepDrives?.({ event: 'pushed' });
 
     }
+    if (linked && outbound && shareAllowed) taskLedger.markDelivery(linked.id, biliDmPushed || qqPushed ? 'delivered' : 'failed');
     const outcome = {
       taskCompleted, artifactsCreated: artifacts.length > 0, artifacts, budgetExhausted,
       wantsToShare: planning ? Boolean(outbound) : Boolean(templateDriftBlocked || !wantsSilence),
@@ -1359,6 +1400,9 @@ export function createAutonomousLoop({
   function stop() {
     running = false;
     wakeEpoch++;
+    if (activeProject && taskLedger.getTask(activeProject)?.status === 'running')
+      taskLedger.updateTask(activeProject, { status: 'checkpointed', stage: '保留断点' });
+    activeProject = null;
     wakeAbortController?.abort();
     wakeAbortController = null;
     inFlight = null;
@@ -1393,5 +1437,21 @@ export function createAutonomousLoop({
 
   function refreshSchedule() { syncPlan(); if (running) scheduleNextWake(); }
 
-  return { start, stop, refreshSchedule, scheduleWake, runWakeOnce, triggerWake: runWakeOnce, sendMorningBriefOnce, recordOwnerReply, status, inspectLocalState, innerThoughts };
+  function controlProject(task, action) {
+    const goal = lifeGoals.listGoals().find(g => g.id === task.projectId);
+    if (!goal || !['active', 'paused'].includes(goal.status)) return { ok: false, error: '项目已结束或不存在' };
+    if (action === 'pause') {
+      lifeGoals.updateGoal(goal.id, { status: 'paused' });
+      if (activeProject === goal.id) wakeAbortController?.abort();
+    } else {
+      if (!['checkpointed', 'paused_budget', 'failed'].includes(task.status)) return { ok: false, error: '当前任务不可续做' };
+      if (inFlight || isOwnerBusy?.()) return { ok: false, error: '当前正在忙，请稍后继续' };
+      lifeGoals.updateGoal(goal.id, { status: 'active', schedule: { nextRunAt: clock().toISOString() } });
+      void runWakeOnce({ projectId: goal.id, withLlm: true }).catch(error =>
+        traceHub?.record({ channel: 'autonomous', stage: 'info', summary: '续做失败 ' + error.message }));
+    }
+    refreshSchedule();
+    return { ok: true, taskId: task.id };
+  }
+  return { controlProject, start, stop, refreshSchedule, scheduleWake, runWakeOnce, triggerWake: runWakeOnce, sendMorningBriefOnce, recordOwnerReply, status, inspectLocalState, innerThoughts };
 }

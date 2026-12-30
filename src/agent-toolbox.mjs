@@ -57,7 +57,7 @@ function parseCalls(text, limit) {
 export function createAgentToolbox({
   stickerStore, visionEngine, creativeStudio = null,
   desk, selfSkills, egoExplorer, webExplorer, biliExplorer, memory, reminders, mcpClient,
-  personaAutonomy, configStore, traceHub, scheduleWake, onGoalsChange,
+  personaAutonomy, configStore, traceHub, scheduleWake, onGoalsChange, taskLedger,
 } = {}) {
   const requests = createCapabilityRequests(configStore?.dataDir);
   const registry = new Map();
@@ -170,7 +170,7 @@ export function createAgentToolbox({
     if (a.target !== 'owner' || ctx.autonomous) throw Error('给老爹设外发提醒需要主人私聊指令');
     return reminders.addReminder({ text: a.text, dueAt: a.dueAt, trusted: true });
   });
-  const lifeGoals = createLifeGoals({ dataDir: configStore?.dataDir, onChange: onGoalsChange });
+  const lifeGoals = createLifeGoals({ dataDir: configStore?.dataDir, onChange: onGoalsChange, taskLedger });
   register('goal_manage', 'action:list|create|update|checkpoint|complete|abandon,id?,title?,description?,kind:one_shot|recurring|ongoing,status?,priority:1-5,schedule?:{nextRunAt,intervalMinutes,weekday:0-6,hour},checkpoint?:{stepSummary,nextAction,artifacts},progressNote?', (a, ctx) => {
     const store = ctx.lifeGoals || lifeGoals;
     const { action, id, intentId, ...fields } = a;
@@ -300,8 +300,10 @@ export function createAgentToolbox({
           if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('参数必须是对象');
           const result = await tool.execute(args, ctx);
           row = { name, ok: result?.ok !== false, result };
-          if (row.ok && ['desk_write', 'desk_run', 'blender_run'].includes(name)) {
+          if (row.ok && ['desk_write', 'desk_edit', 'desk_run', 'blender_run', 'godot_run', 'zotero_manage'].includes(name)) {
             row.files = name === 'desk_run' ? result.writtenFiles || result.createdFiles || [] : result?.path ? [result.path] : [];
+            if (name === 'zotero_manage' && result.bibPath && (result.item || args.action === 'export_bib'))
+              row.files = result.item ? ['papers/zotero-library.json', result.bibPath] : [result.bibPath];
             for (const file of row.files) {
               files.add(file);
               const stamp = imageStamp(desk, file, turnStartMs);
@@ -309,6 +311,7 @@ export function createAgentToolbox({
             }
           }
           if (name === 'goal_manage' || name === 'project_manage') row.action = args.action;
+          if (row.ok && name === 'project_manage' && Array.isArray(result?.artifacts)) row.files = result.artifacts;
         } catch (err) {
           row = { name: tool?.name || 'unavailable', ok: false, error: String(err.message || err).slice(-300) };
         }

@@ -24,14 +24,49 @@ function nextSlot(schedule, now, initial = false) {
   return iso(slot + (slot < now || (!initial && slot === now) ? (weekday == null ? day : 7 * day) : 0));
 }
 
-export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => new Date(), onChange } = {}) {
+export function needsArtifact(text) {
+  return /blender|godot|zotero|文献|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|画画|插画|程序|网页|游戏|动画|python|html|写.{0,6}文件/i.test(text);
+}
+export function acceptsArtifact(text, files, ledger) {
+  if (!ledger || !needsArtifact(text)) return true;
+  return files.some(file => {
+    if (!ledger.verify(file).ok) return false;
+    if (/godot/i.test(text)) return /(?:^|[\\/])project\.godot$/i.test(file) || ledger.verify(file + '/project.godot').ok;
+    if (/zotero|文献/i.test(text)) return /\.(json|bib)$/i.test(file);
+    if (/渲染|render/i.test(text)) return /\.(png|jpe?g)$/i.test(file);
+    if (/blender|插画|画图|画画/i.test(text)) return /\.(png|jpe?g|blend|svg)$/i.test(file);
+    if (/代码|脚本|编程|程序|python|网页|html/i.test(text)) return /\.(py|[cm]?[jt]sx?|html?|css|gd|rs|go|cpp|c|java|cs|lua|sh|ps1)$/i.test(file);
+    return true;
+  });
+}
+const isProject = g => g.kind !== 'one_shot' || g.checkpoint || needsArtifact(g.title + ' ' + g.description);
+
+export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => new Date(), onChange, taskLedger } = {}) {
   const file = path.join(dataDir, 'life-goals.json');
   const time = () => +clock();
   function listGoals() {
     try { return JSON.parse(fs.readFileSync(file, 'utf8')).goals; }
     catch (err) { if (err.code === 'ENOENT') return []; throw err; }
   }
+  function linkProject(goal) {
+    if (!taskLedger) return;
+    const task = taskLedger.getTask(goal.id);
+    if (!task && !isProject(goal)) return;
+    const status = { paused: 'checkpointed', completed: 'completed', abandoned: 'cancelled' }[goal.status]
+      || (task?.status === 'running' ? 'running' : goal.checkpoint || task?.projectPaused ? 'checkpointed' : 'queued');
+    const stage = { paused: '手动暂停', completed: '已完成', abandoned: '已取消' }[goal.status]
+      || (status === 'running' ? '自主创作' : goal.checkpoint ? '保留断点' : '等待计划');
+    const patch = {
+      stage, status, projectPaused: goal.status === 'paused',
+      lastError: status === 'completed' ? '' : task?.lastError || '',
+      title: goal.title, goal: [goal.title, goal.description].filter(Boolean).join(' '),
+      nextStep: goal.checkpoint?.nextAction || (goal.status === 'active' ? goal.schedule.nextRunAt : ''),
+      artifacts: [...new Set([...(task?.artifacts || []), ...(goal.checkpoint?.artifacts || [])])] };
+    if (task) return taskLedger.updateTask(task.id, patch);
+    return taskLedger.createTask({ ...patch, id: goal.id, kind: 'autonomous_project', projectId: goal.id });
+  }
   function persist(goals, goal) {
+    linkProject(goal);
     fs.mkdirSync(dataDir, { recursive: true });
     atomicWriteFile(file, JSON.stringify({ goals }, null, 2), { mode: 0o600 });
     onChange?.();
@@ -67,23 +102,45 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
       progressNotes: notes.slice(-50), createdAt: old.createdAt || stamp, updatedAt: stamp,
     };
   }
+  function restoreProjects() {
+    if (!taskLedger) return;
+    const goals = listGoals();
+    let active = 0, changed = false;
+    for (const g of goals) {
+      const linked = taskLedger.getTask(g.id);
+      if (g.status !== 'active' || (!isProject(g) && !linked)) continue;
+      if (++active > 3) {
+        g.status = 'paused';
+        changed = true;
+        linkProject(g);
+      } else if (!linked) linkProject(g);
+    }
+    if (changed) atomicWriteFile(file, JSON.stringify({ goals }, null, 2), { mode: 0o600 });
+  }
   function createGoal(input) {
     const goals = listGoals(), goal = normalize(input);
+    if (goal.status === 'completed' && !verified(goal)) throw Error('请先提交可验收的书桌作品');
     goals.push(goal);
     return persist(goals, goal);
   }
   function updateGoal(id, input) {
     const goals = listGoals(), index = goals.findIndex(g => g.id === id);
     if (index < 0) throw Error('找不到目标');
-    goals[index] = normalize(input, goals[index]);
+    const old = goals[index];
+    if (input.status === 'completed' && !verified(old)) throw Error('请先提交可验收的书桌作品');
+    goals[index] = normalize(input, old);
     return persist(goals, goals[index]);
   }
   function saveCheckpoint(id, checkpoint) {
     return updateGoal(id, { checkpoint });
   }
+  function verified(goal) {
+    const files = [...(taskLedger?.getTask(goal.id)?.artifacts || []), ...(goal.checkpoint?.artifacts || [])];
+    return acceptsArtifact(goal.title + ' ' + goal.description, files, taskLedger);
+  }
   function completeRun(id, now = time()) {
     const goal = listGoals().find(g => g.id === id);
-    if (!goal || goal.status !== 'active') return goal;
+    if (!goal || goal.status !== 'active' || !verified(goal)) return goal;
     const patch = goal.kind === 'one_shot' ? { status: 'completed' }
       : { schedule: { nextRunAt: nextSlot(goal.schedule, +now) } };
     return updateGoal(id, { ...patch, checkpoint: null, progressNote: iso(now) + ' 完成本次任务' });
@@ -100,5 +157,5 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
         clip(g.description, 100), clip(g.progressNotes.at(-1), 80)].filter(Boolean).join(' ');
     }).join('\n').slice(0, Math.max(0, maxChars));
   }
-  return { listGoals, createGoal, updateGoal, saveCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun };
+  return { restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun };
 }

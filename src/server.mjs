@@ -31,6 +31,7 @@ import { createEgoExplorer } from './ego-explorer.mjs';
 import { createInterestLoop } from './interest-loop.mjs';
 import { createSelfSkillsStore } from './self-skills.mjs';
 import { createXiaojingDesk } from './xiaojing-desk.mjs';
+import { createTaskLedger } from './task-ledger.mjs';
 import { createCreativeStudio } from './creative-studio.mjs';
 import { createHeavyScheduler, createBackgroundTaskManager } from './background-worker.mjs';
 import { createSelfEvolutionEngine } from './self-evolution.mjs';
@@ -226,14 +227,16 @@ export function createXiaoJingApp({
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
   const creativeStudio = createCreativeStudio({ heavyScheduler: createHeavyScheduler(), desk: xiaojingDesk, fetchImpl, traceHub });
-  const agentToolbox = createAgentToolbox({
+  const taskLedger = createTaskLedger({ dataDir, desk: xiaojingDesk });
+  taskLedger.recoverInterruptedTasks();
+  const agentToolbox = createAgentToolbox({ taskLedger,
     desk: xiaojingDesk, creativeStudio, visionEngine, stickerStore, selfSkills, webExplorer, egoExplorer, biliExplorer, memory: memoryEngine,
     reminders: { addReminder: args => reminderService.addReminder(args) },
     onGoalsChange: () => autonomousLoop.refreshSchedule(),
     scheduleWake: args => autonomousLoop.scheduleWake(args),
     mcpClient, personaAutonomy, configStore, traceHub,
   });
-  const backgroundWorker = createBackgroundTaskManager({
+  const backgroundWorker = createBackgroundTaskManager({ taskLedger,
     agentToolbox, llmEngine, personaEngine, memoryLifecycle, desk: xiaojingDesk, traceHub, configStore,
     qqService: { sendOwnerMessage: (...args) => qqService.sendOwnerMessage(...args) },
   });
@@ -246,7 +249,7 @@ export function createXiaoJingApp({
     fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });
   reminderService = createReminderService({ dataDir, qqService, traceHub });
-  autonomousLoop = createAutonomousLoop({
+  autonomousLoop = createAutonomousLoop({ taskLedger,
     agentToolbox,
     isOwnerBusy: () => backgroundWorker.listTasks().some((t) => t.status === 'running'),
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, personaAutonomy, traceHub,
@@ -304,7 +307,7 @@ export function createXiaoJingApp({
     ...createEvolutionRoutes({
       selfSkills, selfEvolution,
     }),
-    ...createCompanionRoutes({ configStore, autonomousLoop, backgroundWorker,
+    ...createCompanionRoutes({ taskLedger, creativeStudio, configStore, autonomousLoop, backgroundWorker,
       xiaojingDesk,
       stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, duplexVoice, agentWatcher, personaAutonomy, traceHub,
     }),
@@ -424,6 +427,8 @@ export function createXiaoJingApp({
         return;
       }
 
+      const action = req.method === 'POST' && /^\/api\/tasks\/([\w-]+)\/(resume|pause)$/.exec(pathname);
+      if (action) return await routes.get('POST /api/tasks/:id/' + action[2])(req, res, action[1]);
       const handler = routes.get(`${req.method} ${pathname}`);
       if (handler) {
         await handler(req, res, urlObj);
@@ -491,7 +496,7 @@ export function createXiaoJingApp({
   }
 
   function close() {
-    for (const task of backgroundWorker.listTasks()) if (task.status === 'running') backgroundWorker.cancelTask(task.id);
+    for (const task of backgroundWorker.listTasks()) if (task.status === 'running') backgroundWorker.pauseTask(task.id);
     qqService.stop();
     autonomousLoop.stop();
     agentWatcher.stop();
@@ -512,7 +517,7 @@ export function createXiaoJingApp({
     traceHub,
     personaEngine,
     memoryEngine,
-    memoryLifecycle, backgroundWorker,
+    memoryLifecycle, backgroundWorker, taskLedger,
     memoryVault,
     budgetLedger,
     llmEngine,

@@ -191,7 +191,58 @@
       return item;
     });
   }
+  const states = { queued: '排队中', running: '进行中', waiting_input: '等你补充', paused_budget: '步数用尽',
+    checkpointed: '已暂停', verifying: '验收中', completed: '已完成', delivery_failed: '交付失败', failed: '未完成', cancelled: '已取消' };
+  function renderProgress({ tasks, studioHealth }) {
+    $('studioLights').replaceChildren(...['Blender', 'Godot', 'Zotero'].map(name => {
+      const health = studioHealth[name.toLowerCase()];
+      const lamp = node('span', name + (health?.available ? ' 可用' : ' 未检测到'));
+      lamp.className = health?.available ? 'ready' : '';
+      if (health?.lastSuccessAt) lamp.title = '最近成功 · ' + stamp(health.lastSuccessAt);
+      return lamp;
+    }));
+    const current = tasks.filter(t => !['completed', 'cancelled'].includes(t.status));
+    const recent = tasks.filter(t => t.status === 'completed').slice(0, 5);
+    list('taskProgress', current.concat(recent), '暂时没有后台任务', t => {
+      const last = t.artifactChecks.at(-1);
+      const item = card(t.title, (t.kind === 'owner_task' ? '主人任务' : '自主项目') + ' · ' + t.stepsDone + ' / ' + t.maxSteps + ' 步',
+        t.lastTool && '最近工具 · ' + t.lastTool,
+        last && '最新产物 · ' + last.path + (last.ok ? ' ✓' : ' · ' + last.error),
+        t.nextStep && '下一步 · ' + t.nextStep, t.lastError, t.deliveryStatus === 'failed' && 'QQ 发送失败',
+        t.deliveryStatus === 'partial' && 'QQ 部分送达');
+      const badge = node('span', t.kind === 'autonomous_project' && !t.projectPaused && t.status === 'checkpointed'
+        ? '已存断点' : states[t.status]);
+      badge.className = 'task-state ' + t.status;
+      item.prepend(badge);
+      const project = t.kind === 'autonomous_project';
+      const actions = [];
+      if (['paused_budget', 'checkpointed', 'failed'].includes(t.status)) actions.push('resume');
+      if (t.status === 'running' || (project && !t.projectPaused && ['queued', 'checkpointed', 'paused_budget'].includes(t.status)))
+        actions.push('pause');
+      for (const action of actions) {
+        const pause = action === 'pause';
+        const btn = node('button', pause ? '暂停' : '继续');
+        btn.className = 'btn btn-ghost btn-sm';
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            await api('/api/tasks/' + encodeURIComponent(t.id) + '/' + action, { method: 'POST', body: {} });
+            await refresh('space');
+          } catch (error) { toast(error.message, true); btn.disabled = false; }
+        };
+        item.append(btn);
+      }
+      return item;
+    });
+  }
+  function renderToday({ entries, timeZone }) {
+    list('todayTrail', entries, '今天还没有活动记录', e =>
+      card(e.summary, new Date(e.at).toLocaleTimeString('zh-CN', { timeZone, hour: '2-digit', minute: '2-digit' }),
+        e.evidenceAnchors.join(' · ')));
+  }
   const panels = {
+    progress: ['/api/tasks/ledger', 'taskProgress', renderProgress],
+    today: ['/api/life/today', 'todayTrail', renderToday],
     profile: ['/api/space', 'spaceStatus', renderSpace],
     goals: ['/api/life-goals', 'lifeGoals', renderGoals],
     journal: ['/api/life-journal', 'lifeTimeline', renderLife],
@@ -201,9 +252,10 @@
   };
   const versions = {};
   async function refresh(tab) {
-    const keys = tab === 'space' ? ['profile', 'goals', 'journal'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
+    const keys = tab === 'space' ? ['profile', 'goals', 'journal', 'progress', 'today'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
     await Promise.all(keys.map(async key => {
       const [url, id, render] = panels[key];
+      if (!$(id)) return;
       const version = versions[key] = (versions[key] || 0) + 1;
       try {
         const data = await api(url);
@@ -215,6 +267,11 @@
   }
   if ($('tab-space')) {
     window.XJOcean = { refresh };
+    if ($('taskProgress')) window.setInterval?.(() => {
+      if (document.hidden || !$('tab-space').getClientRects().length || $('taskProgress').contains(document.activeElement)) return;
+      void refresh('progress');
+      void refresh('today');
+    }, 4000);
     $('reloadSpace').onclick = () => refresh('space');
     $('btnRefreshOverview').addEventListener('click', () => refresh('profile'));
     void refresh('profile');

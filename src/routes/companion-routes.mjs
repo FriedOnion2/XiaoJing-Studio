@@ -1,5 +1,6 @@
 import { createPersonalSpace } from '../personal-space.mjs';
 import { createLifeGoals } from '../life-goals.mjs';
+import { createDreamDiary } from '../dream-and-forget.mjs';
 import path from 'node:path';
 import { mediaTypes } from '../xiaojing-desk.mjs';
 import { readLifeJournal } from '../life-journal.mjs';
@@ -7,17 +8,54 @@ import { AUTONOMY_PRESETS, resolveEffectiveAutonomy } from '../config.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
-  configStore, autonomousLoop, xiaojingDesk, backgroundWorker,
+  configStore, autonomousLoop, xiaojingDesk, backgroundWorker, taskLedger, creativeStudio,
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
   const space = createPersonalSpace({ dataDir: configStore.dataDir, desk: xiaojingDesk });
   const goals = createLifeGoals({ dataDir: configStore.dataDir });
+  const diary = createDreamDiary({ dataDir: configStore.dataDir });
+  const shanghai = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' });
+  function today() {
+    const date = shanghai.format(new Date());
+    const entries = [];
+    function add(at, source, summary, anchor, extra = []) {
+      if (Number.isFinite(Date.parse(at)) && shanghai.format(new Date(at)) === date)
+        entries.push({ at, source, summary, evidenceAnchors: [anchor, ...extra] });
+    }
+    for (const row of readLifeJournal(configStore.dataDir, 200))
+      add(row.at, 'journal', row.summary, 'life-journal.jsonl#' + row.at, row.artifacts);
+    for (const t of taskLedger.listTasks())
+      add(t.updatedAt, 'task', t.title + ' · ' + (t.stage || t.status), 'task-ledger.json#' + t.id, t.artifacts);
+    const profile = space.read();
+    for (const post of profile.blogPosts) add(post.createdAt, 'post', post.title, 'personal-space.json#' + post.id);
+    for (const file of profile.pinnedArtifacts) {
+      const check = taskLedger.verify(file);
+      if (check.ok) add(check.updatedAt, 'artifact', '置顶作品更新 · ' + file, file);
+    }
+    for (const d of diary.list(30)) add(d.createdAt, 'dream', '梦境日记 · ' + d.mood, 'dream-diary.json#' + d.id,
+      (d.evidenceAnchors || []).map(a => a.eventId).filter(Boolean));
+    entries.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+    return { ok: true, date, timeZone: 'Asia/Shanghai', entries };
+  }
+  const control = action => async (_req, res, id) => {
+    const task = taskLedger.getTask(id);
+    if (!task) return sendJson(res, 404, { ok: false, error: '任务不存在' });
+    const result = task.kind === 'autonomous_project' ? autonomousLoop.controlProject(task, action)
+      : action === 'resume' ? backgroundWorker.resumeTask(id) : backgroundWorker.pauseTask(id);
+    sendJson(res, result.ok ? 200 : 409, result);
+  };
   const sessionBootMs = Date.now();
   function sendLevel(res, cfg) {
     const effective = resolveEffectiveAutonomy(cfg);
     sendJson(res, 200, { ok: true, level: effective.autonomyLevel, effective });
   }
   return [
+    ['GET /api/tasks/ledger', async (_req, res) => sendJson(res, 200, {
+      ok: true, tasks: taskLedger.listTasks({ recheck: true }), studioHealth: creativeStudio.getStudioHealth(),
+    })],
+    ['POST /api/tasks/:id/resume', control('resume')],
+    ['POST /api/tasks/:id/pause', control('pause')],
+    ['GET /api/life/today', async (_req, res) => sendJson(res, 200, today())],
     ['GET /api/tasks', async (_req, res) => sendJson(res, 200, { ok: true, tasks: backgroundWorker.listTasks() })],
     ['POST /api/tasks/cancel', async (req, res) => {
       const { id, taskId, convKey } = await readJsonBody(req);

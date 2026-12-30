@@ -5,6 +5,37 @@ import { createHeavyScheduler } from './background-worker.mjs';
 import { randomUUID } from 'node:crypto';
 import { scanCodeSafety } from './evolution-guard.mjs';
 
+export function verifyArtifact(desk, relPath) {
+  const result = { path: relPath, ok: false };
+  try {
+    if (!relPath || typeof relPath !== 'string') throw Error('缺少书桌路径');
+    const resolve = rel => desk.resolveArtifactPath ? desk.resolveArtifactPath(rel) : desk.resolveSafePath(rel);
+    let file = resolve(relPath);
+    if (fs.statSync(file).isDirectory()) file = resolve(path.join(relPath, 'project.godot'));
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || !stat.size) throw Error('空文件或无效作品');
+    if (/\.(png|jpe?g)$/i.test(file)) {
+      const magic = Buffer.from(/\.png$/i.test(file) ? '89504e470d0a1a0a' : 'ffd8ff', 'hex');
+      const head = Buffer.alloc(magic.length);
+      const fd = fs.openSync(file, 'r');
+      try { fs.readSync(fd, head); } finally { fs.closeSync(fd); }
+      if (!head.equals(magic)) throw Error('图片文件头无效');
+    } else if (/\.(json|bib)$/i.test(file)) {
+      if (stat.size > 16 * 1024 * 1024) throw Error('文献文件过大');
+      const raw = fs.readFileSync(file, 'utf8').trim();
+      if (/\.json$/i.test(file)) {
+        const data = JSON.parse(raw);
+        if (!data || typeof data !== 'object' || !Object.keys(data).length) throw Error('JSON 内容为空');
+        if (/zotero|papers[\\/]/i.test(relPath) && !(Array.isArray(data) ? data : data.items || [data]).some(x => x?.title?.trim()))
+          throw Error('缺少文献条目');
+      } else if (!/^@\w+\s*\{\s*[^,{}]+,\s*\w+\s*=\s*[\s\S]+\}$/.test(raw)) throw Error('BibTeX 无效');
+    }
+    return { ...result, ok: true, size: stat.size, updatedAt: stat.mtime.toISOString() };
+  } catch (error) {
+    return { ...result, error: error.code ? '书桌文件不存在或不可读' : error instanceof SyntaxError ? 'JSON 无效' : error.message };
+  }
+}
+
 const OUT_LIMIT = 16 * 1024;
 const BLENDER_DENY = /\b(?:subprocess|socket|shutil\.rmtree|os\.(?:system|popen|remove|rmdir)|eval\s*\(|exec\s*\(|__import__|winreg|powershell|cmd\.exe)\b|[a-z]:[\\/](?!XiaoJingDesk)/i;
 
@@ -133,6 +164,7 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
     const args = ['--background', '--factory-startup', '--python-exit-code', '1'];
     let absOut, before;
     if (outputImage) {
+      if (!/\.(png|jpe?g)$/i.test(outputImage)) throw Error('请指定 PNG 或 JPG 渲染图片');
       absOut = desk.resolveSafePath(String(outputImage));
       before = fs.statSync(absOut, { throwIfNoEntry: false });
       fs.mkdirSync(path.dirname(absOut), { recursive: true });
@@ -147,6 +179,9 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
       if (!after?.isFile() || !after.size || (before && before.ino === after.ino && before.mtimeMs === after.mtimeMs && before.size === after.size)) {
         res.ok = false;
         res.error = 'Blender 未生成新的非空目标图片';
+      } else if (!verifyArtifact(desk, outputImage).ok) {
+        res.ok = false;
+        res.error = '渲染图片无效';
       } else res.path = outputImage;
     }
     if (res.ok) lastSuccess.blender = new Date().toISOString();
@@ -171,6 +206,11 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
       args.push('--import', '--quit');
     }
     const res = await runHeadless(bin, args, { cwd: absProj, signal, timeoutMs: Math.min(Number(timeoutMs) || 30000, 90000) });
+    if (res.ok) res.path = path.posix.join(projectDir.replaceAll('\\', '/'), 'project.godot');
+    if (res.ok && !verifyArtifact(desk, res.path).ok) {
+      res.ok = false;
+      res.error = '缺少有效的 project.godot';
+    }
     if (res.ok) lastSuccess.godot = new Date().toISOString();
     traceHub?.record({ channel: 'system', stage: 'info', summary: `Godot 校验${res.ok ? '成功' : '失败'} (${res.durationMs}ms)`, meta: { projectDir } });
     return res;

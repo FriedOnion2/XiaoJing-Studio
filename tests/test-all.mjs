@@ -16,6 +16,8 @@ import { registerV163FixTests } from './suites/v163-fixes.mjs';
 
 import { registerV164Tests } from './suites/v164-security-lean.mjs';
 
+import { registerV170Tests } from './suites/v170-task-ledger.mjs';
+
 const results = [];
 const failed = [];
 async function test(name, fn) {
@@ -39,6 +41,7 @@ try {
   await registerV12FrontierTests(test);
   await registerV163FixTests(test);
   await registerV164Tests(test);
+  await registerV170Tests(test);
 } finally {
   cleanupTempDirs();
 }

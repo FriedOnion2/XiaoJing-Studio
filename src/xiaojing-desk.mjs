@@ -292,6 +292,6 @@ export function createXiaojingDesk({ dataDir, rootDir = '', traceHub = null, nod
     } finally { busy = false; }
   }
 
-  return { deskRoot, readBinaryFile, writeBinaryFile, resolveSafePath, listFiles, readFile, writeFile, editFile, appendFile, deleteFile, mkdir,
+  return { deskRoot, resolveArtifactPath: rel => artifact(rel), readBinaryFile, writeBinaryFile, resolveSafePath, listFiles, readFile, writeFile, editFile, appendFile, deleteFile, mkdir,
     listProjects, createProject, getProject, updateProject, buildDeskSummaryForPrompt, runScript };
 }

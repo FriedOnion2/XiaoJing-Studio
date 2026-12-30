@@ -763,6 +763,14 @@ body.studio {
 #spacePreview:not(:empty) { padding: 14px; background: #070b148c; border-radius: 14px; margin-top: 12px; }
 #spacePreview pre { white-space: pre-wrap; color: var(--text); font-family: var(--mono); }
 #spacePreview iframe, #deskPreview iframe { background: var(--text); border-radius: 10px; }
+#taskProgress, #todayTrail { overflow-wrap: anywhere; }
+#studioLights { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; padding-bottom: 12px; }
+#studioLights span::before { content: "●"; margin-right: 5px; color: #94a3b8; }
+#studioLights .ready::before { color: #55e5bb; }
+.task-state { float: right; padding: 3px 10px; border-radius: 15px; background: #f8c66720; color: #f8ce84; font-size: 12px; }
+.task-state.running, .task-state.completed { color: var(--ocean); background: #30d6e51a; }
+#todayTrail article { border-left: 2px solid var(--edge); padding-left: 16px; }
+#todayTrail p { font: 11px/1.6 var(--mono); opacity: .8; }
 #lifeTimeline { padding-left: 6px; }
 #lifeTimeline article { position: relative; border-left: 1px solid var(--edge); padding-left: 20px; }
 #lifeTimeline article::before { position: absolute; top: 20px; left: -3.5px; }
