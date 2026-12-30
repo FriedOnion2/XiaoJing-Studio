@@ -745,6 +745,13 @@ body.studio {
 .ocean-grid section > div { max-height: min(60vh,520px); overflow: auto; scrollbar-gutter: stable; }
 .ocean-grid article { padding: 12px 4px; }
 .ocean-grid article + article { border-top: 1px solid var(--border); }
+.review-case { grid-column: 1/-1; overflow-wrap: anywhere; }
+.review-versions { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(240px,100%),1fr)); gap: 12px; }
+.review-versions > div { padding: 14px; border: 1px solid var(--border); border-radius: 14px; min-width: 0; }
+.review-versions .best { border-color: var(--ocean); background: var(--wash); }
+.review-versions button { margin: 8px 6px 0 0; }
+.review-versions img { max-width: 100%; }
+.review-versions pre { white-space: pre-wrap; }
 .space-cover {
   grid-column: 1/-1; display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
   background: repeating-radial-gradient(ellipse at 94% 180%, transparent 0 16px,var(--wash) 17px,transparent 18px 26px),

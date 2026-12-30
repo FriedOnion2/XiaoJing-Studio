@@ -32,6 +32,7 @@ import { createInterestLoop } from './interest-loop.mjs';
 import { createSelfSkillsStore } from './self-skills.mjs';
 import { createXiaojingDesk } from './xiaojing-desk.mjs';
 import { createTaskLedger } from './task-ledger.mjs';
+import { createCreativeReview } from './creative-review.mjs';
 import { createCreativeStudio } from './creative-studio.mjs';
 import { createHeavyScheduler, createBackgroundTaskManager } from './background-worker.mjs';
 import { createSelfEvolutionEngine } from './self-evolution.mjs';
@@ -226,10 +227,11 @@ export function createXiaoJingApp({
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
+  const creativeReview = createCreativeReview({ dataDir, desk: xiaojingDesk });
   const creativeStudio = createCreativeStudio({ heavyScheduler: createHeavyScheduler(), desk: xiaojingDesk, fetchImpl, traceHub });
   const taskLedger = createTaskLedger({ dataDir, desk: xiaojingDesk });
   taskLedger.recoverInterruptedTasks();
-  const agentToolbox = createAgentToolbox({ taskLedger,
+  const agentToolbox = createAgentToolbox({ taskLedger, creativeReview,
     desk: xiaojingDesk, creativeStudio, visionEngine, stickerStore, selfSkills, webExplorer, egoExplorer, biliExplorer, memory: memoryEngine,
     reminders: { addReminder: args => reminderService.addReminder(args) },
     onGoalsChange: () => autonomousLoop.refreshSchedule(),
@@ -308,7 +310,7 @@ export function createXiaoJingApp({
     ...createEvolutionRoutes({
       selfSkills, selfEvolution,
     }),
-    ...createCompanionRoutes({ taskLedger, creativeStudio, configStore, autonomousLoop, backgroundWorker,
+    ...createCompanionRoutes({ taskLedger, creativeReview, creativeStudio, configStore, autonomousLoop, backgroundWorker,
       xiaojingDesk,
       stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, duplexVoice, agentWatcher, personaAutonomy, traceHub,
     }),
@@ -428,6 +430,8 @@ export function createXiaoJingApp({
         return;
       }
 
+      const selection = req.method === 'POST' && /^\/api\/creative\/projects\/([^/]+)\/select-best$/.exec(pathname);
+      if (selection) return await routes.get('POST /api/creative/projects/:id/select-best')(req, res, decodeURIComponent(selection[1]));
       const action = req.method === 'POST' && /^\/api\/tasks\/([\w-]+)\/(resume|pause)$/.exec(pathname);
       if (action) return await routes.get('POST /api/tasks/:id/' + action[2])(req, res, action[1]);
       const handler = routes.get(`${req.method} ${pathname}`);
@@ -518,7 +522,7 @@ export function createXiaoJingApp({
     traceHub,
     personaEngine,
     memoryEngine,
-    memoryLifecycle, backgroundWorker, taskLedger, outboxDrafts,
+    memoryLifecycle, backgroundWorker, creativeReview, taskLedger, outboxDrafts,
     memoryVault,
     budgetLedger,
     llmEngine,

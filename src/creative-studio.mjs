@@ -182,7 +182,10 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
       } else if (!verifyArtifact(desk, outputImage).ok) {
         res.ok = false;
         res.error = '渲染图片无效';
-      } else res.path = outputImage;
+      } else {
+        res.path = outputImage;
+        res.verified = true;
+      }
     }
     if (res.ok) lastSuccess.blender = new Date().toISOString();
     traceHub?.record({ channel: 'system', stage: 'info', summary: `Blender 执行${res.ok ? '成功' : '失败'} (${res.durationMs}ms)`, meta: { scriptPath } });
@@ -211,7 +214,10 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
       res.ok = false;
       res.error = '缺少有效的 project.godot';
     }
-    if (res.ok) lastSuccess.godot = new Date().toISOString();
+    if (res.ok) {
+      res.verified = true;
+      lastSuccess.godot = new Date().toISOString();
+    }
     traceHub?.record({ channel: 'system', stage: 'info', summary: `Godot 校验${res.ok ? '成功' : '失败'} (${res.durationMs}ms)`, meta: { projectDir } });
     return res;
   }

@@ -8,7 +8,7 @@ import { AUTONOMY_PRESETS, resolveEffectiveAutonomy } from '../config.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
-  configStore, autonomousLoop, xiaojingDesk, backgroundWorker, taskLedger, creativeStudio,
+  configStore, autonomousLoop, xiaojingDesk, backgroundWorker, taskLedger, creativeReview, creativeStudio,
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
   const space = createPersonalSpace({ dataDir: configStore.dataDir, desk: xiaojingDesk });
@@ -56,6 +56,16 @@ export function createCompanionRoutes({
     sendJson(res, 200, { ok: true, level: effective.autonomyLevel, effective });
   }
   return [
+    ['GET /api/creative/projects', async (_req, res) =>
+      sendJson(res, 200, { ok: true, projects: creativeReview.listProjects() })],
+    ['POST /api/creative/projects/:id/select-best', async (req, res, projectId) => {
+      const { version, reason } = await readJsonBody(req);
+      const project = creativeReview.getProject(projectId);
+      if (!project) return sendJson(res, 404, { ok: false, error: '项目不存在' });
+      if (!project.versions.some(v => v.version === version))
+        return sendJson(res, 400, { ok: false, error: '版本不存在' });
+      sendJson(res, 200, { ok: true, project: creativeReview.selectBestVersion({ projectId, version, reason: reason || '主人选定' }) });
+    }],
     ['GET /api/tasks/ledger', async (_req, res) => sendJson(res, 200, {
       ok: true, tasks: taskLedger.listTasks({ recheck: true }), studioHealth: creativeStudio.getStudioHealth(),
     })],

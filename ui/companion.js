@@ -149,6 +149,51 @@
       return button;
     });
   }
+  function renderReviews({ projects }) {
+    list('creativeProjects', projects, '还没有创作版本，完成第一版后会出现在这里。', p => {
+      const label = v => (v.version === p.bestVersion ? '★ ' : '') + v.version;
+      const item = card(p.title, p.kind + ' · ' + p.versions.map(label).join(' → '), p.bestReason);
+      const grid = node('div');
+      grid.className = 'review-versions';
+      for (const v of p.versions) {
+        const best = v.version === p.bestVersion;
+        const panel = node('div');
+        if (best) panel.className = 'best';
+        panel.append(node('small', stamp(v.createdAt) + (v.verified ? ' · 已校验' : ' · 未校验')),
+          node('h4', label(v) + ' · ' + (v.score == null ? '待自评' : v.score + ' / 10')), node('p', v.artifactPath));
+        for (const line of [v.visualCritique, v.strengths.length && '优点 · ' + v.strengths.join('、'),
+          v.flaws.length && '不足 · ' + v.flaws.join('、'), v.nextFix && '下一版 · ' + v.nextFix]) {
+          if (line) panel.append(node('p', line));
+        }
+        const select = node('button', best ? (p.manualBest ? '★ 已选最佳' : '★ 固定为最佳') : '☆ 选为最佳');
+        select.className = 'btn btn-ghost';
+        select.disabled = best && p.manualBest;
+        select.onclick = async () => {
+          select.disabled = true;
+          try {
+            await api('/api/creative/projects/' + encodeURIComponent(p.projectId) + '/select-best',
+              { method: 'POST', body: { version: v.version } });
+            await refresh('reviews');
+          } catch (e) { select.disabled = false; toast(e.message, true); }
+        };
+        const preview = node('button', '预览');
+        preview.className = 'btn btn-ghost';
+        const pane = node('div');
+        preview.onclick = async () => {
+          preview.disabled = true;
+          try {
+            const content = await previewFile({ path: v.artifactPath });
+            pane.replaceChildren(typeof content === 'string' ? node('pre', content) : content);
+          } catch (e) { pane.textContent = e.message; }
+          finally { preview.disabled = false; }
+        };
+        panel.append(select, preview, pane);
+        grid.append(panel);
+      }
+      item.append(grid);
+      return item;
+    });
+  }
   function renderGoals({ goals }) {
     const labels = { active: '进行中', completed: '已完成', abandoned: '已停止', paused: '已暂停' };
     list('lifeGoals', goals, '还没有长期目标', g => card(g.title, labels[g.status] || g.status,
@@ -243,6 +288,7 @@
   const panels = {
     progress: ['/api/tasks/ledger', 'taskProgress', renderProgress],
     today: ['/api/life/today', 'todayTrail', renderToday],
+    reviews: ['/api/creative/projects', 'creativeProjects', renderReviews],
     profile: ['/api/space', 'spaceStatus', renderSpace],
     goals: ['/api/life-goals', 'lifeGoals', renderGoals],
     journal: ['/api/life-journal', 'lifeTimeline', renderLife],
@@ -252,7 +298,7 @@
   };
   const versions = {};
   async function refresh(tab) {
-    const keys = tab === 'space' ? ['profile', 'goals', 'journal', 'progress', 'today'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
+    const keys = tab === 'space' ? ['profile', 'reviews', 'goals', 'journal', 'progress', 'today'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
     await Promise.all(keys.map(async key => {
       const [url, id, render] = panels[key];
       if (!$(id)) return;

@@ -913,7 +913,7 @@ export function createAutonomousLoop({
           : '做出得意作品或有真心想聊的发现时，可用 send_owner_message（可附 imagePath 或 preferVoice）自然分享给老爹。',
       ].filter(Boolean).join('\n');
       llmRes = await agentToolbox.runToolLoop({
-        signal, scope: 'autonomous', systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
+        signal, scope: 'autonomous', creativeProjectId: chosen?.id, creativeTitle: chosen?.title, systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
         messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
         onToolResult(row) {
           signal.throwIfAborted();
