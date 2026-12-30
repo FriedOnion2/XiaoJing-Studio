@@ -771,6 +771,10 @@ body.studio {
 #spacePreview pre { white-space: pre-wrap; color: var(--text); font-family: var(--mono); }
 #spacePreview iframe, #deskPreview iframe { background: var(--text); border-radius: 10px; }
 #taskProgress, #todayTrail { overflow-wrap: anywhere; }
+.cognition-card { overflow-wrap: anywhere; }
+.cognition-card article { margin-top: 10px; }
+.cognition-card h4 { margin: 4px 0; font-size: 14px; }
+#evolutionSummary { margin-top: 12px; padding-top: 10px; border-top: 1px solid currentColor; }
 #studioLights { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; padding-bottom: 12px; }
 #studioLights span::before { content: "●"; margin-right: 5px; color: #94a3b8; }
 #studioLights .ready::before { color: #55e5bb; }

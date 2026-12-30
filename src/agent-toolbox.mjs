@@ -382,7 +382,8 @@ export function createAgentToolbox({
         }
         batch.push(compact(JSON.stringify(row), 6000) + repeatHint);
         traceHub?.record({ channel: ctx.autonomous ? 'autonomous' : 'system', stage: 'info',
-          meta: row.ok && name === 'space_update' ? { spaceUpdated: true } : {},
+          meta: !row.ok ? { toolFailed: true, tool: row.name, error: row.error || row.result?.error || '' }
+            : name === 'space_update' ? { spaceUpdated: true } : {},
           summary: '工具 ' + (tool?.name || '未授权') + (row.ok ? ' 完成' : ' 失败') });
         await onToolResult?.(row);
         if (stalled) break;

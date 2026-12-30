@@ -63,6 +63,8 @@ import { createChannelRoutes } from './routes/channel-routes.mjs';
 import { createExploreRoutes } from './routes/explore-routes.mjs';
 import { createEvolutionRoutes } from './routes/evolution-routes.mjs';
 import { createCompanionRoutes } from './routes/companion-routes.mjs';
+import { createCognitiveWorld } from './cognitive-world.mjs';
+import { createEvolutionLab } from './evolution-lab.mjs';
 import { resolveCharacterStaticFile } from './stage-assets.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -167,7 +169,15 @@ export function createXiaoJingApp({
   });
   const biliExplorer = createBiliExplorer(traceHub, { fetchImpl, dataDir, videoWatcher });
   const xiaojingDesk = createXiaojingDesk({ dataDir, rootDir: configStore.load()?.desk?.rootDir || '', traceHub });
-  const selfSkills = createSelfSkillsStore({ dataDir, traceHub, xiaojingDesk, configStore });
+  const cognitiveWorld = createCognitiveWorld({ dataDir });
+  const evolutionLab = createEvolutionLab({ dataDir });
+  // Evidence writes must never change the outcome of the original operation.
+  function observe(action) {
+    try { action(); }
+    catch (error) { traceHub.record({ level: 'warn', summary: '证据同步失败 ' + error.message }); }
+  }
+  const selfSkills = createSelfSkillsStore({ dataDir, traceHub, xiaojingDesk, configStore,
+    onChange: () => observe(() => cognitiveWorld.syncFromEvidence({ selfSkills })) });
   const ttsClient = createTtsClient(configStore, { fetchImpl });
   const exploreCache = createExploreCache(dataDir);
   const authorityExplorer = createAuthorityExplorer(traceHub, { fetchImpl });
@@ -211,6 +221,7 @@ export function createXiaoJingApp({
   const systemAudio = createSystemAudioService({ configStore, traceHub, fetchImpl, ...(spawnImpl ? { spawnImpl } : {}) });
   const watchTogether = createWatchTogetherService({ configStore, screenWatcher, visionEngine, llmEngine, personaEngine, stickerStore, ttsClient, systemAudio, traceHub });
   const selfEvolution = createSelfEvolutionEngine({
+    cognitiveWorld, evolutionLab,
     appRoot: APP_ROOT,
     dataDir,
     configStore,
@@ -227,10 +238,18 @@ export function createXiaoJingApp({
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
   const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
-  const creativeReview = createCreativeReview({ dataDir, desk: xiaojingDesk });
+  const creativeReview = createCreativeReview({ dataDir, desk: xiaojingDesk,
+    onVerified: () => observe(() => cognitiveWorld.syncFromEvidence({ creativeReview })) });
   const creativeStudio = createCreativeStudio({ heavyScheduler: createHeavyScheduler(), desk: xiaojingDesk, fetchImpl, traceHub });
-  const taskLedger = createTaskLedger({ dataDir, desk: xiaojingDesk });
+  const taskLedger = createTaskLedger({ dataDir, desk: xiaojingDesk, onStatus: task => observe(() => {
+    if (task.status === 'completed') cognitiveWorld.syncFromEvidence({ taskLedger });
+    if (['failed', 'paused_budget', 'checkpointed', 'delivery_failed'].includes(task.status))
+      evolutionLab.captureFailure({ source: 'task_ledger', category: task.status,
+        summary: task.lastError || task.stage || task.status, evidence: { taskId: task.id, at: task.updatedAt },
+        targetScope: task.lastTool || 'task' });
+  }) });
   taskLedger.recoverInterruptedTasks();
+  observe(() => cognitiveWorld.syncFromEvidence({ creativeReview, taskLedger, selfSkills }));
   const agentToolbox = createAgentToolbox({ taskLedger, creativeReview,
     desk: xiaojingDesk, creativeStudio, visionEngine, stickerStore, selfSkills, webExplorer, egoExplorer, biliExplorer, memory: memoryEngine,
     reminders: { addReminder: args => reminderService.addReminder(args) },
@@ -310,7 +329,7 @@ export function createXiaoJingApp({
     ...createEvolutionRoutes({
       selfSkills, selfEvolution,
     }),
-    ...createCompanionRoutes({ taskLedger, creativeReview, creativeStudio, configStore, autonomousLoop, backgroundWorker,
+    ...createCompanionRoutes({ cognitiveWorld, evolutionLab, taskLedger, creativeReview, creativeStudio, configStore, autonomousLoop, backgroundWorker,
       xiaojingDesk,
       stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, duplexVoice, agentWatcher, personaAutonomy, traceHub,
     }),
@@ -522,7 +541,7 @@ export function createXiaoJingApp({
     traceHub,
     personaEngine,
     memoryEngine,
-    memoryLifecycle, backgroundWorker, creativeReview, taskLedger, outboxDrafts,
+    memoryLifecycle, backgroundWorker, creativeReview, taskLedger, outboxDrafts, cognitiveWorld, evolutionLab,
     memoryVault,
     budgetLedger,
     llmEngine,

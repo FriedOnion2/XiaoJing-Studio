@@ -284,7 +284,8 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
       if (listProposals().some((p) => p.id === target.proposalId)) {
         updateProposal(target.proposalId, { status: 'rolled_back' });
       }
-      traceHub?.record({ channel: 'system', stage: 'info', summary: `已回滚升级快照 ${target.id}（${target.title}）` });
+      traceHub?.record({ channel: 'system', stage: 'info', meta: { rolledBackSnapshot: target.id },
+        summary: `已回滚升级快照 ${target.id}（${target.title}）` });
       return { ok: true, snapshot: { ...target, rolledBackAt: now }, needsRestart: target.kind === 'code' };
     });
   }

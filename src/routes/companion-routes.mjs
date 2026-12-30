@@ -8,6 +8,7 @@ import { AUTONOMY_PRESETS, resolveEffectiveAutonomy } from '../config.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
+  cognitiveWorld, evolutionLab,
   configStore, autonomousLoop, xiaojingDesk, backgroundWorker, taskLedger, creativeReview, creativeStudio,
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
@@ -56,6 +57,13 @@ export function createCompanionRoutes({
     sendJson(res, 200, { ok: true, level: effective.autonomyLevel, effective });
   }
   return [
+    ['GET /api/cognitive/world', async (_req, res) => sendJson(res, 200, {
+      ok: true, stats: cognitiveWorld.stats(), selfPortrait: cognitiveWorld.getSelfPortrait(),
+      recentNodes: cognitiveWorld.queryWorld({ limit: 20 }),
+    })],
+    ['GET /api/evolution/lab', async (_req, res) => sendJson(res, 200, {
+      ok: true, failures: evolutionLab.listFailures(), experiments: evolutionLab.listExperiments(),
+    })],
     ['GET /api/creative/projects', async (_req, res) =>
       sendJson(res, 200, { ok: true, projects: creativeReview.listProjects() })],
     ['POST /api/creative/projects/:id/select-best', async (req, res, projectId) => {

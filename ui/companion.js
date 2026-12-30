@@ -285,7 +285,19 @@
       card(e.summary, new Date(e.at).toLocaleTimeString('zh-CN', { timeZone, hour: '2-digit', minute: '2-digit' }),
         e.evidenceAnchors.join(' · ')));
   }
+  function renderPortrait({ selfPortrait }) {
+    list('cognitivePortrait', selfPortrait.beliefs.slice(0, 3), '还在积累跨事件证据，暂无稳定偏好。',
+      b => card(b.statement, '稳定认知 · ' + b.evidenceCount + ' 条证据'));
+  }
+  function renderLab({ failures, experiments }) {
+    const states = { repro_defined: '待复现', sandbox_tested: '已测试', baseline_compared: '已对比',
+      canary_active: '灰度中', promoted: '已晋升', rolled_back: '已回滚' };
+    list('evolutionSummary', experiments.slice(0, 1), '已记录 ' + failures.length + ' 起失败，暂无实验。',
+      e => card(e.hypothesis, '最近实验 · ' + (states[e.status] || e.status), e.rollbackReason));
+  }
   const panels = {
+    cognition: ['/api/cognitive/world', 'cognitivePortrait', renderPortrait],
+    lab: ['/api/evolution/lab', 'evolutionSummary', renderLab],
     progress: ['/api/tasks/ledger', 'taskProgress', renderProgress],
     today: ['/api/life/today', 'todayTrail', renderToday],
     reviews: ['/api/creative/projects', 'creativeProjects', renderReviews],
@@ -298,7 +310,7 @@
   };
   const versions = {};
   async function refresh(tab) {
-    const keys = tab === 'space' ? ['profile', 'reviews', 'goals', 'journal', 'progress', 'today'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
+    const keys = tab === 'space' ? ['profile', 'reviews', 'goals', 'journal', 'progress', 'today', 'cognition', 'lab'] : tab === 'models' ? ['requests', 'catalog'] : [tab];
     await Promise.all(keys.map(async key => {
       const [url, id, render] = panels[key];
       if (!$(id)) return;

@@ -8,7 +8,7 @@ const kinds = new Set(['blender', 'godot', 'illustration', 'code', 'paper']);
 const clean = value => typeof value === 'string' ? value.trim().slice(0, 2000) : '';
 const notes = values => Array.isArray(values) ? values.slice(0, 20).map(clean).filter(Boolean) : [];
 
-export function createCreativeReview({ dataDir, desk, clock = () => new Date() }) {
+export function createCreativeReview({ dataDir, desk, clock = () => new Date(), onVerified }) {
   const file = path.join(dataDir, 'creative-reviews.json');
   let projects = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).projects : [];
   const getProject = id => structuredClone(projects.find(p => p.projectId === id) || null);
@@ -51,6 +51,7 @@ export function createCreativeReview({ dataDir, desk, clock = () => new Date() }
       visualCritique: '', score: null, strengths: [], flaws: [], nextFix: '', createdAt: new Date(clock()).toISOString() };
     p.versions.push(entry);
     commit(p);
+    if (entry.verified) onVerified?.();
     return structuredClone(entry);
   }
   function lookup(projectId, version) {

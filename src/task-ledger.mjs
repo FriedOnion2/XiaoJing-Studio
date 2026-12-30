@@ -19,7 +19,7 @@ const transitions = {
 const deliveries = ['pending', 'delivered', 'partial', 'failed', 'not_required'];
 const paths = items => [...new Set(items.filter(p => typeof p === 'string' && p.trim()))];
 
-export function createTaskLedger({ dataDir, desk, clock = () => new Date() }) {
+export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onStatus }) {
   const file = path.join(dataDir, 'task-ledger.json');
   const now = () => new Date(clock()).toISOString();
   const verify = rel => verifyArtifact(desk, rel);
@@ -49,6 +49,7 @@ export function createTaskLedger({ dataDir, desk, clock = () => new Date() }) {
     if (!old || task.status === 'verifying' || task.status === 'completed' || JSON.stringify(old.artifacts) !== JSON.stringify(task.artifacts))
       task.artifactChecks = task.artifacts.map(verify);
     commit(old ? tasks.map(t => t.id === task.id ? task : t) : [...tasks, task]);
+    if (old?.status !== task.status) onStatus?.(structuredClone(task));
     return structuredClone(task);
   }
   function createTask(input = {}) {
@@ -91,6 +92,7 @@ export function createTaskLedger({ dataDir, desk, clock = () => new Date() }) {
       return row;
     });
     if (JSON.stringify(next) !== JSON.stringify(tasks)) commit(next);
+    for (const row of recovered) onStatus?.(structuredClone(row));
     return structuredClone(recovered);
   }
   function deleteTask(id) {

@@ -77,6 +77,7 @@ export function auditRecentStyleSlop(texts = []) {
 }
 
 export function createSelfEvolutionEngine({
+  cognitiveWorld, evolutionLab,
   appRoot,
   dataDir,
   configStore,
@@ -89,6 +90,25 @@ export function createSelfEvolutionEngine({
   traceHub,
 }) {
   const store = createEvolutionStore({ appRoot, dataDir, configStore, personaEngine, traceHub });
+  // Launcher rollbacks can happen while the server and its trace subscriber are offline.
+  if (evolutionLab) {
+    const seen = new Set(evolutionLab.listFailures().filter(f => f.source === 'self_evolution').map(f => f.evidence));
+    for (const snapshot of store.listSnapshots()) {
+      if (!snapshot.rolledBackAt || seen.has(snapshot.id)) continue;
+      try {
+        evolutionLab.captureFailure({ source: 'self_evolution', category: 'rollback', targetScope: 'snapshot',
+          summary: '升级快照已回滚 ' + snapshot.rolledBackAt, evidence: snapshot.id });
+      } catch (error) {
+        traceHub?.record?.({ level: 'warn', summary: '回滚证据同步失败 ' + error.message });
+      }
+    }
+  }
+  if (evolutionLab) traceHub?.subscribe?.(event => {
+    if (event.meta.toolFailed) evolutionLab.captureFailure({ source: 'agent_toolbox', category: 'tool_error',
+      summary: event.summary + ' ' + event.meta.error, evidence: event.id, targetScope: event.meta.tool });
+    if (event.meta.rolledBackSnapshot) evolutionLab.captureFailure({ source: 'self_evolution',
+      category: 'rollback', summary: event.summary, evidence: event.meta.rolledBackSnapshot, targetScope: 'snapshot' });
+  });
 
   function resolveEvolutionProviderId() {
     const resolved = resolveRoleTarget(configStore, 'evolution');
@@ -642,6 +662,8 @@ export function createSelfEvolutionEngine({
       snapshots: store.listSnapshots(),
       skills: selfSkills.listSkills(),
       recentLearnings: store.readRecentLearnings(1500),
+      selfPortrait: cognitiveWorld?.getSelfPortrait(),
+      latestExperiment: evolutionLab?.listExperiments()[0],
     };
   }
 

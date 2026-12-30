@@ -18,7 +18,7 @@ function cleanKeywords(list) {
   return [...new Set(arr.map((s) => String(s || '').trim()).filter((s) => s.length >= 2).slice(0, 12))];
 }
 
-export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, xiaojingDesk = null }) {
+export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, xiaojingDesk = null, onChange }) {
   const skillsDir = path.join(dataDir, 'self-skills');
   const indexFile = path.join(skillsDir, 'skills.json');
 
@@ -35,6 +35,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
   function saveAll(list) {
     fs.mkdirSync(skillsDir, { recursive: true });
     atomicWriteFile(indexFile, JSON.stringify(list, null, 2), { mode: 0o644 });
+    onChange?.();
   }
 
   function listSkills() {
