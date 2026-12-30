@@ -8,7 +8,7 @@ import { AUTONOMY_PRESETS, resolveEffectiveAutonomy } from '../config.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCompanionRoutes({
-  cognitiveWorld, evolutionLab,
+  cognitiveWorld, evolutionLab, selfEvolution, memoryEngine,
   configStore, autonomousLoop, xiaojingDesk, backgroundWorker, taskLedger, creativeReview, creativeStudio,
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
@@ -63,7 +63,14 @@ export function createCompanionRoutes({
     })],
     ['GET /api/evolution/lab', async (_req, res) => sendJson(res, 200, {
       ok: true, failures: evolutionLab.listFailures(), experiments: evolutionLab.listExperiments(),
+      failureClusters: evolutionLab.clusterFailures(), memoryPerf: memoryEngine.getPerfMetrics(),
     })],
+    ['POST /api/evolution/lab/:id/propose', async (_req, res, id) => {
+      try {
+        const experiment = await evolutionLab.stageProposalFromExperiment(id, { selfEvolution });
+        sendJson(res, 200, { ok: true, experiment, proposalId: experiment.proposalId });
+      } catch (error) { sendJson(res, 400, { ok: false, error: error.message }); }
+    }],
     ['GET /api/creative/projects', async (_req, res) =>
       sendJson(res, 200, { ok: true, projects: creativeReview.listProjects() })],
     ['POST /api/creative/projects/:id/select-best', async (req, res, projectId) => {

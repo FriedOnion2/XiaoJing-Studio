@@ -94,7 +94,9 @@ export function createSelfEvolutionEngine({
   if (evolutionLab) {
     const seen = new Set(evolutionLab.listFailures().filter(f => f.source === 'self_evolution').map(f => f.evidence));
     for (const snapshot of store.listSnapshots()) {
-      if (!snapshot.rolledBackAt || seen.has(snapshot.id)) continue;
+      if (!snapshot.rolledBackAt) continue;
+      if (snapshot.proposalId) evolutionLab.syncProposal(snapshot.proposalId, 'rolled_back');
+      if (seen.has(snapshot.id)) continue;
       try {
         evolutionLab.captureFailure({ source: 'self_evolution', category: 'rollback', targetScope: 'snapshot',
           summary: '升级快照已回滚 ' + snapshot.rolledBackAt, evidence: snapshot.id });
@@ -427,9 +429,8 @@ export function createSelfEvolutionEngine({
     return { ok: true, skill };
   }
 
-  async function proposeCodeUpgrade({ goal = '', targetFiles = [], runSandboxTests = false, manualEdits = null } = {}) {
+  async function proposeCodeUpgrade({ goal = '', targetFiles = [], runSandboxTests = false, manualEdits = null, review, reason = '' } = {}) {
     let title = String(goal || '自我代码优化提案').slice(0, 80);
-    let reason = '';
     let edits = Array.isArray(manualEdits) ? manualEdits : [];
 
     if (!edits.length) {
@@ -467,6 +468,7 @@ export function createSelfEvolutionEngine({
       kind: 'code',
       title,
       reason,
+      ...(review && { review }),
       edits,
       diffText: verification.diffText || '',
       verification,
@@ -614,6 +616,7 @@ export function createSelfEvolutionEngine({
 
   async function approveProposalWithRestart(id, opts = {}) {
     const res = await store.approveProposal(id, opts);
+    if (res.ok && res.proposal.review) evolutionLab?.syncProposal(id, 'applied');
     if (res?.ok && res?.needsRestart && opts?.autoRestart !== false) {
       res.restartSignal = requestBackendRestart(dataDir, {
         reason: `approve:${res.proposal?.title || id}`,
@@ -626,6 +629,7 @@ export function createSelfEvolutionEngine({
 
   function rollbackSnapshotWithRestart(snapId = '', { autoRestart = true } = {}) {
     const res = store.rollbackSnapshot(snapId);
+    if (res.ok) evolutionLab?.syncProposal(res.snapshot.proposalId, 'rolled_back');
     if (res?.ok && res?.needsRestart && autoRestart) {
       res.restartSignal = requestBackendRestart(dataDir, {
         reason: `rollback:${res.snapshot?.id || snapId}`,
@@ -672,6 +676,7 @@ export function createSelfEvolutionEngine({
     evaluateHistoryQuality: () => collectRecentDiagnostics(25).styleAudit,
     runCognitiveReflection,
     proposeSkillFromGoal,
+    proposeSkill: draft => selfSkills.proposeSkill({ ...draft, kind: 'prompt', autoEnable: false }),
     proposeCodeUpgrade,
     runSelfHeal,
     runSelfCheck: ({ query = '' } = {}) => runReadOnlySelfCheck({
@@ -683,7 +688,13 @@ export function createSelfEvolutionEngine({
       query,
     }),
     approveProposal: approveProposalWithRestart,
-    rejectProposal: (id, reason) => store.rejectProposal(id, reason),
+    rejectProposal(id, reason) {
+      const existing = store.listProposals().find(p => p.id === id);
+      if (existing?.review && existing.status === 'applied') throw Error('已应用的补丁请使用快照回滚');
+      const proposal = store.rejectProposal(id, reason);
+      if (proposal.review) evolutionLab?.syncProposal(id, 'rejected');
+      return proposal;
+    },
     rollbackSnapshot: rollbackSnapshotWithRestart,
     readRecentLearnings: (n) => store.readRecentLearnings(n),
   };

@@ -107,6 +107,7 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
     const payload = JSON.stringify({
       kind: String(proposal.kind || ''),
       title: editsNorm.length ? '' : String(proposal.title || '').trim(),
+      experimentId: proposal.review?.experimentId,
       edits: editsNorm,
     });
     return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16);

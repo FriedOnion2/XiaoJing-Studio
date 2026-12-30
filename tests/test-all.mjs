@@ -28,6 +28,8 @@ import { registerV220Tests } from './suites/v220-cognition-delivery.mjs';
 
 import { registerV240Tests } from './suites/v240-creative-life-loop.mjs';
 
+import { registerV260Tests } from './suites/v260-memory-perf-evo-lab.mjs';
+
 const results = [];
 const failed = [];
 async function test(name, fn) {
@@ -58,6 +60,7 @@ try {
   await registerV210Tests(test);
   await registerV220Tests(test);
   await registerV240Tests(test);
+  await registerV260Tests(test);
 } finally {
   cleanupTempDirs();
 }

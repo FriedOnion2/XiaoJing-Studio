@@ -18,7 +18,7 @@ function cleanKeywords(list) {
   return [...new Set(arr.map((s) => String(s || '').trim()).filter((s) => s.length >= 2).slice(0, 12))];
 }
 
-export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, xiaojingDesk = null, onChange }) {
+export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, xiaojingDesk = null, onStatus, onChange }) {
   const skillsDir = path.join(dataDir, 'self-skills');
   const indexFile = path.join(skillsDir, 'skills.json');
 
@@ -73,7 +73,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
   }
 
   function proposeSkill({
-    name,
+    name, review, reason,
     description = '',
     triggerKeywords = [],
     instructions = '',
@@ -105,6 +105,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     const all = readAll();
     const now = new Date().toISOString();
     const existing = all.find((s) => s.name === cleanName);
+    if (existing && (review || existing.review)) throw Error('禁止覆盖实验审批技能或同名技能');
     const requiresApproval = kind === 'executable' && configStore?.load().autonomous?.scriptAutoApproved === false;
     const nextStatus = (!requiresApproval && autoEnable === true && existing?.status !== 'rejected' && existing?.status !== 'disabled')
       ? 'enabled'
@@ -112,6 +113,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     const skill = {
       id: existing?.id || `sk-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
       name: cleanName,
+      ...(review && { review, reason }),
       kind,
       ...(kind === 'executable' ? { scriptLang, scriptCode, inputDescription } : {}),
       useCount: existing?.useCount || 0,
@@ -155,6 +157,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     }
     all[idx] = { ...all[idx], status, manuallyApproved: status === 'enabled', updatedAt: new Date().toISOString() };
     saveAll(all);
+    if (all[idx].review) onStatus?.(id, status === 'enabled' ? 'applied' : status);
     traceHub?.record({
       channel: 'system',
       stage: 'info',
@@ -195,6 +198,7 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     const target = all.find((s) => s.id === id);
     if (!target) throw new Error(`未找到技能：${id}`);
     saveAll(all.filter((s) => s.id !== id));
+    onStatus?.(id, 'deleted');
     traceHub?.record({ channel: 'system', stage: 'info', summary: `已删除自建技能「${target.name}」` });
     return { ok: true, deletedId: id };
   }

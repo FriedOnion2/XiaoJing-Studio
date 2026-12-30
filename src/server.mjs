@@ -177,6 +177,7 @@ export function createXiaoJingApp({
     catch (error) { traceHub.record({ level: 'warn', summary: '证据同步失败 ' + error.message }); }
   }
   const selfSkills = createSelfSkillsStore({ dataDir, traceHub, xiaojingDesk, configStore,
+    onStatus: (id, status) => evolutionLab.syncProposal(id, status),
     onChange: () => observe(() => cognitiveWorld.syncFromEvidence({ selfSkills })) });
   const ttsClient = createTtsClient(configStore, { fetchImpl });
   const exploreCache = createExploreCache(dataDir);
@@ -340,7 +341,7 @@ export function createXiaoJingApp({
     ...createEvolutionRoutes({
       selfSkills, selfEvolution,
     }),
-    ...createCompanionRoutes({ cognitiveWorld, evolutionLab, taskLedger, creativeReview, creativeStudio, configStore, autonomousLoop, backgroundWorker,
+    ...createCompanionRoutes({ cognitiveWorld, evolutionLab, selfEvolution, memoryEngine, taskLedger, creativeReview, creativeStudio, configStore, autonomousLoop, backgroundWorker,
       xiaojingDesk,
       stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether, systemAudio, duplexVoice, agentWatcher, personaAutonomy, traceHub,
     }),
@@ -367,7 +368,7 @@ export function createXiaoJingApp({
     const pathname = urlObj.pathname;
 
     if (req.method === 'GET' && pathname === '/api/health') {
-      sendJson(res, 200, { ok: true, app: 'xiaojing-studio', version: readLocalVersion(APP_ROOT), port: Number(server.address()?.port || configStore.load().server?.port || 3210) });
+      sendJson(res, 200, { ok: true, app: 'xiaojing-studio', version: readLocalVersion(APP_ROOT), memoryPerf: memoryEngine.getPerfMetrics(), port: Number(server.address()?.port || configStore.load().server?.port || 3210) });
       return;
     }
 
@@ -460,6 +461,8 @@ export function createXiaoJingApp({
         return;
       }
 
+      const propose = req.method === 'POST' && /^\/api\/evolution\/lab\/([\w-]+)\/propose$/.exec(pathname);
+      if (propose) return await routes.get('POST /api/evolution/lab/:id/propose')(req, res, propose[1]);
       const selection = req.method === 'POST' && /^\/api\/creative\/projects\/([^/]+)\/select-best$/.exec(pathname);
       if (selection) return await routes.get('POST /api/creative/projects/:id/select-best')(req, res, decodeURIComponent(selection[1]));
       const action = req.method === 'POST' && /^\/api\/tasks\/([\w-]+)\/(resume|pause)$/.exec(pathname);

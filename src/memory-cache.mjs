@@ -6,6 +6,7 @@
  *   重复解码数千条 1024 维 Float32 向量与重复加载图谱表；
  *   库无变更时单次指纹校验 < 0.2ms，1 万～5 万条记忆下依然维持毫秒级响应。
  */
+import fs from 'node:fs';
 import path from 'node:path';
 
 export function matchesViewerScope(scope = {}, viewer = {}) {
@@ -27,7 +28,6 @@ export function matchesViewerScope(scope = {}, viewer = {}) {
 }
 
 function readDbFingerprint(db, includeVectors = true) {
-  const ev = db.prepare('SELECT COALESCE(MAX(seq), 0) AS maxSeq, COUNT(*) AS cnt FROM events').get() || {};
   let vecCnt = 0;
   let vecTs = '';
   if (includeVectors) {
@@ -52,14 +52,80 @@ function readDbFingerprint(db, includeVectors = true) {
     gEdges = Number(er?.cnt || 0);
     gEdgeTs = String(er?.ts || '');
   } catch {}
-  return `${Number(ev.maxSeq || 0)}|${Number(ev.cnt || 0)}|${vecCnt}|${vecTs}|${gNodes}|${gNodeTs}|${gMentions}|${gEdges}|${gEdgeTs}`;
+  return `${vecCnt}|${vecTs}|${gNodes}|${gNodeTs}|${gMentions}|${gEdges}|${gEdgeTs}`;
 }
 
 export function createMemorySnapshotCache() {
   let cached = null;
 
-  function invalidate() {
+  let projection;
+  const prepared = new WeakMap();
+  const perf = { fullBuilds: 0, incrementalUpdates: 0, incrementalEventsApplied: 0,
+    cacheHits: 0, lastProjectionMs: 0, avgRecallMs: 0 };
+  let recalls = 0;
+
+  function invalidate(reset = false) {
     cached = null;
+    if (reset) projection = null;
+  }
+
+  function getProjection(db, file, { decodeEventRow, projectMemoryEvents }, viewer) {
+    const start = performance.now();
+    const stat = fs.statSync(file, { bigint: true });
+    const identity = [path.resolve(file), stat.dev, stat.ino, stat.birthtimeNs].join('|');
+    // Pin the count, tail and delta to the same WAL snapshot. Separate COUNT
+    // and MAX so SQLite can use its page count and primary key fast paths.
+    db.exec('SAVEPOINT memory_projection');
+    try {
+      const { count, seq, tail } = db.prepare(
+        'SELECT (SELECT COUNT(*) FROM events) AS count, COALESCE((SELECT MAX(seq) FROM events),0) AS seq, ' +
+        '(SELECT event_id FROM events ORDER BY seq DESC LIMIT 1) AS tail').get();
+      let p = projection;
+      if (p && (p.identity !== identity || count < p.count || seq < p.lastAppliedSeq ||
+          (seq === p.lastAppliedSeq && (count !== p.count || tail !== p.tail)))) p = null;
+      let rows;
+      if (p && seq > p.lastAppliedSeq) {
+        rows = db.prepare('SELECT * FROM events WHERE seq > ? ORDER BY seq').all(p.lastAppliedSeq);
+        if (rows.length !== count - p.count || (p.count &&
+            db.prepare('SELECT event_id FROM events WHERE seq = ?').get(p.lastAppliedSeq)?.event_id !== p.tail)) p = null;
+      }
+      if (!p || rows) {
+        const full = !p;
+        if (full) {
+          rows = db.prepare('SELECT * FROM events ORDER BY seq').all();
+          p = { identity, events: [], byAggregateId: new Map() };
+        }
+        const events = rows.map(decodeEventRow);
+        p.items = projectMemoryEvents(events, p);
+        for (const event of events) p.events.push(event);
+        Object.assign(p, { count, lastAppliedSeq: seq, tail });
+        projection = p;
+        cached = null;
+        if (full) perf.fullBuilds++;
+        else {
+          perf.incrementalUpdates++;
+          perf.incrementalEventsApplied += events.length;
+        }
+        perf.lastProjectionMs = performance.now() - start;
+      } else perf.cacheHits++;
+
+      if (!viewer) return p.items;
+      // No cross-scope effects: filtering the shared projection suffices.
+      if (!p.refs.size && !p.mixedScopes) return p.items;
+      // Preserve scope-before-supersession semantics, retaining only one viewer.
+      const key = JSON.stringify([viewer.includeGlobal !== false, viewer.privateKeys,
+        viewer.groupId, Boolean(viewer.includeAllGroups)]);
+      if (p.view?.key !== key) p.view = { key, offset: 0 };
+      const view = p.view;
+      if (!view.items || view.offset !== count) {
+        const visible = p.events.slice(view.offset).filter(e => matchesViewerScope(e.scope, viewer));
+        view.items = projectMemoryEvents(visible, view);
+        view.offset = count;
+      }
+      return view.items;
+    } finally {
+      db.exec('RELEASE memory_projection');
+    }
   }
 
   function getSnapshot(db, dbFile, {
@@ -70,6 +136,7 @@ export function createMemorySnapshotCache() {
     decodeVector,
     needVectors = true,
   }) {
+    const projectedAll = getProjection(db, dbFile, { decodeEventRow, projectMemoryEvents });
     const normFile = path.resolve(String(dbFile || ''));
     const fp = readDbFingerprint(db, needVectors);
     const loadVectors = () => {
@@ -93,8 +160,6 @@ export function createMemorySnapshotCache() {
       }
     }
 
-    const rawRows = db.prepare('SELECT * FROM events ORDER BY seq ASC').all().map(decodeEventRow);
-    const projectedAll = projectMemoryEvents(rawRows);
     const activeAndArchived = [];
     const preparedDocs = new Map();
     const byId = new Map();
@@ -103,12 +168,11 @@ export function createMemorySnapshotCache() {
       byId.set(it.id, it);
       if (it.status === 'active' || it.status === 'archived') {
         activeAndArchived.push(it);
-        const body = itemText(it);
-        preparedDocs.set(it.id, {
-          body,
-          bodyLower: body.toLowerCase(),
-          termsSet: new Set(tokenize(body)),
-        });
+        if (!prepared.has(it)) {
+          const body = itemText(it);
+          prepared.set(it, { body, bodyLower: body.toLowerCase(), termsSet: new Set(tokenize(body)) });
+        }
+        preparedDocs.set(it.id, prepared.get(it));
       }
     }
 
@@ -160,7 +224,7 @@ export function createMemorySnapshotCache() {
       fingerprint: needVectors ? fp : '',
       baseFingerprint: needVectors ? readDbFingerprint(db, false) : fp,
       vectorsLoaded: Boolean(needVectors),
-      eventCount: rawRows.length,
+      eventCount: projection.count,
       projectedAll,
       activeAndArchived,
       byId,
@@ -171,5 +235,8 @@ export function createMemorySnapshotCache() {
     return { ...cached, cacheHit: false };
   }
 
-  return { getSnapshot, invalidate };
+  return { getSnapshot, getProjection, invalidate,
+    recordRecall(ms) { perf.avgRecallMs += (ms - perf.avgRecallMs) / ++recalls; },
+    getPerfMetrics: () => ({ ...perf }),
+  };
 }
