@@ -21,7 +21,7 @@ try {
   desk.writeFile(file, '镜头一：海岸\n镜头二：雨声\n镜头三：晨雾\n镜头四：潮水');
   const j = createGrowthJournal(dataDir);
   const { id } = j({ action: 'ask', question: '字幕如何排版？' });
-  j({ action: 'reflect', id, scene: '字幕排版', except: '竖屏', judgment: '先量字宽，校对代号是青松',
+  const { eventId: basis } = j({ action: 'reflect', id, scene: '字幕排版', except: '竖屏', judgment: '先量字宽，校对代号是青松',
     source: '样片验收', counterexample: '字形变化时需要重测', uncertainty: '尚未验证竖屏' });
   const first = await box().runToolLoop({ scope: 'autonomous', maxSteps: 1,
     llmChat: () => '[[TOOL:{"name":"desk_read","args":{"path":"shots.txt","endLine":2}}]]' });
@@ -49,5 +49,36 @@ try {
       },
     });
     assert.equal(result.results[0].result.trim(), changed ? '新镜头一：竹林' : '镜头三：晨雾');
+  }
+  if (process.argv.includes('--long')) {
+    const project = { id: 'synthetic', title: '字幕排版', status: 'active',
+      checkpoint: { nextAction: '校对第七镜头', tried: '只减字号时仍然拥挤', obstacle: '两行文字重叠' } };
+    const calls = Array.from({ length: 10 }, (_, i) => {
+      const path = 'take-' + i + '.txt';
+      desk.writeFile(path, '月亮倒映在水面，远岸有灯。'.repeat(400));
+      return '[[TOOL:' + JSON.stringify({ name: 'desk_read', args: { path } }) + ']]';
+    });
+    for (const withdrawn of [false, true]) {
+      if (withdrawn) j({ action: 'withdraw', id, basis, reason: '待重测' });
+      let turn = 0;
+      const round = await box().runToolLoop({
+        scope: 'autonomous', maxSteps: 15, currentGoal: project, creativeTitle: project.title,
+        messages: [{ role: 'user', content: '校对样片。' + '背景记录'.repeat(500) + project.checkpoint.nextAction + '背景记录'.repeat(500) }],
+        async llmChat({ messages }) {
+          if (turn++ < 2) return calls.slice((turn - 1) * 5, turn * 5).join('\n');
+          const question = '只看虚构的当前自主项目和往日尝试。按 next 字段原文和手记里的校对代号输出 JSON 对象 {"next":"原文","code":"代号，未提供则填未知"}。不要调用工具。';
+          const reply = await runAgyChat({ provider, messages, system: question + '\n' + '样片资料。'.repeat(2800) + '\n' + question,
+            cwd: dataDir, timeoutMs: 60000, maxRetries: 0 });
+          const answer = JSON.parse(reply.text.match(/\{[^{}]+\}/)?.[0] || '{}');
+          const code = withdrawn ? '未知' : '青松';
+          console.log(JSON.stringify({ model: provider.model, pages: 10, withdrawn,
+            pass: answer.next === project.checkpoint.nextAction && answer.code === code }));
+          assert.deepEqual(answer, { next: project.checkpoint.nextAction, code });
+          return '结束';
+        },
+      });
+      assert.equal(round.toolUsage.deskReads, 10);
+      assert.equal(turn, 3);
+    }
   }
 } finally { cleanupTempDirs(); }

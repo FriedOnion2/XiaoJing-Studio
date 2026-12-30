@@ -4,6 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { createGrowthJournal } from '../../src/growth-journal.mjs';
 import { createAgentToolbox } from '../../src/agent-toolbox.mjs';
+import { createXiaojingDesk } from '../../src/xiaojing-desk.mjs';
+import { buildAgyPrompt } from '../../src/agy-cli.mjs';
 import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
 
 function reflection() {
@@ -18,6 +20,63 @@ function reflection() {
 }
 
 export async function registerGrowthTests(test) {
+  await test('长标题、控制字符和大段反思同时出现，五页正文与反例仍完整送达', async () => {
+    const { store, j, note } = reflection();
+    j({ ...note, judgment: '先量字宽'.repeat(60), counterexample: '竖排另测'.repeat(60),
+      source: '中文横屏视频'.repeat(60), uncertainty: '字体待定'.repeat(60) });
+    const desk = createXiaojingDesk({ dataDir: store.dataDir });
+    const box = createAgentToolbox({ configStore: store, desk });
+    const path = '剧组'.repeat(55) + '.md';
+    desk.writeFile(path, '风景'.repeat(8000));
+    const title = '字幕排版' + '\u0001'.repeat(96);
+    const currentGoal = { id: 'abc', title, status: 'active', checkpoint: {
+      nextAction: '\u0001'.repeat(140), tried: '\u0001'.repeat(90), obstacle: '\u0001'.repeat(90) } };
+    let turn = 0;
+    await box.runToolLoop({ scope: 'autonomous', creativeTitle: title, currentGoal, maxSteps: 48,
+      systemPrompt: '系统说明'.repeat(4500), messages: [{ role: 'user', content: '校对' }],
+      llmChat({ system, messages }) {
+        if (!turn++) return Array.from({ length: 5 }, (_, i) => '[[TOOL:' + JSON.stringify({
+          name: 'desk_read', args: { path, startColumn: 1 + 2000 * i },
+        }) + ']]').join('\n');
+        const latest = messages.at(-1).content;
+        const prompt = buildAgyPrompt({ system, messages });
+        assert.equal(latest.split('"name":"desk_read"').length - 1, 5);
+        assert.ok(latest.includes('竖排另测'.repeat(60)));
+        assert.ok(prompt.includes(latest));
+        assert.ok(prompt.length <= 28000);
+        return '结束';
+      } });
+    assert.equal(turn, 2);
+  });
+
+  await test('大批工具结果后完整保留反例，撤回或关闭后自动提示从请求中消失', async () => {
+    for (const choice of ['withdraw', 'disable', 'forbid']) {
+      const { store, j, id, basis } = reflection();
+      const box = createAgentToolbox({ configStore: store });
+      let turn = 0;
+      await box.runToolLoop({ scope: 'autonomous', maxSteps: 10, creativeTitle: '字幕排版',
+        messages: [{ role: 'user', content: '自主校对' }],
+        llmChat: ({ messages }) => {
+          const all = JSON.stringify(messages);
+          if (turn <= 1) {
+            assert.ok(messages.at(-1).content.includes('短句不用拆'));
+            assert.equal(all.split('换字体待查').length - 1, 1);
+          } else {
+            assert.ok(!all.includes('拆分镜头'), '不应从旧提示恢复已撤回的判断');
+            return '结束';
+          }
+          if (turn++ === 1) {
+            if (choice === 'withdraw') j({ action: 'withdraw', id, basis, reason: '需重测' });
+            else if (choice === 'forbid') store.save({ memory: { forbiddenTopics: ['字幕排版'] } });
+            else store.save({ autonomous: { growthRecall: false } });
+          }
+          return '[[TOOL:{"name":"goal_manage","args":{"action":"list"}}]]';
+        },
+      });
+      assert.equal(turn, 2);
+    }
+  });
+
   await test('同场景反思按版本统计尝试，修订和撤回后不再推荐旧策略', () => {
     const { j, id, note, basis } = reflection();
     const apply = { action: 'apply', id, basis, situation: '第二版', difference: '改为窄屏', outcome: '仍遮挡',

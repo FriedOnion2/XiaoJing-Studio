@@ -5,6 +5,7 @@ import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
 import { createAgentToolbox } from '../../src/agent-toolbox.mjs';
 import { createXiaojingDesk } from '../../src/xiaojing-desk.mjs';
 import { createLifeGoals } from '../../src/life-goals.mjs';
+import { createAutonomousLoop } from '../../src/autonomous.mjs';
 import { buildAgyPrompt } from '../../src/agy-cli.mjs';
 import { createXiaoJingApp } from '../../src/server.mjs';
 import { readLifeJournal, appendLifeJournal } from '../../src/life-journal.mjs';
@@ -19,6 +20,131 @@ function fixture() {
 }
 
 export async function registerContinuityTests(test) {
+  await test('新任务到点时，自动选择和长期目标提示都排除刚休息的旧任务', async () => {
+    const dataDir = makeTempDir();
+    testConfig(dataDir, { explore: { enabled: false }, autonomous: {
+      enabled: false, intervalMinutes: 35, useLlmOnWake: true, pushToOwnerQQ: false,
+      autoBiliOnWake: false, autoBrowseOnWake: false } });
+    let now = Date.parse('2026-04-01T03:00:00Z');
+    const clock = () => new Date(now);
+    const goals = createLifeGoals({ dataDir, clock });
+    const old = goals.createGoal({ title: '等潮汐', priority: 5, checkpoint: { nextAction: '继续等潮汐' } });
+    const fresh = goals.createGoal({ title: '看云影', schedule: { nextRunAt: new Date(now + 120000).toISOString() } });
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+    let context;
+    const loop = createAutonomousLoop({ configStore: app.configStore, agentToolbox: app.agentToolbox, clock,
+      personaEngine: app.personaEngine, memoryEngine: app.memoryEngine, taskLedger: app.taskLedger, traceHub: app.traceHub,
+      llmEngine: { chat: async ({ messages }) => { context = messages[0].content; return { text: '[[REST]]' }; } } });
+    try {
+      loop.decisions.recordOutcome({ targetTaskId: old.id, activity: 'rest_quietly', outcome: 'skipped', nowMs: now });
+      loop.start();
+      now += 120000;
+      const result = await loop.runWakeOnce({ fromTimer: true, withLlm: true });
+      assert.equal(result.chosenGoal, fresh.title);
+      assert.ok(context.includes(fresh.title));
+      assert.ok(!context.includes(old.title), '提示不应再次列出等待中的旧项目');
+      const manual = await loop.runWakeOnce({ projectId: old.id, withLlm: true });
+      assert.equal(manual.chosenGoal, old.title);
+    } finally { loop.stop(); await app.close(); }
+  });
+
+  await test('重启沿用刚中断项目的剩余间隔，不挤掉另一个项目或延后新的明确日程', () => {
+    const dataDir = makeTempDir();
+    const configStore = testConfig(dataDir, { autonomous: { intervalMinutes: 35, useLlmOnWake: true } });
+    const ended = Date.parse('2026-04-01T03:00:00Z');
+    let now = ended + 5 * 60000;
+    const clock = () => new Date(now);
+    const goals = createLifeGoals({ dataDir, clock });
+    const project = goals.createGoal({ title: '上次的图', checkpoint: { nextAction: '检查图例' },
+      schedule: { nextRunAt: new Date(ended - 3600000).toISOString() } });
+    const restart = () => createAutonomousLoop({ configStore, clock, agentToolbox: {}, traceHub: { record() {} } });
+    restart().decisions.recordOutcome({ targetTaskId: project.id, activity: 'continue_project', outcome: 'failed', nowMs: ended });
+    function scheduled(expected) {
+      const loop = restart();
+      try { assert.equal(Date.parse(loop.start().nextWakeAt), expected); }
+      finally { loop.stop(); }
+    }
+    scheduled(ended + 35 * 60000);
+    now += 10 * 60000;
+    scheduled(ended + 35 * 60000);
+    const sooner = now + 120000;
+    const other = goals.createGoal({ title: '观察光线', schedule: { nextRunAt: new Date(sooner).toISOString() } });
+    scheduled(sooner);
+    goals.updateGoal(other.id, { status: 'paused' });
+    goals.updateGoal(project.id, { schedule: { nextRunAt: new Date(now).toISOString() } });
+    scheduled(now);
+  });
+
+  await test('临时阅读位置在写回后消失，再次阅读时按新文件显示', async () => {
+    const { desk, run } = fixture();
+    const path = '改动.md';
+    desk.writeFile(path, '前一页\n后一页');
+    let turn = 0;
+    await run(({ messages }) => {
+      const text = messages.at(-1)?.content || '';
+      switch (turn++) {
+        case 0: return tool({ path, endLine: 1 });
+        case 1:
+          assert.match(text, /本轮最近返回的片段/);
+          return tool({ path, content: '新稿' }, 'desk_write');
+        case 2:
+          assert.doesNotMatch(text, /本轮最近返回的片段/);
+          return tool({ path });
+        default:
+          assert.ok(text.includes('["改动.md",1,1,null,null]'));
+          return '完成';
+      }
+    });
+    assert.equal(turn, 4);
+  });
+
+  await test('长轮次持续保留当前目标和尝试，更新断点或暂停后不再提示旧计划', async () => {
+    const { dataDir, desk, box } = fixture();
+    const goals = createLifeGoals({ dataDir });
+    const currentGoal = goals.createGoal({ title: '校对第二镜头', checkpoint: {
+      nextAction: '拆开两段旁白', obstacle: '画面右侧拥挤', tried: '减小字号无效' } });
+    const work = Array.from({ length: 10 }, (_, i) => {
+      const path = 'part-' + i + '.txt';
+      desk.writeFile(path, String(i) + '页面正文'.repeat(3000));
+      return tool({ path });
+    });
+    const messages = [{ role: 'user', content: '工作区'.repeat(500) + '校对第二镜头' + '其他背景'.repeat(600) }];
+    const original = structuredClone(messages);
+    let turn = 0;
+    const result = await box.runToolLoop({ scope: 'autonomous', maxSteps: 48, currentGoal, messages,
+      creativeTitle: currentGoal.title, lifeGoals: goals, systemPrompt: '长系统'.repeat(5000),
+      llmChat({ system, messages }) {
+        const prompt = buildAgyPrompt({ system, messages });
+        const last = messages.at(-1).content;
+        assert.ok(prompt.length <= 28000);
+        if (turn > 0 && turn <= 2) {
+          assert.ok(prompt.includes(last), '本轮工具结果不应被截断');
+          assert.equal(last.split('\n').filter(s => s.startsWith('{"name":"desk_read"')).map(JSON.parse).length, 5);
+          assert.ok(prompt.includes('校对第二镜头'), '原始项目目标丢失');
+          assert.ok(last.includes('画面右侧拥挤') && last.includes('减小字号无效'));
+          assert.ok(last.includes('拆开两段旁白'));
+        }
+        if (turn === 3) {
+          assert.ok(last.includes('改成两行字幕'));
+          assert.ok(!last.includes('拆开两段旁白'));
+        }
+        if (turn === 4) {
+          assert.match(last, /原项目已暂停或结束/);
+          assert.doesNotMatch(last, /【当前自主项目/);
+        }
+        switch (turn++) {
+          case 0: return work.slice(0, 5).join('\n');
+          case 1: return work.slice(5).join('\n');
+          case 2: return tool({ action: 'checkpoint', id: currentGoal.id,
+            checkpoint: { nextAction: '改成两行字幕', tried: '分镜使节奏过快' } }, 'goal_manage');
+          case 3: return tool({ action: 'update', id: currentGoal.id, status: 'paused' }, 'goal_manage');
+          default: return '下次继续';
+        }
+      } });
+    assert.equal(result.toolUsage.deskReads, 10);
+    assert.deepEqual(messages, original);
+  });
+
   await test('长阅读后断点汇总同一文件并保留已完成的操作，不把读取原文塞回进度', async () => {
     const { run, desk } = fixture();
     desk.writeFile('章节.txt', '这里是内部原文\n'.repeat(42));

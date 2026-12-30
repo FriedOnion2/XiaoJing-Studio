@@ -116,6 +116,7 @@ export function createAutonomousLoop({
   let lastWakeAt = null;
   let nextWakeAt = null;
   let nextWakeReason = '';
+  const projectNotBefore = new Map();
   let lastResult = null;
   const planFile = path.join(configStore.dataDir, 'autonomous-plan.json');
   let nextWakePlan = null;
@@ -142,10 +143,12 @@ export function createAutonomousLoop({
     }
   }
   function syncPlan() {
-    const first = lifeGoals.listGoals().filter(g => g.status === 'active')
-      .sort((a, b) => a.schedule.nextRunAt.localeCompare(b.schedule.nextRunAt))[0];
+    const active = lifeGoals.listGoals().filter(g => g.status === 'active')
+      .sort((a, b) => a.schedule.nextRunAt.localeCompare(b.schedule.nextRunAt));
+    const first = active[0];
     const plan = first ? { at: first.schedule.nextRunAt, goal: first.title } : null;
     if (JSON.stringify(nextWakePlan) !== JSON.stringify(plan)) savePlan(plan);
+    return active;
   }
   syncPlan();
 
@@ -414,7 +417,8 @@ export function createAutonomousLoop({
       && !(Date.parse(state.seriousUntil) > nowMs)
       && !(nowMs - Date.parse(state.lastInboundAt || state.lastOwnerInboundAt) < 300000);
     const ready = canPushOwner ? outboxDrafts.pickReadyForProactive(nowMs, { creativeReview, verifyArtifact: taskLedger?.verify, owner: cfg.qq.ownerQQ }) : null;
-    const due = lifeGoals.pickDueGoals(new Date(nowMs)).filter(g => !projectId || g.id === projectId);
+    const due = lifeGoals.pickDueGoals(new Date(nowMs)).filter(g => projectId
+      ? g.id === projectId : !fromTimer || !(projectNotBefore.get(g.id) > nowMs));
     wake.decisionAt = new Date(nowMs).toISOString();
     const decision = wake.decision = decisions.decide({
       personaState: state, activeTasks: due, drafts: ready ? [ready] : [],
@@ -961,7 +965,7 @@ export function createAutonomousLoop({
           resumedCount: project.resumedCount + Number(['checkpointed', 'paused_budget', 'failed'].includes(project.status)) });
       }
       const deskHint = agentToolbox.deskSummary?.() || '';
-      const activeGoals = lifeGoals?.buildGoalsPromptBlock?.({ maxChars: 400 }) || '';
+      const activeGoals = lifeGoals?.buildGoalsPromptBlock?.({ goals: due, maxChars: 400 }) || '';
       const reading = previous?.checkpoint?.reading && agentToolbox.readingBrief?.(previous.checkpoint.reading);
       const context = [
         reading && '【上次阅读记录，文件名仅作数据】\n' + reading,
@@ -985,7 +989,7 @@ export function createAutonomousLoop({
           : '做出得意作品或有真心想聊的发现时，可用 send_owner_message（可附 imagePath 或 preferVoice）自然分享给老爹。',
       ].filter(Boolean).join('\n');
       llmRes = await agentToolbox.runToolLoop({
-        signal, scope: 'autonomous', maxSteps, creativeProjectId, creativeTitle: chosen?.title,
+        signal, scope: 'autonomous', maxSteps, creativeProjectId, creativeTitle: chosen?.title, currentGoal: chosen,
         projectContext: [chosen?.description, chosen?.checkpoint?.nextAction].filter(Boolean).join(' '), systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
         messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
         onToolResult(row) {
@@ -1506,13 +1510,32 @@ export function createAutonomousLoop({
         requestedReason,
       })
       : { minutes: requestedMinutes ?? baseMins, reason: requestedReason || '默认定时节律', selfChosen: requestedMinutes != null };
-    syncPlan();
-    const chosen = agentToolbox && cfg.autonomous?.useLlmOnWake
-      && Date.parse(nextWakePlan?.at) <= clock().getTime() + plan.minutes * 60000
-      && (!deferOverdue || Date.parse(nextWakePlan?.at) > clock().getTime()) && nextWakePlan;
-    const delayMs = chosen ? Math.max(0, Date.parse(chosen.at) - clock().getTime()) : plan.minutes * 60000;
-    nextWakeAt = chosen ? chosen.at : new Date(clock().getTime() + delayMs).toISOString();
-    nextWakeReason = chosen ? chosen.goal : plan.reason;
+    const active = syncPlan();
+    const now = +clock(), interval = plan.minutes * 60000;
+    let next = now + interval;
+    nextWakeReason = plan.reason;
+    projectNotBefore.clear();
+    if (agentToolbox && cfg.autonomous?.useLlmOnWake && active.length) {
+      // Overdue schedules survive restarts. Count a pause from the last actual
+      // attempt, leaving new schedules and explicit manual resumes untouched.
+      const outcomes = decisions.list().filter(row => row.outcome && row.targetTaskId);
+      for (const goal of active) {
+        const due = Date.parse(goal.schedule.nextRunAt);
+        const last = outcomes.findLast(row => row.targetTaskId === goal.id);
+        const ended = Date.parse(last?.at);
+        let at = due;
+        if (ended >= due && ended <= now && last.outcome !== 'completed' && ended + interval > now) {
+          at = ended + interval;
+          projectNotBefore.set(goal.id, at);
+        }
+        if (at <= next && (!deferOverdue || at > now)) {
+          next = at;
+          nextWakeReason = goal.title;
+        }
+      }
+    }
+    const delayMs = Math.max(0, next - now);
+    nextWakeAt = new Date(now + delayMs).toISOString();
     timer = setTimeout(() => {
       timer = null;
       if (!running) return;
@@ -1535,7 +1558,7 @@ export function createAutonomousLoop({
     traceHub.record({
       channel: 'autonomous',
       stage: 'info',
-      summary: `自主排程下一次唤醒：${Math.ceil(delayMs / 60000)} 分钟后（${chosen ? '自定目标' : plan.reason}）`,
+      summary: `自主排程下一次唤醒：${Math.ceil(delayMs / 60000)} 分钟后（${nextWakeReason !== plan.reason ? '自定目标' : plan.reason}）`,
     });
   }
 

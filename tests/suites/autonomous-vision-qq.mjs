@@ -73,7 +73,9 @@ await test('autonomous: 自主逛 B 站看视频详情并在 B 站私信老爹�
         return { text: '老爹，刚在B站刷到一个蓝鲸迁徙实拍视频（BV1AbCdEfGh1），画面超级震撼，你有空可以看看呀！', model: 'gemini-4-hydrogen-low' };
       },
     };
+    let simulatedTime = '2026-04-01T04:00:00Z'; // Shanghai noon, regardless of the CI runner clock.
     const loop = createAutonomousLoop({
+      clock: () => new Date(simulatedTime),
       configStore: cfg, personaEngine: persona, memoryEngine: mem, llmEngine: fakeLlm, biliExplorer: fakeBili, qqService: fakeQq, traceHub,
     });
     const r1 = await loop.runWakeOnce({ withLlm: true, withBrowse: false, withBili: true });
@@ -90,6 +92,17 @@ await test('autonomous: 自主逛 B 站看视频详情并在 B 站私信老爹�
     assert.equal(r2.biliDmPushed, false);
     assert.equal(r2.qqPushed, false);
     assert.equal(sentBiliDms.length, 1);
+
+    // A wake started before quiet hours must check again at actual send time.
+    simulatedTime = '2026-04-01T16:59:59Z';
+    fakeLlm.chat = async () => {
+      simulatedTime = '2026-04-01T17:00:01Z';
+      return { text: '刚好看到一段关于水下摄影的记录，灯光的角度很有趣。' };
+    };
+    const late = await loop.runWakeOnce({ withLlm: true, withBrowse: false, withBili: false });
+    assert.equal(late.entry?.pushSkipReason, '夜间静默');
+    assert.equal(sentBiliDms.length, 1);
+    assert.equal(sentQqMsgs.length, 0);
 
     // 跨夜活跃时段边界测试（如 23 点到次日 7 点、白天 9-23 点、全天相等）
     assert.equal(isWithinActiveHours(23, 23, 7), true);
