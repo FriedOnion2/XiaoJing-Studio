@@ -35,7 +35,13 @@ export function createCompanionRoutes({
     for (const d of diary.list(30)) add(d.createdAt, 'dream', '梦境日记 · ' + d.mood, 'dream-diary.json#' + d.id,
       (d.evidenceAnchors || []).map(a => a.eventId).filter(Boolean));
     entries.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
-    return { ok: true, date, timeZone: 'Asia/Shanghai', entries };
+    const isToday = at => shanghai.format(new Date(at)) === date;
+    const drafts = autonomousLoop.outboxDrafts.listDrafts({ includeExpired: true })
+      .filter(d => isToday(d.createdAt)).map(({ id, topic, status, createdAt, reasonToShare }) =>
+        ({ id, topic, status, createdAt, reasonToShare }));
+    const decisions = autonomousLoop.decisions.list().filter(d => isToday(d.at))
+      .map(({ at, activity, reason, targetTaskId, targetDraftId }) => ({ at, activity, reason, targetTaskId, targetDraftId }));
+    return { ok: true, date, drafts, decisions, timeZone: 'Asia/Shanghai', entries };
   }
   const control = action => async (_req, res, id) => {
     const task = taskLedger.getTask(id);

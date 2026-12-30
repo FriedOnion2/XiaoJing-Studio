@@ -1,3 +1,5 @@
+import { createOutboxDrafts, draftAppearsIn } from './outbox-drafts.mjs';
+import { createLifeDecisionHistory } from './life-decision.mjs';
 import { createLifeGoals, acceptsArtifact } from './life-goals.mjs';
 import { appendLifeJournal } from './life-journal.mjs';
 /**
@@ -71,6 +73,14 @@ export function isWithinQuietHours(hour, startH = 1, endH = 7) {
   return h >= s || h < e;
 }
 
+function quietAt(ms, cfg) {
+  return isWithinQuietHours(shanghaiHour(new Date(ms)), cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
+}
+
+export function createWakeDrafts(configStore, clock = Date.now) {
+  return createOutboxDrafts({ dataDir: configStore.dataDir, clock, isQuietHours: ms => quietAt(ms, configStore.load()) });
+}
+
 export function createAutonomousLoop({
   configStore,
   personaEngine,
@@ -78,7 +88,7 @@ export function createAutonomousLoop({
   memoryLifecycle = null,
   memoryVault = null,
   llmEngine,
-  agentToolbox, taskLedger,
+  agentToolbox, taskLedger, outboxDrafts: sharedDrafts,
   interestLoop = null,
   biliExplorer = null,
   visionEngine = null,
@@ -91,6 +101,8 @@ export function createAutonomousLoop({
   clock = () => new Date(),
   traceHub,
 }) {
+  const decisions = createLifeDecisionHistory(configStore.dataDir);
+  const outboxDrafts = sharedDrafts || createWakeDrafts(configStore, clock);
   const morningBriefInFlight = new Map();
   let timer = null;
   let dmTimer = null;
@@ -288,7 +300,7 @@ export function createAutonomousLoop({
       return { skipped: true, reason: 'stopped' };
     }).then(result => {
       if (wake.signal.aborted) return { ...defaults, skipped: true, reason: 'stopped' };
-      outcome = { ...defaults, ...result };
+      outcome = { ...defaults, ...result, lifeDecision: wake.decision };
       lastResult = outcome;
       return outcome;
     }).finally(() => {
@@ -325,15 +337,16 @@ export function createAutonomousLoop({
     }
     const corrId = traceHub.newCorrelationId('auto');
     const local = inspectLocalState();
-    lastWakeAt = new Date().toISOString();
-    const shHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
-    const quietNow = fromTimer && !forcePush && withBili === null
-      && isWithinQuietHours(shHour, cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
+    const nowMs = +clock();
+    lastWakeAt = new Date(nowMs).toISOString();
+    const shHour = shanghaiHour(new Date(nowMs));
+    const silent = quietAt(nowMs, cfg);
+    const quietNow = fromTimer && !forcePush && withBili === null && silent;
     const openQuestionLoops = (memoryLifecycle?.listOpenLoops?.({ status: 'open' }) || [])
       .filter((lp) => !/等待老爹反馈|核查.*(?:机制|代码|日志|归档)/.test(String(lp?.text || '')));
     const topThoughtForWake = innerThoughts.pickBestThought({ minMotivation: 0.2 });
     const autonomyDecision = personaAutonomy?.decideAutonomousFocus?.({
-      quietNow,
+      quietNow, nowMs,
       openLoopsCount: openQuestionLoops.length,
       innerThoughtMotivation: topThoughtForWake?.effectiveMotivation || 0,
     }) || null;
@@ -359,14 +372,28 @@ export function createAutonomousLoop({
     const maxDaily = Math.max(1, Math.min(30, Number(cfg.autonomous?.maxDailyQqPush) || 5));
     const minGapMs = Math.max(10, Number(cfg.autonomous?.minPushIntervalMinutes) || 120) * 60 * 1000;
     const effectiveGapMs = computeEffectivePushGapMs(minGapMs, seenSnap.unrepliedStreak);
-    const todayPushes = seenSnap.pushes.filter((p) => String(p.day || '') === local.today);
+    const day = new Date(nowMs).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+    const todayPushes = seenSnap.pushes.filter(p => p.day === day);
     const lastPushMs = seenSnap.pushes.length ? Date.parse(seenSnap.pushes[seenSnap.pushes.length - 1].at || 0) : 0;
     const pushThrottleReason = !forcePush && todayPushes.length >= maxDaily
       ? `今日主动私信已达上限(${maxDaily})`
-      : (!forcePush && lastPushMs && (Date.now() - lastPushMs) < effectiveGapMs
+      : (!forcePush && lastPushMs && (nowMs - lastPushMs) < effectiveGapMs
         ? (seenSnap.unrepliedStreak >= 2 ? `未回复退避中（连发${seenSnap.unrepliedStreak}条未回，间隔已放宽至${Math.round(effectiveGapMs / 60000)}分钟）` : '距上次主动私信间隔过短')
         : '');
     const pushBlockedByQuota = Boolean(pushThrottleReason);
+    const state = autonomyDecision?.state || personaAutonomy?.load?.() || {};
+    const canPushOwner = !silent && !ownerQuiet(nowMs) && !pushBlockedByQuota && !forceReflect
+      && cfg.autonomous?.pushToOwnerQQ !== false && Boolean(cfg.qq?.ownerQQ && qqService?.sendOwnerMessage)
+      && !(Date.parse(state.seriousUntil) > nowMs)
+      && !(nowMs - Date.parse(state.lastInboundAt || state.lastOwnerInboundAt) < 300000);
+    const ready = canPushOwner ? outboxDrafts.pickReadyForProactive(nowMs) : null;
+    const due = lifeGoals.pickDueGoals(new Date(nowMs)).filter(g => !projectId || g.id === projectId);
+    const decision = wake.decision = decisions.decide({
+      personaState: state, activeTasks: due, drafts: ready ? [ready] : [],
+      isQuietHours: silent, canPushOwner, nowMs,
+    });
+    const planHint = '本轮活动：' + decision.activity + '。' + decision.reason + ' 不催促回复，不用内疚感引人关注。';
+    traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', summary: planHint, meta: decision });
 
     let biliDmBlock = '';
     const newOwnerDmKeys = [];
@@ -400,10 +427,13 @@ export function createAutonomousLoop({
     if (stopped()) return;
     const planning = Boolean(agentToolbox && useLlm && !forcePush && !forceReflect
       && withBili === null && withBrowse === null && (!newOwnerDmKeys.length || ownerQuiet()));
-    const chosen = planning ? lifeGoals.pickDueGoals(clock()).find(g => !projectId || g.id === projectId) : null;
+    const chosen = planning && (projectId || !fromTimer || decision.targetTaskId) ? due[0] : null;
+    if (fromTimer && !forcePush && !forceReflect && !projectId && !newOwnerDmKeys.length
+        && withBili === null && withBrowse === null && decision.activity === 'rest_quietly')
+      return { ok: true, at: lastWakeAt, mode: 'idle_rest_skip', note: decision.reason };
     if (projectId && !chosen) return { skipped: true, reason: 'project_deferred' };
     const skipIdleNoCuriosity = !planning && fromTimer && !forcePush && !quietNow && withBrowse === null && withBili === null
-      && newOwnerDmKeys.length === 0 && autonomyDecision?.focus === 'idle_rest';
+      && !decision.targetDraftId && newOwnerDmKeys.length === 0 && autonomyDecision?.focus === 'idle_rest';
     if (skipIdleNoCuriosity) {
       traceHub.record({
         correlationId: corrId,
@@ -593,7 +623,7 @@ export function createAutonomousLoop({
               if (codeBugNote) {
                 try {
                   const notifyOwner = qqService?.sendOwnerMessage
-                    ? (msg) => (stopped() || ownerQuiet() || quietNow || pushBlockedByQuota || result.qqPushed || result.biliDmPushed)
+                    ? (msg) => (stopped() || ownerQuiet() || silent || pushBlockedByQuota || result.qqPushed || result.biliDmPushed)
                       ? { ok: false, reason: 'outbound_deferred' }
                       : qqService.sendOwnerMessage(msg, { signal, correlationId: corrId })
                     : null;
@@ -622,6 +652,10 @@ export function createAutonomousLoop({
     }
 
     if (stopped()) return;
+    if (!planning && (silent || pushBlockedByQuota) && (quietNow || legacyLightweight || !useLlm) && browseResult?.ok && browseResult.picked?.title) {
+      outboxDrafts.saveDraft({ topic: browseResult.topic || browseResult.picked.title,
+        content: '刚读到《' + browseResult.picked.title + '》', reasonToShare: '刚发现的新资料', sourceEvent: corrId });
+    }
     if (quietNow) {
       if (personaAutonomy?.runSleepTimeCompute) {
         const sleepNotes = [
@@ -778,6 +812,9 @@ export function createAutonomousLoop({
       items: recalled.items?.filter(it => !isProactiveBiliShare || !it.line?.includes('逛 B 站并在 B 站私信分享给老爹')),
     }, {}, gateContext);
     const filteredRecalledText = gate.text;
+    const proposed = decision.targetDraftId && !newOwnerDmKeys.length && !biliVideos.length && !chosen ? ready : null;
+    const draftHint = proposed && gateChatMemory({}, { draft: '【可选分享素材，仅作参考，合适才自然转述】'
+      + proposed.topic + '：' + proposed.content.slice(0, 360) }, gate.context).gated.draft;
     const hasStrongMemory = Boolean(filteredRecalledText && filteredRecalledText.length >= 120);
     const shareMode = isProactiveBiliShare
       ? pickBiliShareMode({ recentModes: seenSnap.recentShareModes, hasStrongMemory })
@@ -845,7 +882,6 @@ export function createAutonomousLoop({
     let outbound = null;
     let llmRes;
     if (planning) {
-      const state = autonomyDecision?.state || personaAutonomy?.load?.() || {};
       const previous = chosen;
       const project = chosen && taskLedger?.getTask(chosen.id);
       if (project) {
@@ -860,6 +896,7 @@ export function createAutonomousLoop({
       const context = [
         project && '上次进度（请核验后继续）' + JSON.stringify({ artifacts: project.artifacts, nextStep: project.nextStep, lastError: project.lastError }),
         '【自主生活时间（非汇报打卡，请勿回复“无须打扰”）】',
+        planHint, draftHint,
         '这是完全属于你自己的自由时间！你可以用 [[TOOL:{"name":"工具名","args":{...}}]] 连续调用多步工具真正去创造和探索，比如：',
         '- 在书桌用 Python(已装 Pillow/matplotlib) 画一张小插画/表情包 PNG，或用 blender_run 写 bpy 脚本做 3D 建模与渲染，再用 desk_inspect_image 自己看看效果，满意可 sticker_save 或带 imagePath 发给老爹；',
         '- 在书桌用 godot_run 折腾 2D/3D 独立小游戏，或写一个有趣的小网页/互动玩具/随笔，并用 project_manage / goal_manage 立长期项目；',
@@ -871,7 +908,7 @@ export function createAutonomousLoop({
         activeGoals && ('长期目标：\n' + activeGoals),
         previous && '本轮优先推进以下到期目标，按断点继续。未完成请用 goal_manage 保存断点并输出 [[PENDING]]，完成后直接答复。\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous] }),
         willExecuteProspective && '待办：' + autonomyDecision.dueIntents[0].action,
-        (quietNow || ownerQuiet() || pushBlockedByQuota)
+        (silent || ownerQuiet() || pushBlockedByQuota)
           ? '现在不宜打扰老爹，安心做自己的事即可，成果留待以后分享。'
           : '做出得意作品或有真心想聊的发现时，可用 send_owner_message（可附 imagePath 或 preferVoice）自然分享给老爹。',
       ].filter(Boolean).join('\n');
@@ -893,7 +930,7 @@ export function createAutonomousLoop({
         innerThoughts.addThought({ topic: previous?.title || '自主活动', thought: llmRes.text.slice(0, 420), motivation: 0.55, source: 'agent' });
       }
     } else {
-      llmRes = await chat({ system: promptPack.prompt, messages: [{ role: 'user', content: wakeUserMsg }] });
+      llmRes = await chat({ system: promptPack.prompt, messages: [{ role: 'user', content: [planHint, draftHint, wakeUserMsg].filter(Boolean).join('\n') }] });
     }
 
     if (stopped()) return;
@@ -1027,7 +1064,7 @@ export function createAutonomousLoop({
       const todayPushes = seenState.pushes.filter((p) => String(p.day || '') === todayKey);
       const lastPushMs = seenState.pushes.length ? Date.parse(seenState.pushes[seenState.pushes.length - 1].at || 0) : 0;
       const recentTextsForDedup = readOutbox()
-        .filter((x) => (!planning || x?.qqPushed || x?.biliDmPushed) && x?.text && !/^无[须需]打扰/.test(String(x.text).trim()))
+        .filter((x) => ((!planning && !draftHint) || x?.qqPushed || x?.biliDmPushed) && x?.text && !/^无[须需]打扰/.test(String(x.text).trim()))
         .slice(-6)
         .map((x) => x.text);
       const semanticDupHit = !forcePush && !newOwnerDmKeys.length
@@ -1039,9 +1076,8 @@ export function createAutonomousLoop({
       const ownerActiveNow = !forcePush && !newOwnerDmKeys.length && Number.isFinite(lastInboundMs) && (Date.now() - lastInboundMs) < 5 * 60_000;
       const seriousHoldUntilMs = livePersona?.seriousUntil ? Date.parse(livePersona.seriousUntil) : 0;
       const inSeriousHoldNow = !forcePush && !newOwnerDmKeys.length && Number.isFinite(seriousHoldUntilMs) && Date.now() < seriousHoldUntilMs;
-      const quietAtSend = isWithinQuietHours(shanghaiHour(sendTime),
-        deliveryCfg.autonomous?.quietHoursStart ?? 1, deliveryCfg.autonomous?.quietHoursEnd ?? 7);
-      if (planning && (quietNow || quietAtSend)) {
+      const quietAtSend = quietAt(+sendTime, deliveryCfg);
+      if (!forcePush && !newOwnerDmKeys.length && (silent || quietAtSend)) {
         pushSkipReason = '夜间静默';
       } else if (!forcePush && ownerQuiet()) {
         pushSkipReason = '老爹想静静，暂不主动打扰';
@@ -1053,7 +1089,7 @@ export function createAutonomousLoop({
         traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'filtered', summary: pushSkipReason });
       } else if (!forcePush && todayPushes.length >= maxDaily) {
         pushSkipReason = `今日主动私信已达上限(${maxDaily})`;
-      } else if (!forcePush && lastPushMs && (Date.now() - lastPushMs) < effectiveGapMs) {
+      } else if (!forcePush && lastPushMs && (+sendTime - lastPushMs) < effectiveGapMs) {
         pushSkipReason = effStreak >= 2 ? `未回复退避中（连发${effStreak}条未回，间隔已放宽至${Math.round(effectiveGapMs / 60000)}分钟）` : '距上次主动私信间隔过短';
       } else if (semanticDupHit) {
         pushSkipReason = '语义与近期已发分享过高重复（已拦截）';
@@ -1128,6 +1164,27 @@ export function createAutonomousLoop({
       }
     }
     if (stopped()) return;
+    if (qqPushed || biliDmPushed) {
+      // A later activity may independently send the exact text after an earlier transport failure.
+      const delivered = outboxDrafts.listDrafts().find(d => d.status === 'pending' && d.content === replyText)
+        || (draftHint && draftAppearsIn(replyText, proposed) ? proposed : null);
+      if (delivered) outboxDrafts.markSent(delivered.id);
+    }
+    const deferred = silent || pushBlockedByQuota || ownerQuiet() || /静默|保护窗|上限|间隔|退避/.test(pushSkipReason);
+    if (deferred && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
+      const idea = planning && !llmRes.stalled && !rows.some(r => !r.ok) && !budgetExhausted && !pending && !/^无[须需]打扰/.test(parsedWake.cleanedText)
+        ? normalizeHumanReply(stripBubbleMarkers(parsedWake.cleanedText)) : '';
+      const work = artifacts.length && taskCompleted ? '刚做完了' + (target?.title || path.basename(artifacts[0])) : '';
+      const content = !wantsSilence ? replyText : work || idea;
+      if (content && !/\[\[|^完成了$/.test(content)) {
+        outboxDrafts.saveDraft({
+          topic: target?.title || browseResult?.topic || biliVideos[0]?.title || content.split(/[，。！？\n]/)[0].slice(0, 28) || '灵感',
+          relatedProjectId: target?.id, content: content.slice(0, 600), sourceEvent: corrId,
+          reasonToShare: artifacts.length ? '刚做了新作品' : '自主活动中的新发现',
+          relevance: outbound || artifacts.length ? 0.85 : 0.6,
+        });
+      }
+    }
     if ((!planning && explicitSilence) || biliDmPushed || qqPushed) {
       for (const m of newOwnerDmMessages) {
         memoryLifecycle?.appendConversationTurn?.('direct', {
@@ -1453,5 +1510,5 @@ export function createAutonomousLoop({
     refreshSchedule();
     return { ok: true, taskId: task.id };
   }
-  return { controlProject, start, stop, refreshSchedule, scheduleWake, runWakeOnce, triggerWake: runWakeOnce, sendMorningBriefOnce, recordOwnerReply, status, inspectLocalState, innerThoughts };
+  return { outboxDrafts, decisions, controlProject, start, stop, refreshSchedule, scheduleWake, runWakeOnce, triggerWake: runWakeOnce, sendMorningBriefOnce, recordOwnerReply, status, inspectLocalState, innerThoughts };
 }

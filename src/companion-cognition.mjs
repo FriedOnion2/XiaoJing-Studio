@@ -100,7 +100,7 @@ export function gateChatMemory(recalled, blocks, context) {
   const guidance = affect.disturbLevel === 'quiet' ? '老爹想静静，简短回应后留空间，不追问。'
     : affect.disturbLevel === 'low' ? '可能在苦笑或隐忍，温和接住情绪，不庆祝、不追问。' : '';
   const text = [...new Set([guidance, ...Object.values(gated), ...decisions.map(d => d.text)].filter(Boolean))].join('\n\n');
-  return { text, usedIds, decisions, context: ctx, filterHistory: messages => messages.filter(m => !banned(String(m.content), ctx)) };
+  return { text, guidance, gated, usedIds, decisions, context: ctx, filterHistory: messages => messages.filter(m => !banned(String(m.content), ctx)) };
 }
 
 /** 兼容旧版纯文本召回及待办过滤。 */

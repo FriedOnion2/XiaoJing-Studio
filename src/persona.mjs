@@ -15,15 +15,6 @@ import { atomicWriteFile } from './config.mjs';
 import { resolveProactiveSearchLimits } from './proactive-search.mjs';
 import { HUMAN_STYLE_PROTOCOL } from './guards.mjs';
 
-function readTextSafe(filePath) {
-  try {
-    if (!filePath || !fs.existsSync(filePath)) return '';
-    return fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-  } catch {
-    return '';
-  }
-}
-
 export function sha256Short(text) {
   return crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex').slice(0, 12);
 }
@@ -227,6 +218,21 @@ export function resolveChannelBudget(cfg = {}, channel = 'direct') {
 }
 
 export function createPersonaEngine(configStore) {
+  const cache = new Map();
+  function readTextSafe(filePath) {
+    if (!filePath) return '';
+    try {
+      const { mtimeMs, size, ctimeMs } = fs.statSync(filePath);
+      const old = cache.get(filePath);
+      if (old && old.mtimeMs === mtimeMs && old.size === size && old.ctimeMs === ctimeMs) return old.text;
+      const text = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      cache.set(filePath, { mtimeMs, size, ctimeMs, text });
+      return text;
+    } catch {
+      cache.delete(filePath);
+      return '';
+    }
+  }
   function readCoreFiles() {
     const cfg = configStore.load();
     const p = cfg.paths || {};
@@ -456,6 +462,7 @@ export function createPersonaEngine(configStore) {
     }
     const backupPath = configStore.backupFile(target, 'identity');
     atomicWriteFile(target, text, { mode: 0o644 });
+    cache.delete(target);
     return {
       ok: true,
       path: target,

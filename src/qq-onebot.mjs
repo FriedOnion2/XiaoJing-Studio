@@ -1,3 +1,4 @@
+import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
 import { createGroupAmbientStore, localAmbientReply, shouldAmbientJoinGroup } from './group-ambient.mjs';
 import { resolveEffectiveAutonomy } from './config.mjs';
 import { createTurnTrace } from './trace.mjs';
@@ -118,7 +119,7 @@ export function createQqOneBotService({
   humanVerify = null,
   groupAmbient = createGroupAmbientStore(),
   stickerStore = null,
-  personaAutonomy = null,
+  personaAutonomy = null, outboxDrafts,
   ttsClient = null,
   systemAudio = null,
   getReminderService = null,
@@ -724,7 +725,10 @@ export function createQqOneBotService({
       const deskSnap = isOwnerPrivate ? (agentToolbox?.deskSummary?.({ maxChars: 180 }) || '') : '';
       const deskCtx = deskSnap ? `【我的书桌最新进度（你之前已经做出来的成果，别忘了）】${deskSnap}` : '';
       const initialOnlineMerged = {
-        text: [isOwnerPrivate && smartSearchHint(cfg.explore), deskCtx, voiceContext, versionCtx, ownerInGroupCtx, ambientCtx, memberCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online.text].filter(Boolean).join('\n\n'),
+        text: assembleContextBlocks(contextBlocks({
+          critical: { deskCtx, voiceContext, versionCtx, ownerInGroupCtx, reminderCtx, replyQuoteContext, imageContext, imageSourceContext, online: online.text },
+          high: { search: isOwnerPrivate && smartSearchHint(cfg.explore) },
+        })).text,
         info: online.info,
       };
 
@@ -768,7 +772,17 @@ export function createQqOneBotService({
       const relationshipBlock = relationship?.buildRelationshipPromptBlock({ ...gate.context, channel: 'qq_private', isOwnerPrivate });
       const taskContext = activeTask
         ? `后台任务正在进行（${activeTask.userText.slice(0, 80)}），已执行 ${activeTask.steps} 步，最近工具 ${activeTask.lastTool || '暂无'}${activeTask.lastTool ? activeTask.lastOk ? '成功' : '失败' : ''}。不要重复启动，按实际进展回答。` : '';
-      const combinedMemoryBlock = [gate.text, relationshipBlock, skillCtx.text, stickerHint, taskContext].filter(Boolean).join('\n\n');
+      const drafts = isOwnerPrivate && outboxDrafts?.conversationHint(plainText, gate.context);
+      const budget = assembleContextBlocks([
+        ...contextBlocks({
+          critical: { taskContext },
+          high: { drafts: drafts?.hint, relationshipBlock },
+          medium: { skill: skillCtx.text, memberCtx },
+          low: { ambientCtx, stickerHint },
+        }),
+        ...gatedMemoryBlocks(gate),
+      ], { maxChars: 8000 - initialOnlineMerged.text.length - (initialOnlineMerged.text ? 2 : 0) });
+      const combinedMemoryBlock = budget.text;
 
       // Configured MCP servers may expose writes. Keep the legacy directive owner-only too.
       const allowThisMcp = Boolean(isOwnerPrivate);
@@ -1025,6 +1039,7 @@ export function createQqOneBotService({
       } finally {
         // The next queue entry must see exactly the acknowledged prefix, even on HTTP failure.
         if (sent.length || sentImagesCount) {
+          if (sent.length && budget.keptIds.includes('drafts')) drafts.acknowledge(sent.join(''));
           if (!isGroup && qq.bubbleMode === 'adaptive') rhythmMemory.record(convKey, sent.length);
           const recordedReply = sent.join('\n') || `[发送了 ${sentImagesCount} 张图片]`;
           if (memoryLifecycle) {

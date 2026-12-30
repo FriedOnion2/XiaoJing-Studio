@@ -21,7 +21,7 @@ import { createMemoryEngine } from './memory.mjs';
 import { createBudgetLedger, createLlmEngine } from './llm.mjs';
 import { createQqOneBotService, probeTcpPort } from './qq-onebot.mjs';
 import { createAgentToolbox } from './agent-toolbox.mjs';
-import { createAutonomousLoop } from './autonomous.mjs';
+import { createAutonomousLoop, createWakeDrafts } from './autonomous.mjs';
 import { createTtsClient } from './tts.mjs';
 import { createWebExplorer, ensureDomesticNoProxy } from './web-explore.mjs';
 import { createBiliExplorer } from './bili-explore.mjs';
@@ -240,8 +240,9 @@ export function createXiaoJingApp({
     agentToolbox, llmEngine, personaEngine, memoryLifecycle, desk: xiaojingDesk, traceHub, configStore,
     qqService: { sendOwnerMessage: (...args) => qqService.sendOwnerMessage(...args) },
   });
+  const outboxDrafts = createWakeDrafts(configStore);
   const qqService = createQqOneBotService({
-    agentToolbox, backgroundWorker,
+    outboxDrafts, agentToolbox, backgroundWorker,
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
     groupAmbient, stickerStore, personaAutonomy, ttsClient, systemAudio, getReminderService: () => reminderService,
@@ -249,13 +250,13 @@ export function createXiaoJingApp({
     fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });
   reminderService = createReminderService({ dataDir, qqService, traceHub });
-  autonomousLoop = createAutonomousLoop({ taskLedger,
+  autonomousLoop = createAutonomousLoop({ taskLedger, outboxDrafts,
     agentToolbox,
     isOwnerBusy: () => backgroundWorker.listTasks().some((t) => t.status === 'running'),
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, personaAutonomy, traceHub,
   });
 
-  const directChatService = createDirectChatService({
+  const directChatService = createDirectChatService({ outboxDrafts,
     agentToolbox,
     watchTogether,
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
@@ -517,7 +518,7 @@ export function createXiaoJingApp({
     traceHub,
     personaEngine,
     memoryEngine,
-    memoryLifecycle, backgroundWorker, taskLedger,
+    memoryLifecycle, backgroundWorker, taskLedger, outboxDrafts,
     memoryVault,
     budgetLedger,
     llmEngine,
