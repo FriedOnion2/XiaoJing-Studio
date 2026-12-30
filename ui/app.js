@@ -264,7 +264,9 @@
     }
     audio.pause();
     audio.src = authUrl(url);
-    audio.play().catch(() => {}); // 自动播放被拒时可用原生控件重试
+    const playing = audio.play();
+    playing.catch(() => {});
+    return { audio, playing };
   }
 
   function speakInBrowser(text) {
@@ -290,30 +292,87 @@
     }
   }
 
-  const voice = window.__xjVoiceController = { active: null, listening: false, pending: [] };
+  const voice = window.__xjVoiceController = {
+    active: null, listening: false, state: 'idle', gen: 0, request: null, playback: null,
+    interrupt({ nextTranscript = '' } = {}) {
+      voice.gen++;
+      voice.state = 'interrupted';
+      voice.request?.abort();
+      voice.request = null;
+      voice.playback?.abort();
+      voice.playback = null;
+      state.chatSending = false;
+      $('btnSendChat').disabled = false;
+      try { $('chatAudioPlayer')?.pause(); } catch {}
+      try { window.speechSynthesis?.cancel(); } catch {}
+      if (!nextTranscript) $('chatHint').textContent = state.voiceCall ? '正在听…' : '已打断';
+      setStageSpeaking(false);
+      if (nextTranscript.trim()) void sendChatMessage(nextTranscript);
+    },
+    receive(phrase, final) {
+      if (!phrase.trim()) return;
+      if (final) voice.interrupt({ nextTranscript: phrase });
+      else {
+        if (state.chatSending || voice.playback || state.stageSpeaking) voice.interrupt();
+        voice.state = 'transcribing';
+      }
+    },
+  };
 
-  function flushVoice() {
-    if (state.chatSending || !voice.pending.length) return;
-    const input = $('chatInput');
-    const phrase = voice.pending.splice(0).join(' ');
-    if (!state.voiceCall || input.value.trim() || readingImages || state.pendingImages.length) {
-      input.value = [input.value, phrase].filter(Boolean).join(' ');
-      return;
+  async function speakReply(text, clientSide) {
+    const gen = voice.gen;
+    const playback = voice.playback = new AbortController();
+    const { signal } = playback;
+    const current = () => !signal.aborted && gen === voice.gen;
+    voice.state = 'speaking';
+    try {
+      const { playSentences } = await import('/speech.js');
+      await playSentences(text.replace(/```[\s\S]*?```/g, ''), async sentence => {
+        const result = clientSide ? null : await api('/api/tts/speak', {
+          method: 'POST', signal, body: { text: sentence, sentenceSpeech: true },
+        });
+        if (!current()) return;
+        await new Promise((resolve, reject) => {
+          let player;
+          function finish(error) {
+            if (player) player.onended = player.onerror = null;
+            signal.removeEventListener('abort', cancel);
+            if (error) reject(error);
+            else resolve();
+          }
+          const cancel = () => finish();
+          signal.addEventListener('abort', cancel, { once: true });
+          if (result?.audioUrl) {
+            const { audio, playing } = playVoice('chatAudioBox', 'chatAudioPlayer', result.audioUrl);
+            player = audio;
+            audio.onended = cancel;
+            audio.onerror = () => finish(new Error('音频播放失败'));
+            playing.catch(finish);
+          } else {
+            const u = new SpeechSynthesisUtterance(sentence);
+            u.lang = 'zh-CN';
+            u.rate = 1.03;
+            u.onstart = () => { if (current()) setStageSpeaking(true); };
+            u.onend = cancel;
+            u.onerror = () => finish(new Error('朗读中断'));
+            window.speechSynthesis.speak(u);
+          }
+        });
+      }, current);
+    } catch (error) {
+      if (current()) showToast(error.message, true);
+    } finally {
+      if (current()) {
+        voice.playback = null;
+        voice.state = state.voiceCall ? 'listening' : 'idle';
+        setStageSpeaking(false);
+      }
     }
-    input.value = phrase;
-    void sendChatMessage();
   }
 
   function scheduleVoiceListen() {
-    if (!state.voiceCall || state.chatSending || !state.recognition) return;
-    const player = $('chatAudioPlayer');
-    if (player && !player.paused && !player.ended) {
-      if (!player.dataset.voiceResumeBound) {
-        player.dataset.voiceResumeBound = '1';
-        player.addEventListener('ended', () => { delete player.dataset.voiceResumeBound; scheduleVoiceListen(); }, { once: true });
-      }
-      return;
-    }
+    if (!state.voiceCall || !state.recognition) return;
+    if (!voice.request && !voice.playback) voice.state = 'listening';
     if (voice.listening) return;
     try { state.recognition.start(); voice.listening = true; } catch (error) {
       if (error.name !== 'InvalidStateError') { toggleVoiceCall(); showToast(error.message, true); }
@@ -329,8 +388,8 @@
         try { rec.abort(); } catch { voice.active = null; voice.listening = false; }
       } else voice.active = null;
       state.recognition = null;
-      $('chatAudioPlayer')?.pause();
-      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      voice.interrupt();
+      voice.state = 'idle';
       button?.classList.remove('on'); button?.setAttribute('aria-pressed', 'false');
       return;
     }
@@ -345,17 +404,11 @@
         let phrase = '';
         for (let i = event.resultIndex || 0; i < event.results.length; i++) {
           if (!event.results[i].isFinal && event.results[i][0]?.transcript?.trim()) {
-            $('chatAudioPlayer')?.pause();
-            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+            voice.receive(event.results[i][0].transcript, false);
           }
           if (event.results[i].isFinal) phrase += event.results[i][0]?.transcript || '';
         }
-        phrase = phrase.trim();
-        if (!phrase) return;
-        $('chatAudioPlayer')?.pause();
-        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-        voice.pending.push(phrase);
-        flushVoice();
+        if (phrase.trim()) voice.receive(phrase.trim(), true);
       };
       rec.onerror = (event) => { if (state.voiceCall && event.error !== 'no-speech' && event.error !== 'aborted') showToast(`语音识别暂不可用：${event.error}`, true); };
       rec.onend = () => {
@@ -560,18 +613,24 @@
     }
   }
 
-  async function sendChatMessage() {
+  async function sendChatMessage(transcript = '') {
     if (state.chatSending) return;
-    if (readingImages) { showToast('图片正在读取，请稍候', true); return; }
+    if (!transcript && readingImages) { showToast('图片正在读取，请稍候', true); return; }
     const input = $('chatInput');
-    const text = input.value.trim();
-    const images = state.pendingImages.slice(0, 3);
+    const text = transcript || input.value.trim();
+    const images = transcript ? [] : state.pendingImages.slice(0, 3);
     if (!text && !images.length) return;
 
+    if (voice.playback) voice.interrupt();
+    const request = voice.request = new AbortController();
+    const { signal } = request;
+    voice.state = 'thinking';
     state.chatSending = true;
-    input.value = '';
-    state.pendingImages = [];
-    renderPendingImages();
+    if (!transcript) {
+      input.value = '';
+      state.pendingImages = [];
+      renderPendingImages();
+    }
     $('btnSendChat').disabled = true;
     $('chatHint').textContent = images.length ? '视觉模型正在看图，随后由小鲸回复…' : '小鲸正在思考并流式回复…';
 
@@ -583,7 +642,8 @@
     const includeScreen = Boolean($('chkChatScreen')?.checked);
     if ($('chkChatScreen')) $('chkChatScreen').checked = false;
     try {
-      const res = await fetch('/api/chat/send', {
+      const res = await fetch('/api/chat/stream', {
+        signal,
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-xj-token': TOKEN },
         body: JSON.stringify({
@@ -593,6 +653,8 @@
           deepThinking: Boolean($('chkChatDeepThink')?.checked),
           remember: $('chkChatRemember').checked,
           withWebSearch: Boolean($('chkChatWebSearch')?.checked),
+          voiceInput: Boolean(transcript),
+          sentenceSpeech: true,
           withVoice: state.voiceCall || $('chkChatVoice').checked,
           includeScreen,
         }),
@@ -609,6 +671,7 @@
 
       while (true) {
         const { done, value } = await reader.read();
+        signal.throwIfAborted();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split('\n');
@@ -651,7 +714,9 @@
               if (payload.reasoning) {
                 $('inspectorMeta').textContent += `\n\n【思考摘要】\n${String(payload.reasoning).slice(0, 800)}`;
               }
-              if (payload.audio?.audioUrl) {
+              if (payload.audio?.sentences) {
+                void speakReply(finalText, payload.audio.clientSide);
+              } else if (payload.audio?.audioUrl) {
                 playVoice('chatAudioBox', 'chatAudioPlayer', payload.audio.audioUrl);
               } else if (payload.audio?.clientSide || ($('chkChatVoice')?.checked && state.overview?.config?.tts?.mode === 'browser')) {
                 if (speakInBrowser(payload.audio?.text || payload.text || fullText)) {
@@ -671,7 +736,8 @@
       }
       $('chatHint').textContent = '就绪 · 本地回环加密通道';
     } catch (err) {
-      if (!input.value.trim() && text) input.value = text;
+      if (signal.aborted) return;
+      if (text) input.value = [input.value, text].filter(Boolean).join(' ');
       if (!state.pendingImages.length && images.length) {
         state.pendingImages = images;
         renderPendingImages();
@@ -681,10 +747,15 @@
       $('chatHint').textContent = '本轮失败（已保留草稿，详细诊断已记入链路账本）';
       showToast(err.message, true);
     } finally {
+      if (voice.request !== request) {
+        if (assistantBubble.bodyEl.textContent === '…') assistantBubble.div.remove();
+        return;
+      }
+      voice.request = null;
+      if (!voice.playback) voice.state = state.voiceCall ? 'listening' : 'idle';
       state.chatSending = false;
       $('btnSendChat').disabled = false;
       input.focus();
-      flushVoice();
       if (state.voiceCall && !state.chatSending) scheduleVoiceListen();
     }
   }

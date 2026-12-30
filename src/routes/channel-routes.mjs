@@ -1,7 +1,7 @@
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createChannelRoutes({
-  configStore, ttsClient, qqService, autonomousLoop, biliExplorer = null,
+  configStore, ttsClient, personaAutonomy, qqService, autonomousLoop, biliExplorer = null,
 }) {
   return [
     ['POST /api/qq/start', async (req, res) => {
@@ -39,7 +39,10 @@ export function createChannelRoutes({
     }],
     ['POST /api/tts/speak', async (req, res) => {
       const body = await readJsonBody(req);
-      const result = await ttsClient.synthesize(body.text || '');
+      const controller = new AbortController();
+      res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+      const prosody = body.sentenceSpeech ? personaAutonomy?.getProsody?.() : {};
+      const result = await ttsClient.synthesize(body.text || '', { ...prosody, signal: controller.signal });
       sendJson(res, 200, result);
     }],
     ['GET /api/bili/account', async (_req, res) => {

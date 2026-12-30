@@ -87,7 +87,7 @@ const MIME_TYPES = {
   '.webm': 'video/webm',
 };
 const STATIC_UI_FILES = new Set([
-  '/', '/index.html', '/overlay.html', '/styles.css', '/app.js', '/common.js', '/capabilities.js', '/evolution.js', '/verify.js', '/companion.js',
+  '/', '/index.html', '/overlay.html', '/styles.css', '/app.js', '/speech.js', '/common.js', '/capabilities.js', '/evolution.js', '/verify.js', '/companion.js',
   '/xiaojing.png', '/xiaojing.ico', '/favicon.ico',
 ]);
 
@@ -238,7 +238,12 @@ export function createXiaoJingApp({
   let autonomousLoop = null;
   const personaAutonomy = createPersonaAutonomy({ dataDir, memoryEngine, traceHub });
   const agentWatcher = createAgentWatcher({ ...(spawnImpl ? { spawnImpl } : {}), traceHub });
-  const duplexVoice = createDuplexVoiceManager({ memoryEngine, personaAutonomy, traceHub });
+  const voiceRequests = new Set();
+  const duplexVoice = createDuplexVoiceManager({
+    memoryEngine, personaAutonomy, traceHub, timeline: watchTogether.timeline,
+    abortGeneration: () => { for (const req of voiceRequests) req.abort(); },
+    abortVision: watchTogether.abortVision,
+  });
   const creativeReview = createCreativeReview({ dataDir, desk: xiaojingDesk,
     onVerified: () => observe(() => cognitiveWorld.syncFromEvidence({ creativeReview })) });
   const creativeStudio = createCreativeStudio({ heavyScheduler: createHeavyScheduler(), desk: xiaojingDesk, fetchImpl, traceHub });
@@ -329,10 +334,10 @@ export function createXiaoJingApp({
       configStore, traceHub, memoryEngine, llmEngine, visionEngine, mcpClient,
     }),
     ...createChatRoutes({
-      directChatService,
+      directChatService, voiceRequests,
     }),
     ...createChannelRoutes({
-      configStore, ttsClient, qqService, autonomousLoop, biliExplorer,
+      configStore, ttsClient, personaAutonomy, qqService, autonomousLoop, biliExplorer,
     }),
     ...createExploreRoutes({
       webExplorer, biliExplorer, exploreCache, authorityExplorer, humanVerify, egoExplorer,

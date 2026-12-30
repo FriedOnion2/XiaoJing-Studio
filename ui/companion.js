@@ -378,7 +378,10 @@
     if (!SR) { toast('当前浏览器不支持语音识别', true); return; }
     if (single) { try { single.stop(); } catch {} return; }
     if (voice.active) { toast('请先结束连续通话'); return; }
-    stopSpeakingNow();
+    let submitted = false;
+    let interrupting = voice.state === 'speaking' || voice.state === 'thinking';
+    if (interrupting) voice.interrupt();
+    else stopSpeakingNow();
     const recognition = new SR();
     voice.active = single = recognition;
     recognition.lang = 'zh-CN';
@@ -387,11 +390,17 @@
     const btn = $('btnVoiceInput');
     recognition.onstart = () => { if (btn) btn.textContent = '⏹️ 停止录音'; };
     recognition.onresult = (ev) => {
-      if (voice.active !== recognition) return;
+      if (voice.active !== recognition || submitted) return;
       let text = '';
       for (let i = 0; i < ev.results.length; i += 1) text += ev.results[i][0]?.transcript || '';
-      const input = $('chatInput');
-      if (input && text.trim()) input.value = text.trim();
+      interrupting ||= voice.state === 'speaking' || voice.state === 'thinking';
+      if (interrupting) {
+        submitted = Boolean(text.trim() && ev.results[ev.results.length - 1]?.isFinal);
+        voice.receive(text.trim(), submitted);
+      } else {
+        const input = $('chatInput');
+        if (input && text.trim()) input.value = text.trim();
+      }
     };
     recognition.onerror = (ev) => { toast(`语音识别中止：${ev.error || '未知'}`, true); };
     recognition.onend = () => { if (voice.active !== recognition) return; voice.active = single = null; if (btn) btn.textContent = '🎤 语音'; };

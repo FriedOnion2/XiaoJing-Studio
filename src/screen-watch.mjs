@@ -40,7 +40,7 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
       '[void]$sb.Clear(); [void][Win32.XjFg]::GetWindowText($h, $sb, 2048);',
       '$blocked = $h -ne [Win32.XjFg]::GetForegroundWindow() -or $title -ne $sb.ToString();',
   ].join(' ');
-  const fingerprint = [
+  const fingerprintScript = [
       '$small = New-Object System.Drawing.Bitmap($bmp, 12, 8);',
       '$fp = New-Object System.Collections.Generic.List[int];',
       'for ($y=0; $y -lt 8; $y++) { for ($x=0; $x -lt 12; $x++) { $c = $small.GetPixel($x, $y); $fp.Add([int](0.299*$c.R + 0.587*$c.G + 0.114*$c.B)); } }',
@@ -53,7 +53,7 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
   function observeFrames(onFrame, signal) {
     if (process.platform !== 'win32' || signal.aborted) return;
     const script = [init, 'while (Get-Process -Id ' + process.pid + ' -ErrorAction SilentlyContinue) {',
-      capture, fingerprint, 'Start-Sleep -Milliseconds 600; }'].join(' ');
+      capture, fingerprintScript, 'Start-Sleep -Milliseconds 600; }'].join(' ');
     const child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
       { windowsHide: true, signal, stdio: ['ignore', 'pipe', 'ignore'] });
     let pending = '';
@@ -72,15 +72,17 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
     child.on('close', () => { if (!signal.aborted) onFrame({ blocked: true }); });
   }
 
-  async function captureFrameWithMeta({ signal } = {}) {
+  async function captureFrameWithMeta({ signal, memoryOnly = true, fingerprintOnly = false } = {}) {
     if (process.platform !== 'win32') {
       throw new Error('当前桌面截屏仅支持 Windows 本机环境');
     }
     const outPath = path.join(privateDir, `screen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
     const psScript = [
       init, capture,
-      `if (!$blocked) { $bmp.Save('${outPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png); }`,
-      fingerprint,
+      fingerprintOnly ? '' : memoryOnly
+        ? 'if (!$blocked) { $ms = New-Object System.IO.MemoryStream; $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output ("__XJ_PNG__" + [Convert]::ToBase64String($ms.ToArray())); $ms.Dispose(); }'
+        : `if (!$blocked) { $bmp.Save('${outPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png); }`,
+      fingerprintScript,
     ].join(' ');
 
     const rawOut = await new Promise((resolve, reject) => {
@@ -117,11 +119,17 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
       try { fs.rmSync(outPath, { force: true }); } catch {}
       return { filePath: '', windowTitle, fingerprint: [], blocked: true, reason: 'privacy_window' };
     }
+    if (fingerprintOnly) return { windowTitle, fingerprint, blocked: false };
+    if (memoryOnly) {
+      const png = rawOut.match(/__XJ_PNG__([A-Za-z0-9+/=]+)/)?.[1];
+      if (!png) throw new Error('截屏数据为空');
+      return { dataUrl: 'data:image/png;base64,' + png, windowTitle, fingerprint, blocked: false };
+    }
     return { filePath: outPath, windowTitle, fingerprint, blocked: false };
   }
 
   async function captureScreenPng() {
-    const res = await captureFrameWithMeta();
+    const res = await captureFrameWithMeta({ memoryOnly: false });
     if (res.blocked) throw new Error(`隐私保护已跳过敏感窗口（${res.windowTitle.slice(0, 32)}）`);
     return res.filePath;
   }
@@ -164,25 +172,22 @@ export function createScreenWatcher({ dataDir, visionEngine = null, spawnImpl = 
     } catch { return null; }
   }
 
-  async function describeCurrentScreen({ prompt = '', correlationId = '' } = {}) {
+  async function describeCurrentScreen({ signal, prompt = '', correlationId = '' } = {}) {
     if (!visionEngine?.describeImages) {
       return { ok: false, error: '当前未启用视觉识图引擎' };
     }
-    const filePath = await captureScreenPng();
-    try {
-      const vis = await visionEngine.describeImages({
-        localFiles: [filePath],
-        prompt: prompt || '老爹刚主动让你看一眼他现在的电脑屏幕。请简洁客观概括屏幕上正在打开的主要窗口、代码/报错/视频/游戏或文字重点（240字内，纯文本），方便你像坐在旁边一样自然陪聊。',
-        channel: 'direct',
-        correlationId,
-      });
-      if (!vis?.ok || !vis.description) {
-        return { ok: false, error: vis?.error || vis?.reason || '识图未返回内容' };
-      }
-      return { ok: true, model: vis.model || '', description: vis.description };
-    } finally {
-      try { fs.rmSync(filePath, { force: true }); } catch {}
+    const frame = await captureFrameWithMeta({ signal });
+    if (frame.blocked) return { ok: false, error: '隐私保护已跳过敏感窗口' };
+    const vis = await visionEngine.describeImages({
+      signal, memoryOnly: true, dataUrls: [frame.dataUrl],
+      prompt: prompt || '老爹刚主动让你看一眼他现在的电脑屏幕。请简洁客观概括屏幕上正在打开的主要窗口、代码/报错/视频/游戏或文字重点（240字内，纯文本），方便你像坐在旁边一样自然陪聊。',
+      channel: 'direct',
+      correlationId,
+    });
+    if (!vis?.ok || !vis.description) {
+      return { ok: false, error: vis?.error || vis?.reason || '识图未返回内容' };
     }
+    return { ok: true, model: vis.model || '', description: vis.description };
   }
 
   async function listVisibleWindows() {

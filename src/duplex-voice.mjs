@@ -6,6 +6,8 @@
  *    - 事实左脑：提取通话关键事实并附 VENOM 证据锚点写回记忆，精确区分识别/持久化状态；
  *    - 情绪右脑：持续追踪情绪曲线，累计计数器与最近环形缓冲分离，防止长通话内存膨胀。
  */
+import { playSentences } from '../ui/speech.js';
+export { splitSpeechSentences } from '../ui/speech.js';
 import crypto from 'node:crypto';
 import { analyzeUserAffect } from './emotion-core.mjs';
 import { buildEvidenceAnchor } from './memory-v2.mjs';
@@ -22,10 +24,46 @@ export function createDuplexVoiceManager({
   memoryEngine = null,
   personaAutonomy = null,
   traceHub = null,
+  abortGeneration, abortVision, stopTTS, timeline,
 } = {}) {
   let active = null;
+  let generation = 0;
+  const phases = new Set(['idle', 'listening', 'transcribing', 'thinking', 'speaking', 'interrupted', 'recovering']);
+  function transition(state, gen = active?.gen) {
+    if (!active || gen !== active.gen || !phases.has(state)) return false;
+    active.state = state;
+    return true;
+  }
+
+  function cancel(reason) {
+    for (const hook of [abortGeneration, abortVision, stopTTS]) {
+      try { Promise.resolve(hook?.(reason)).catch(() => {}); } catch {}
+    }
+  }
+
+  function takeNextTranscript() {
+    if (!active?.pending.length) return '';
+    transition('transcribing');
+    return active.pending.shift();
+  }
+
+  async function speak(text, play, { gen = active?.gen, ...options } = {}) {
+    if (active?.state === 'speaking' || !transition('speaking', gen)) return false;
+    const session = active;
+    const current = () => active === session && active.gen === gen && active.state === 'speaking';
+    try {
+      const done = await playSentences(text, s => play(s, gen), current, options);
+      if (done) transition('listening');
+      return done;
+    } catch (error) {
+      if (!current()) return false;
+      transition('recovering');
+      throw error;
+    }
+  }
 
   function startSession({ mode = 'duplex', voice = '' } = {}) {
+    if (active) endSession();
     const nowIso = new Date().toISOString();
     active = {
       id: `vcall-${crypto.randomBytes(4).toString('hex')}`,
@@ -34,7 +72,7 @@ export function createDuplexVoiceManager({
       startedAt: nowIso,
       updatedAt: nowIso,
       speakingEpoch: 1,
-      isAssistantSpeaking: false,
+      state: 'listening', gen: ++generation, pending: [],
       totalTurns: 0,
       totalFactsPersisted: 0,
       turns: [],
@@ -46,15 +84,18 @@ export function createDuplexVoiceManager({
     return getStatus();
   }
 
-  function bargeIn({ sessionId = '', reason = 'user_speech_detected' } = {}) {
+  function interrupt({ nextTranscript = '', sessionId = '', reason = 'user_speech_detected' } = {}) {
     if (!active) return { ok: false, error: '当前没有活跃的全双工通话' };
     if (sessionId && sessionId !== active.id) return { ok: false, stale: true, error: '会话 ID 已过期' };
     active.speakingEpoch += 1;
-    active.isAssistantSpeaking = false;
+    active.gen = ++generation;
+    transition('interrupted');
+    if (typeof nextTranscript === 'string' && nextTranscript.trim()) active.pending.push(nextTranscript);
+    cancel(reason);
     active.bargeInCount += 1;
     active.updatedAt = new Date().toISOString();
     traceHub?.record?.({ channel: 'voice', stage: 'info', summary: `语音打断（barge-in #${active.bargeInCount} · epoch=${active.speakingEpoch} · ${reason}）` });
-    return { ok: true, sessionId: active.id, speakingEpoch: active.speakingEpoch, bargeInCount: active.bargeInCount };
+    return { ok: true, gen: active.gen, sessionId: active.id, speakingEpoch: active.speakingEpoch, bargeInCount: active.bargeInCount };
   }
 
   function pickBackchannel(partialText = '') {
@@ -85,6 +126,8 @@ export function createDuplexVoiceManager({
     if (!u && !a) return { ok: false, skipped: true, reason: 'empty_turn' };
     const nowIso = new Date().toISOString();
     active.updatedAt = nowIso;
+    timeline?.record('voice', u);
+    timeline?.record('assistant', a);
     active.totalTurns += 1;
     active.turns.push({ at: nowIso, user: u.slice(0, 300), assistant: a.slice(0, 300), epoch: reqEpoch || active.speakingEpoch });
     if (active.turns.length > 60) active.turns = active.turns.slice(-60);
@@ -153,6 +196,7 @@ export function createDuplexVoiceManager({
     if (!active) return { ok: true, ended: false };
     const ended = active;
     active = null;
+    cancel('session_end');
     const summary = {
       sessionId: ended.id,
       turnsCount: ended.totalTurns,
@@ -169,9 +213,9 @@ export function createDuplexVoiceManager({
   }
 
   function getStatus() {
-    if (!active) return { active: false };
+    if (!active) return { active: false, state: 'idle', gen: 0 };
     return {
-      active: true,
+      active: true, state: active.state, gen: active.gen,
       id: active.id,
       mode: active.mode,
       startedAt: active.startedAt,
@@ -183,5 +227,5 @@ export function createDuplexVoiceManager({
     };
   }
 
-  return { startSession, bargeIn, pickBackchannel, ingestTurnAsync, endSession, getStatus };
+  return { startSession, interrupt, bargeIn: interrupt, transition, speak, takeNextTranscript, pickBackchannel, ingestTurnAsync, endSession, getStatus };
 }

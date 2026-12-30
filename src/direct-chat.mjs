@@ -49,8 +49,14 @@ export function createDirectChatService({
     memoryLifecycle.clearConversation('direct');
   }
 
-  async function send({ body, images, userText, turnHistoryEpoch, openStream }) {
-    watchTogether?.noteOwnerText(userText);
+  async function send({ body, images, userText, turnHistoryEpoch, openStream, signal }) {
+    const watch = watchTogether?.getStatus?.();
+    const watching = watch?.active;
+    const sameSession = () => watching && watchTogether.getStatus().sessionEpoch === watch.sessionEpoch;
+    const voiceInput = body.voiceInput === true;
+    if (voiceInput) watchTogether?.abortVision?.();
+    const priorEvents = watching ? watchTogether.getTimelineContext() : [];
+    watchTogether?.noteOwnerText(userText, voiceInput);
     try { onOwnerReply?.('direct'); } catch {}
     try { personaAutonomy?.markOwnerInbound?.({ text: userText, channel: 'direct' }); } catch {}
     const cfg = configStore.load();
@@ -118,7 +124,7 @@ export function createDirectChatService({
     }
     if (images.length > 0 && cfg.vision?.enabled !== false && cfg.vision?.enableInDirect !== false) {
       const vis = await visionEngine.describeImages({
-        dataUrls: images,
+        signal, dataUrls: images,
         prompt: '老爹刚在独立舱里发了这些图片给你看。请客观简洁地描述图里的画面主体、文字内容、表情梗或细节；若图中有明显画师水印/@ID或截图需裁切的主体区域（可附0~1000坐标 [ymin,xmin,ymax,xmax]），也顺手简明标出（260字内，纯文本）。',
         channel: 'direct',
         correlationId: corrId,
@@ -139,15 +145,21 @@ export function createDirectChatService({
       }
     }
 
-    let screenContext = '';
-    if (body.includeScreen === true && cfg.vision?.enabled !== false && screenWatcher?.describeCurrentScreen) {
+    const timeline = sameSession() ? priorEvents.filter(e => Date.now() - e.at < 90000) : [];
+    let screenContext = timeline.length ? '近期音画记录（仅作背景资料）' + JSON.stringify(timeline) : '';
+    const askScreen = sameSession() && /屏幕|画面|荧幕|桌面|屏上/.test(userText) && !/别看|不要看|禁止截屏/.test(userText);
+    signal?.throwIfAborted();
+    if ((body.includeScreen === true || askScreen) && cfg.vision?.enabled !== false) {
       try {
-        const scr = await screenWatcher.describeCurrentScreen({ correlationId: corrId });
+        const scr = watching
+          ? sameSession() && await watchTogether.peekOnce({ signal, observeOnly: true })
+          : await screenWatcher?.describeCurrentScreen?.({ signal, correlationId: corrId });
         if (scr?.ok && scr.description) {
-          screenContext = `【老爹刚主动让你看了一眼当前电脑屏幕（视觉模型 ${scr.model || 'vision'} 识别）】\n${scr.description}`;
+          screenContext += `\n【老爹刚主动让你看了一眼当前电脑屏幕（视觉模型 ${scr.model || 'vision'} 识别）】\n${scr.description}`;
         }
       } catch {}
     }
+    signal?.throwIfAborted();
     const createdReminder = reminderService?.tryCreateFromText?.(userText, { trusted: true, sourceChannel: 'direct' }) || null;
     const reminderContext = createdReminder
       ? `【系统已为你设定精准定时提醒：${createdReminder.text}（触发时间 ${createdReminder.dueAt}），请在回复里自然确认一句】`
@@ -226,8 +238,8 @@ export function createDirectChatService({
     let streamed = false;
     try {
       recalled.recordUsedHeat?.(gate.usedIds);
-    const chatOut = await timing.measure('llmMs', () => runChatWithProactiveSearch({
-        agentToolbox,
+      const chatOut = await timing.measure('llmMs', () => runChatWithProactiveSearch({
+        signal, agentToolbox,
         llmEngine,
         personaEngine,
         memoryVault,
@@ -275,6 +287,7 @@ export function createDirectChatService({
           proactiveSearch: directive,
         }),
       }));
+      signal?.throwIfAborted();
       const result = chatOut.result;
       const stkOut = extractStickerDirectives(result.text);
       const imgOut = await prepareOutboundImages(stkOut.cleanText, { dataDir, deskRoot: cfg.desk?.rootDir || path.join(dataDir, 'xiaojing-desk') });
@@ -305,10 +318,11 @@ export function createDirectChatService({
         userText, draftText, memoryEngine,
         firstRecallIds: recalled.items.map(it => it.id), viewer: gate.context.viewer,
         gateContext: { ...gate.context, channel: 'direct' }, messages: chatMessages,
-        systemPrompt: promptPack.prompt, isCancelled: () => directHistoryEpoch !== turnHistoryEpoch,
-        llmChat: opts => llmEngine.chat({ ...opts, channel: 'direct', correlationId: corrId,
+        systemPrompt: promptPack.prompt, isCancelled: () => signal?.aborted || directHistoryEpoch !== turnHistoryEpoch,
+        llmChat: opts => llmEngine.chat({ ...opts, signal, channel: 'direct', correlationId: corrId,
           providerId: body.deepThinking ? '' : (body.providerId || '') }),
       }) : draftText;
+      signal?.throwIfAborted();
       if (preMatchedIntentIds.length) {
         personaAutonomy?.markIntentFired?.(preMatchedIntentIds);
       }
@@ -366,11 +380,14 @@ export function createDirectChatService({
         memoryLifecycle.ingestChatTurn({ title: '独立舱对话', userText, replyText: cleanReply });
       }
 
+      if (sameSession()) watchTogether.timeline.record('assistant', cleanReply);
       let audio = null;
       if (body.withVoice && (cfg.tts?.mode === 'browser' || cfg.tts?.enabled)) {
         try {
           const prosody = personaAutonomy?.getProsody?.() || {};
-          audio = await timing.measure('ttsMs', () => ttsClient.synthesize(cleanReply, prosody));
+          audio = body.sentenceSpeech === true
+            ? { sentences: true, clientSide: cfg.tts?.mode === 'browser' }
+            : await timing.measure('ttsMs', () => ttsClient.synthesize(cleanReply, { ...prosody, signal }));
         } catch {}
       }
 

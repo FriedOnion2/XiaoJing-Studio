@@ -6,6 +6,7 @@
  *   - 若主识图通道波动或限流，自动无缝降级到 `claude-sonnet-5-5-low` 兜底；
  *   - 绝不触碰工作区源码：每轮图片独立暂存到系统临时沙盒目录，读完立即彻底销毁。
  */
+import { readScreenText } from './screen-ocr.mjs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -173,7 +174,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     const buf = Buffer.from(cleanB64, 'base64');
     if (!buf.length || buf.length > MAX_IMAGE_BYTES) return null;
     const name = `upload-${idx}${EXT_BY_MIME[mime] || '.png'}`;
-    fs.writeFileSync(path.join(destDir, name), buf);
+    if (destDir) fs.writeFileSync(path.join(destDir, name), buf);
     return { name, mime, base64: cleanB64 };
   }
 
@@ -238,6 +239,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
     }
     const { provider, apiKey, mode } = target;
     if (mode === 'agy-cli' || provider?.transport === 'agy-cli') {
+      if (!stageDir) return '';
       if (Date.now() < (agyAuthState.blockedUntil || 0)) {
         const err = new Error('agy CLI 登录凭据已过期（识图冷却熔断中，防连续弹窗）');
         err.code = 'AGY_AUTH_REQUIRED';
@@ -273,7 +275,7 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
 
   async function describeImages({
     urls = [],
-    dataUrls = [],
+    dataUrls = [], memoryOnly = false,
     localFiles = [],
     headers = {},
     prompt = '请客观简洁地描述这些图片里的核心画面、文字内容、人物/角色、表情梗或关键信息（纯文本，不要用 Markdown 符号，控制在 220 字内）。',
@@ -298,7 +300,8 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
       }
     }
 
-    const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), `xj-vis-${crypto.randomBytes(2).toString('hex')}-`));
+    if (memoryOnly && (localFiles?.length || urls?.length)) throw new Error('内存模式仅接受内联图片');
+    const stageDir = memoryOnly ? null : fs.mkdtempSync(path.join(os.tmpdir(), `xj-vis-${crypto.randomBytes(2).toString('hex')}-`));
     try {
       const staged = [];
       let idx = 1;
@@ -350,6 +353,14 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
         }
       }
 
+      if (!description && memoryOnly && process.platform === 'win32' && !lastErr?.budgetBlocked &&
+          targets.some(t => t.mode === 'agy-cli' || t.provider?.transport === 'agy-cli')) {
+        signal?.throwIfAborted();
+        usedModel = 'Windows OCR';
+        const text = await readScreenText(staged.at(-1).base64, signal);
+        if (text) description = '仅识别到屏幕文字，无法判断图像内容：' + text;
+        else lastErr = new Error('未识别到屏幕文字，图像分析需要支持内联图片的视觉接口');
+      }
       if (!description) {
         traceHub?.record({ correlationId, channel, stage: 'info', level: 'warn', summary: `视觉读图降级：${String(lastErr?.message || '空结果').slice(0, 120)}` });
         return { ok: false, count: staged.length, description: '', error: String(lastErr?.message || ''), reason: lastErr?.message === 'agy_not_found' ? 'agy_not_found' : '' };
@@ -368,7 +379,9 @@ export function createVisionEngine({ configStore, traceHub = null, budgetLedger 
       });
       return { ok: true, model: usedModel, count: staged.length, description: cleanDesc };
     } finally {
-      try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+      if (stageDir) {
+        try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+      }
     }
   }
 

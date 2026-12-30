@@ -28,6 +28,7 @@ import { registerV220Tests } from './suites/v220-cognition-delivery.mjs';
 
 import { registerV240Tests } from './suites/v240-creative-life-loop.mjs';
 
+import { registerV300Tests } from './suites/v300-multimodal-duplex.mjs';
 import { registerV260Tests } from './suites/v260-memory-perf-evo-lab.mjs';
 
 const results = [];
@@ -61,6 +62,7 @@ try {
   await registerV220Tests(test);
   await registerV240Tests(test);
   await registerV260Tests(test);
+  await registerV300Tests(test);
 } finally {
   cleanupTempDirs();
 }
