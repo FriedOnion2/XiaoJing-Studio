@@ -326,6 +326,7 @@ export function createDefaultConfig(dataDir, { hasAgy = resolveAgyBinary().found
       groupAmbientMaxPerHour: 3,
       groupAmbientMinGapMinutes: 8,
       splitLongReplies: true,
+      bubbleMode: 'legacy',
       maxSingleMessageChars: 450,
       protectedIds: [],
       protectedNames: [],

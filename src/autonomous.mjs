@@ -12,6 +12,7 @@ import { appendLifeJournal } from './life-journal.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
+import { stripBubbleMarkers } from './conversation-turn.mjs';
 import { computeReplySimilarity, normalizeHumanReply } from './guards.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseNextWakeDirective } from './persona-autonomy.mjs';
 import { chooseExpressionMedium, shanghaiHour } from './expression-medium.mjs';
@@ -862,7 +863,7 @@ export function createAutonomousLoop({
     if (parsedWake.nextWake && running) {
       scheduleNextWake({ requestedMinutes: parsedWake.nextWake.minutes, requestedReason: parsedWake.nextWake.reason });
     }
-    let replyText = normalizeHumanReply(outbound?.text || parsedWake.cleanedText || '');
+    let replyText = normalizeHumanReply(stripBubbleMarkers(outbound?.text || parsedWake.cleanedText));
     let templateDriftBlocked = '';
     if (isProactiveBiliShare && replyText && !/^无[须需]打扰/.test(replyText)) {
       const drift = detectBiliTemplateDrift(replyText, { recentTexts: recentBiliTexts, modeId: shareMode.id });
@@ -885,7 +886,7 @@ export function createAutonomousLoop({
             stream: false,
             correlationId: corrId,
           });
-          const rewritten = normalizeHumanReply(rw?.text || '');
+          const rewritten = normalizeHumanReply(stripBubbleMarkers(rw?.text));
           if (rewritten) {
             const drift2 = detectBiliTemplateDrift(rewritten, { recentTexts: recentBiliTexts, modeId: shareMode.id });
             if (!drift2.severe || drift2.score < drift.score) {
@@ -1154,7 +1155,7 @@ export function createAutonomousLoop({
           stream: false,
           correlationId: corrId,
         });
-        briefText = normalizeHumanReply(res?.text || '');
+        briefText = normalizeHumanReply(stripBubbleMarkers(res?.text));
       } catch {}
     }
     if (!briefText) {

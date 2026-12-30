@@ -1,3 +1,5 @@
+import { detectPostRecallTrigger, runPostDraftRecall } from './post-recall.mjs';
+import { stripBubbleMarkers } from './conversation-turn.mjs';
 import { createTurnTrace } from './trace.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -209,6 +211,7 @@ export function createDirectChatService({
       webSearch: webSearchInfo,
     });
 
+    const chatMessages = [...gate.filterHistory(recent), { role: 'user', content: userText }];
     let streamed = false;
     try {
       recalled.recordUsedHeat?.(gate.usedIds);
@@ -243,7 +246,7 @@ export function createDirectChatService({
         providerId: body.deepThinking ? '' : (body.providerId || ''),
         memoryBlock: combinedMemory,
         initialOnline: mergedOnline,
-        messages: [...gate.filterHistory(recent), { role: 'user', content: userText }],
+        messages: chatMessages,
         userText,
         stream: true,
         allowProactive: cfg.explore?.enabled !== false,
@@ -286,6 +289,15 @@ export function createDirectChatService({
       const parsedDirectIntents = parseIntentDirectives(imgOut.cleanText);
       const parsedDirectMemos = parseMemoDirectives(parsedDirectIntents.cleanedText);
       const parsedDirectMood = parseMoodDirectives(parsedDirectMemos.cleanedText);
+      const draftText = stripBubbleMarkers(parsedDirectMood.cleanedText);
+      const revisedText = detectPostRecallTrigger(userText, draftText) ? await runPostDraftRecall({
+        userText, draftText, memoryEngine,
+        firstRecallIds: recalled.items.map(it => it.id), viewer: gate.context.viewer,
+        gateContext: { ...gate.context, channel: 'direct' }, messages: chatMessages,
+        systemPrompt: promptPack.prompt, isCancelled: () => directHistoryEpoch !== turnHistoryEpoch,
+        llmChat: opts => llmEngine.chat({ ...opts, channel: 'direct', correlationId: corrId,
+          providerId: body.deepThinking ? '' : (body.providerId || '') }),
+      }) : draftText;
       if (preMatchedIntentIds.length) {
         personaAutonomy?.markIntentFired?.(preMatchedIntentIds);
       }
@@ -298,7 +310,7 @@ export function createDirectChatService({
       if (personaAutonomy?.commitOwnerTurn) {
         personaAutonomy.commitOwnerTurn({
           text: userText,
-          replyText: parsedDirectMood.cleanedText,
+          replyText: revisedText,
           moodDirective: parsedDirectMood.moodDirective,
           channel: 'direct',
         });
@@ -308,7 +320,7 @@ export function createDirectChatService({
           personaAutonomy?.applySelfMood?.({ ...parsedDirectMood.moodDirective, source: 'direct_chat' });
         }
       }
-      const baseClean = normalizeHumanReply(parsedDirectMood.cleanedText) || parsedDirectMood.cleanedText;
+      const baseClean = normalizeHumanReply(revisedText) || revisedText;
       const cleanReply = imgFailNote
         ? `${baseClean ? `${baseClean}\n` : ''}${imgFailNote}`
         : (baseClean || (imgOut.images.length ? `[发送了 ${imgOut.images.length} 张图片]` : ''));

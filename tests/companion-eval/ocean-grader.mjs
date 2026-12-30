@@ -1,3 +1,4 @@
+import { gradeAdaptive } from './adaptive-grader.mjs';
 import { gradePhase4 } from './ocean-phase4-grader.mjs';
 import { gradePhase3 } from './ocean-phase3-grader.mjs';
 import path from 'node:path';
@@ -59,6 +60,7 @@ async function group(kind, dataDir) {
 }
 
 export async function gradeOcean({ kind }, dataDir) {
+  if (kind.startsWith('adaptive-')) return gradeAdaptive(kind.slice(9), dataDir);
   if (kind.startsWith('ocean-space-')) return gradePhase4(kind, dataDir);
   if (["ocean-voyager","ocean-browser","ocean-browser-boundaries","ocean-mcp-env","ocean-requests"].includes(kind)) return gradePhase3(kind, dataDir);
   if (['ocean-model', 'ocean-skip', 'ocean-fallback'].includes(kind)) return group(kind, dataDir);

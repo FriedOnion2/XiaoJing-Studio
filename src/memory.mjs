@@ -627,7 +627,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     }, { readonly: true }) || [];
   }
 
-  async function recall({ query = '', viewer = {}, maxChars = 3200, limit = 8, reconsolidate = true, deferHeatRecord = false, includeAnchors = true, adaptiveBudget = true } = {}) {
+  async function recall({ query = '', viewer = {}, maxChars = 3200, limit = 8, reconsolidate = true, deferHeatRecord = false, includeAnchors = true, adaptiveBudget = true, localOnly = false } = {}) {
     const cfg = configStore.load();
     if (cfg.memory?.enabled === false) {
       return { text: '', items: [], mode: 'disabled', chars: 0, recoveredArchived: 0 };
@@ -656,7 +656,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
 
     let embedTimedOut = false;
     let qEmb = null;
-    if (q.length >= 2) {
+    if (!localOnly && q.length >= 2) {
       const embedPromise = Promise.resolve().then(() => embedText(q)).catch(() => null);
       let timerId = null;
       qEmb = await Promise.race([
@@ -766,7 +766,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     let graphUsed = false;
     let graphElapsedMs = 0;
     let topBridgeEntities = [];
-    if (cfg.memory?.graphPprEnabled !== false && recallPlan.enablePpr && q.length >= 2 && activeById.size >= 2) {
+    if (!localOnly && cfg.memory?.graphPprEnabled !== false && recallPlan.enablePpr && q.length >= 2 && activeById.size >= 2) {
       const pprRes = runCachedLocalGraphPpr({
         graphSnapshot: snap.graph,
         visibleItems: candidatePool,
@@ -915,7 +915,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
 
     // MIRIX 多模态视频 Resource Memory 回查（仅私域，群聊严禁穿透）
     const isPrivateViewer = Array.isArray(viewer?.privateKeys) && viewer.privateKeys.length > 0 && !viewer?.groupId;
-    if (isPrivateViewer && q.length >= 2 && used + 140 < effectiveMaxChars) {
+    if (!localOnly && isPrivateViewer && q.length >= 2 && used + 140 < effectiveMaxChars) {
       const vidHits = searchVideoResources(configStore.dataDir, q, { limit: 2 });
       if (vidHits.length) {
         const vh = '【已看过的视频记忆（MIRIX 资源回溯）】';

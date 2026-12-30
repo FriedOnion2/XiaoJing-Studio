@@ -24,7 +24,7 @@ export function createPrivateTurns({ now = Date.now, debounceMs, schedule = setT
     if (!batch) return;
     batches.delete(key);
     clear(batch.timer);
-    try { batch.resolve(batch.dispatch(batch.events)); }
+    try { batch.resolve(batch.dispatch(batch.events, batch.turn)); }
     catch (error) { batch.reject(error); }
   }
 
@@ -45,7 +45,7 @@ export function createPrivateTurns({ now = Date.now, debounceMs, schedule = setT
     // Legacy callers without OneBot IDs expect one invocation per event.
     if (legacy && id == null && debounceMs == null) {
       flush(key);
-      return dispatch([event]);
+      return dispatch([event], token(key));
     }
     let batch = batches.get(key);
     if (batch && time >= batch.deadline) {
@@ -56,6 +56,7 @@ export function createPrivateTurns({ now = Date.now, debounceMs, schedule = setT
       batch = { ...Promise.withResolvers(), events: [], deadline: time + 3000, dispatch };
       batches.set(key, batch);
     }
+    batch.turn = token(key);
     batch.events.push(event);
     clear(batch.timer);
     const delay = Math.min(batch.deadline - time, inboundDelay(text, hasImage, debounceMs));
@@ -76,7 +77,77 @@ export function createPrivateTurns({ now = Date.now, debounceMs, schedule = setT
   return { receive, token, reset };
 }
 
-export function planNaturalBubbles(text, { bubbleDelayMs, maxChars = 450, minSplitChars = 12, maxBubbles = 3, paragraphOnly = false } = {}) {
+const marker = /\[\[\s*BUBBLE\s*\]\]/gi;
+
+export function stripBubbleMarkers(text) {
+  return String(text ?? '').replace(marker, '\n').trim();
+}
+
+export function createRhythmMemory({ historySize = 8, resetMinutes = 30, now = Date.now } = {}) {
+  const sessions = new Map();
+  const ttl = resetMinutes * 60000;
+  function recent(key = '') {
+    const entry = sessions.get(key);
+    return entry && now() - entry.at < ttl ? entry.counts.slice() : [];
+  }
+  function record(key, count) {
+    if (count === undefined) { count = key; key = ''; }
+    if (!(count > 0)) return;
+    const counts = [...recent(key), count].slice(-historySize);
+    sessions.delete(key);
+    sessions.set(key, { counts, at: now() });
+    if (sessions.size > 1024) sessions.delete(sessions.keys().next().value);
+  }
+  return { recent, record };
+}
+
+function adaptiveBubbles(raw, { rhythmMemory, convKey, rng = Math.random, tone, mood, emotion, preserve,
+  bubbleDelayMs, minSplitChars = 12, maxBubbles = 4, maxChars = 450 }) {
+  const clean = stripBubbleMarkers(raw);
+  if (!clean) return [];
+  const protectedText = preserve || ['technical', 'serious'].includes(tone) ||
+    /```|~~~|https?:\/\/|www\.|^\s*(?:[-+*]|\d+[.)])\s+/im.test(clean);
+  if (protectedText) return [{ text: clean, delayMs: 0 }];
+
+  const limit = Math.min(4, Math.max(1, Math.floor(Number(maxBubbles) || 4)));
+  const size = [...clean].length;
+  const explicit = raw.split(marker).map(s => s.trim()).filter(Boolean);
+  let parts = [clean];
+  if (explicit.length > 1) {
+    parts = [...explicit.slice(0, limit - 1), explicit.slice(limit - 1).join('\n')];
+  } else if (limit > 1 && size >= minSplitChars) {
+    const counts = rhythmMemory?.recent(convKey) || [];
+    const excited = /开心|兴奋|吐槽|雀跃|cheerful|happy|excited|哈哈|[！!？?]{2}/i.test([tone, mood, emotion, clean].join(' '));
+    const calm = /平静|calm/i.test([tone, mood, emotion].join(' '));
+    const bias = counts.reduce((sum, n) => sum + (n === 1 ? .025 : -.055), 0);
+    const probability = .12 + Math.min(.46, size / 160) + (excited ? .24 : calm ? -.12 : 0) + bias;
+    const repeated = counts.length >= 2 && counts.slice(-2).every(n => n > 1);
+    if (!repeated && rng() < Math.max(.04, Math.min(.88, probability))) {
+      const chunks = clean.split(/(?<=\n)|(?<=[。！？!?…])(?=[^。！？!?…\s])|(?<=[，,])(?=不过|但是|对了|然后)/u).filter(Boolean);
+      const wanted = excited && chunks.length > 2 && rng() < .2 ? (rng() < .25 ? 4 : 3) : 2;
+      const count = Math.min(limit, wanted, chunks.length);
+      parts = Array.from({ length: count }, (_, i) => chunks.slice(
+        Math.round(i * chunks.length / count), Math.round((i + 1) * chunks.length / count)).join('').trim());
+    }
+  }
+  // Keep the existing transport cap independent of stylistic splits.
+  parts = parts.flatMap(part => planNaturalBubbles(part, { maxChars, maxBubbles: 1 }).map(b => b.text));
+  let remaining = 4500;
+  return parts.map((part, i) => {
+    const text = parts.length > 1 && [...part].length <= 32 ? part.replace(/(?<=[^。])。$/u, '') : part;
+    const base = 280 + [...text].length * 48;
+    const reserve = 250 * (parts.length - i - 1);
+    const available = Math.min(remaining, Math.max(250, remaining - reserve));
+    const delayMs = !i || bubbleDelayMs === 0 ? 0 :
+      Math.min(2600, available, Math.max(250, Math.round(base * (.82 + .36 * rng()))));
+    remaining -= delayMs;
+    return { text, delayMs };
+  });
+}
+
+export function planNaturalBubbles(text, options = {}) {
+  if (options.mode === 'adaptive' && !options.paragraphOnly) return adaptiveBubbles(String(text ?? ''), options);
+  const { bubbleDelayMs, maxChars = 450, minSplitChars = 12, maxBubbles = 3, paragraphOnly = false } = options;
   const clean = String(text ?? '').trim();
   if (!clean) return [];
   const limit = Math.max(2, Math.min(450, Math.floor(Number(maxChars)) || 450));
