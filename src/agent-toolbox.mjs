@@ -338,8 +338,10 @@ export function createAgentToolbox({
     const history = [...messages], results = [];
     const { signal } = ctx;
     const turnStartMs = Date.now(), images = new Map(), files = new Set(), toolFailStreaks = new Map(), repeatCallCounts = new Map();
-    const mutatingTools = new Set(['creative_review', 'desk_write', 'desk_edit', 'desk_run', 'blender_run', 'godot_run', 'space_update', 'goal_manage', 'project_manage', 'skill_create', 'zotero_manage']);
-    let stalled = false;
+    const mutatingTools = new Set(['creative_review', 'desk_write', 'desk_edit', 'desk_run', 'blender_run', 'godot_run', 'space_update', 'goal_manage', 'project_manage', 'skill_create', 'zotero_manage', 'make_work', 'study_method']);
+    const readOnlyActions = new Set(['status', 'list', 'get', 'search', 'inspect', 'review']);
+    const isActualMutation = (name, args) => mutatingTools.has(name) && !readOnlyActions.has(String(args?.action || '').toLowerCase());
+    let stalled = false, readOnlyStreak = 0;
     function latestImage() {
       return [...images].reverse().filter(([file, stamp]) => imageStamp(desk, file, turnStartMs) === stamp)
         .sort((a, b) => parseFloat(b[1]) - parseFloat(a[1]))[0]?.[0] || '';
@@ -442,16 +444,19 @@ export function createAgentToolbox({
         }
         // 防止对同一只读工具+相同参数陷入死循环（例如连续重复 desk_read / desk_inspect_image）
         let repeatHint = '';
-        if (mutatingTools.has(name) && !(name === 'creative_review' && args?.action === 'status')) {
+        if (isActualMutation(name, args)) {
           repeatCallCounts.clear();
+          readOnlyStreak = 0;
         } else {
+          readOnlyStreak += 1;
           const callKey = `${name}:${JSON.stringify(args || {})}`;
           const seen = (repeatCallCounts.get(callKey) || 0) + 1;
           repeatCallCounts.set(callKey, seen);
           if (seen >= 3) repeatHint = `\n⚠️ 提示：你已连续 ${seen} 次用完全相同的参数调用 ${name}，请勿再重复读取，直接基于已有信息推进下一步修改或输出回复。`;
           if (limit > 10 && seen >= 12) stalled = true;
         }
-        batch.push(compact(JSON.stringify(row), 6000) + repeatHint);
+        const perItemLimit = Math.max(1800, Math.min(6000, Math.floor(10500 / Math.max(1, calls.length))));
+        batch.push(compact(JSON.stringify(row), perItemLimit) + repeatHint);
         traceHub?.record({ channel: ctx.autonomous ? 'autonomous' : 'system', stage: 'info',
           meta: failure ? failure
             : name === 'space_update' ? { spaceUpdated: true } : {},
@@ -460,7 +465,10 @@ export function createAgentToolbox({
         await onToolResult?.(row);
         if (stalled) break;
       }
-      history.push({ role: 'assistant', content: reply.text }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + (results.length === limit - 1 ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
+      const readStreakNudge = (limit > 10 && readOnlyStreak >= 8 && readOnlyStreak % 4 === 0)
+        ? `\n⚠️ 提示：你已连续执行 ${readOnlyStreak} 次只读操作而未修改或运行；单轮请最多同时读 1–2 个文件（或用 startLine/endLine 分段），请尽快直接动手写入/运行或收尾汇报。`
+        : '';
+      history.push({ role: 'assistant', content: reply.text }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + readStreakNudge + (results.length === limit - 1 ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
       // 长任务历史压缩：保留最初用户消息与最近 2 轮完整交互，把更早的超长 [[TOOL:...]] 源码压缩为单行摘要防上下文膨胀
       const baseLen = messages.length;
       const keepTail = 4;
