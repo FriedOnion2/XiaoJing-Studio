@@ -1,3 +1,4 @@
+import { selectArtifact, attachmentOptions } from './outbox-drafts.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 
@@ -44,7 +45,7 @@ export function imageStamp(desk, file, since) {
   } catch { /* Removed or inaccessible files cannot be sent. */ }
 }
 
-export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEngine, qqService, memoryLifecycle, desk, traceHub, configStore, taskLedger }) {
+export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEngine, qqService, memoryLifecycle, desk, traceHub, configStore, taskLedger, outboxDrafts, creativeReview }) {
   const jobs = new Map();
   const snapshot = ({ controller, ...task }) => ({ ...task, files: [...task.files] });
   const active = key => [...jobs.values()].find(t => t.convKey === key && t.status === 'running');
@@ -90,12 +91,14 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
     let reportedPreview = false;
     let finalAttempted = false;
     let previewFailed = false;
-    async function deliver(text, imagePath) {
+    let finalMentioned = false;
+    async function deliver(text, file) {
       signal.throwIfAborted();
       const owner = configStore?.load?.()?.qq?.ownerQQ;
       if (owner && String(owner) !== String(userId)) throw Error('主人账号已变更');
-      const receipt = await qqService.sendOwnerMessage(text, { imagePath, signal, expectedOwner: userId });
-      if (receipt?.ok === false || receipt?.interrupted) throw Error(receipt.reason || 'QQ 发送中断');
+      const receipt = await qqService.sendOwnerMessage(text, { ...attachmentOptions(file), signal, expectedOwner: userId });
+      if (finalAttempted && receipt?.deliveredText) finalMentioned = true;
+      if (receipt?.ok === false || receipt?.interrupted || (file && !receipt?.ok)) throw Error(receipt.reason || 'QQ 发送中断');
       if (!receipt?.historyRecorded) memoryLifecycle?.appendConversationTurn('qq:' + convKey,
         { assistantContent: text, keepRecent: 12, ownerChannel: 'qq_private' });
     }
@@ -103,7 +106,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
       try {
         signal.throwIfAborted();
         const result = await agentToolbox.runToolLoop({
-          scope: 'qq_owner_private', isOwner: true, allowBrowser: true, memoryGateContext, maxSteps, signal,
+          scope: 'qq_owner_private', creativeProjectId: t.id, creativeTitle: userText, isOwner: true, allowBrowser: true, memoryGateContext, maxSteps, signal,
           messages: messages || [{ role: 'user', content: userText }],
           systemPrompt: systemPrompt ?? personaEngine?.buildSystemPrompt({ channel: 'qq_private', useAgentTools: true, queryText: userText }).prompt ?? '',
           llmChat: opts => llmEngine.chat({ ...opts, channel: 'qq', role, correlationId: t.id, signal }),
@@ -116,7 +119,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
             taskLedger?.recordStep(t.id, { ...row, files, stage: '执行中' });
             if (!row.ok) return;
             t.files = [...new Set([...t.files, ...files])];
-            if (reportedPreview) return;
+            if (reportedPreview || outboxDrafts?.isQuiet?.()) return;
             const preview = files.find(file => imageStamp(desk, file, t.startedAt) && (!taskLedger || taskLedger.verify(file).ok));
             if (!preview) return;
             reportedPreview = true;
@@ -143,19 +146,33 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
         taskLedger?.updateTask(t.id, { status, lastError, stage: status === 'completed' ? '已完成' : '已停下',
           nextStep: status === 'completed' ? '' : result.nextStep || result.progressSummary || '核对已有成果，完成剩余步骤' });
         t.status = status;
+        const artifact = status === 'completed' && outboxDrafts && t.files.length && (!result.imageStamp || imagePath)
+          ? selectArtifact({ files: t.files, preferred: imagePath, creativeReview, verify: taskLedger?.verify,
+            projectId: result.projectId || t.id, bestVersion: result.bestVersion }) : null;
+        const content = text || (artifact || imagePath ? '老爹，看看这一版。' : '这次没拿到可交付的结果。');
         finalAttempted = true;
         try {
-          if (invalid) await deliver('作品暂未通过验收，已保存断点。');
-          else await deliver(text || (imagePath ? '老爹，看看这一版。' : '这次没拿到可交付的结果。'), imagePath);
-          t.deliveryStatus = previewFailed && !imagePath ? 'partial' : 'delivered';
+          if (artifact && outboxDrafts.isQuiet?.()) {
+            t.deliveryStatus = 'pending';
+          } else {
+            if (invalid) await deliver('作品暂未通过验收，已保存断点。');
+            else await deliver(content, artifact?.artifactPath || imagePath);
+            t.deliveryStatus = previewFailed && !imagePath && !artifact ? 'partial' : 'delivered';
+          }
         } catch (err) {
           t.deliveryStatus = 'failed';
           t.deliveryError = String(err.message || err).slice(0, 300);
         }
+        if (artifact && t.deliveryStatus !== 'delivered') {
+          const draft = outboxDrafts.saveDraft({ ...artifact, topic: userText.trim().slice(0, 80) || '完成的作品',
+            relatedProjectId: artifact.projectId, taskId: t.id, expectedOwner: userId,
+            content, relevance: 1, sourceEvent: t.id, reasonToShare: t.deliveryError || '安静时段暂存' });
+          if (finalMentioned) outboxDrafts.markMentioned(draft.id);
+        }
         if (jobs.get(t.id) === t) taskLedger?.markDelivery(t.id, t.deliveryStatus, t.deliveryError);
       } catch (error) {
         if (!signal.aborted) {
-          t.status = 'failed';
+          if (!finalAttempted) t.status = 'failed';
           if (!finalAttempted) taskLedger?.updateTask(t.id, { status: 'failed', stage: '任务异常',
             lastError: String(error.message || error).slice(0, 300), nextStep: '排查错误后继续' });
           if (!finalAttempted) {

@@ -24,6 +24,8 @@ import { registerV180Tests } from './suites/v180-creative-review.mjs';
 import { registerV210Tests } from './suites/v210-eof-resilience.mjs';
 import { registerV200Tests } from './suites/v200-cognitive-evolution.mjs';
 
+import { registerV220Tests } from './suites/v220-cognition-delivery.mjs';
+
 const results = [];
 const failed = [];
 async function test(name, fn) {
@@ -52,6 +54,7 @@ try {
   await registerV180Tests(test);
   await registerV200Tests(test);
   await registerV210Tests(test);
+  await registerV220Tests(test);
 } finally {
   cleanupTempDirs();
 }

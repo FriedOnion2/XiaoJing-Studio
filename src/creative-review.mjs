@@ -38,7 +38,7 @@ export function createCreativeReview({ dataDir, desk, clock = () => new Date(), 
     const allowed = roundsUsed < maxRounds;
     return { allowed, roundsUsed, maxRounds, reason: allowed ? '可以继续迭代' : '今日自评轮数已达上限，停止重绘' };
   }
-  function recordVersion({ projectId, title, kind, artifactPath, scriptPath = '', verified }) {
+  function recordVersion({ projectId, title, kind, artifactPath, scriptPath = '', verified, skillIds = [] }) {
     const limit = canIterateMore(projectId);
     if (!limit.allowed) throw Error(limit.reason);
     const p = getProject(projectId) || { projectId, title: clean(title) || projectId, kind,
@@ -46,6 +46,7 @@ export function createCreativeReview({ dataDir, desk, clock = () => new Date(), 
     if (!kinds.has(p.kind) || (kind && kind !== p.kind)) throw Error('项目类型无效或不一致');
     const rel = relative(artifactPath);
     const entry = { version: 'v' + (p.versions.length + 1), artifactPath: rel,
+      ...(skillIds.length ? { skillIds: [...new Set(skillIds)] } : {}),
       scriptPath: scriptPath ? relative(scriptPath) : '',
       verified: desk ? verified !== false && verifyArtifact(desk, rel).ok : verified === true,
       visualCritique: '', score: null, strengths: [], flaws: [], nextFix: '', createdAt: new Date(clock()).toISOString() };

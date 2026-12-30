@@ -264,14 +264,17 @@ export function createXiaoJingApp({
     scheduleWake: args => autonomousLoop.scheduleWake(args),
     mcpClient, personaAutonomy, configStore, traceHub,
   });
-  const backgroundWorker = createBackgroundTaskManager({ taskLedger,
+  const outboxDrafts = createWakeDrafts(configStore, Date.now, draft => {
+    if (draft.taskId && taskLedger.getTask(draft.taskId)) taskLedger.markDelivery(draft.taskId, 'delivered');
+  });
+  const backgroundWorker = createBackgroundTaskManager({ taskLedger, outboxDrafts, creativeReview,
     agentToolbox, llmEngine, personaEngine, memoryLifecycle, desk: xiaojingDesk, traceHub, configStore,
     qqService: { sendOwnerMessage: (...args) => qqService.sendOwnerMessage(...args) },
   });
-  const outboxDrafts = createWakeDrafts(configStore);
+
   const qqService = createQqOneBotService({
     onReplyFailure: failure => observe(() => evolutionLab.captureFailure(failure)),
-    outboxDrafts, agentToolbox, backgroundWorker,
+    desk: xiaojingDesk, outboxDrafts, cognitiveWorld, agentToolbox, backgroundWorker,
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, traceHub,
     webExplorer, biliExplorer, egoExplorer, visionEngine, imageSourceFinder, mcpClient, selfSkills, selfEvolution, videoWatcher, interestLoop, humanVerify,
     groupAmbient, stickerStore, personaAutonomy, ttsClient, systemAudio, getReminderService: () => reminderService,
@@ -279,13 +282,13 @@ export function createXiaoJingApp({
     fetchImpl, ...(lookupImpl ? { lookupImpl } : {}), WebSocketImpl,
   });
   reminderService = createReminderService({ dataDir, qqService, traceHub });
-  autonomousLoop = createAutonomousLoop({ taskLedger, outboxDrafts,
+  autonomousLoop = createAutonomousLoop({ cognitiveWorld, creativeReview, taskLedger, outboxDrafts,
     agentToolbox,
     isOwnerBusy: () => backgroundWorker.listTasks().some((t) => t.status === 'running'),
     configStore, personaEngine, memoryEngine, memoryLifecycle, memoryVault, llmEngine, interestLoop, biliExplorer, visionEngine, qqService, selfEvolution, selfSkills, humanVerify, personaAutonomy, traceHub,
   });
 
-  const directChatService = createDirectChatService({ outboxDrafts,
+  const directChatService = createDirectChatService({ cognitiveWorld, outboxDrafts,
     agentToolbox,
     watchTogether,
     configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,

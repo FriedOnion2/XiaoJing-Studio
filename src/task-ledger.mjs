@@ -69,6 +69,7 @@ export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onSt
   function recordStep(id, row = {}) {
     const t = getTask(id);
     return updateTask(id, { stepsDone: t.stepsDone + 1, lastTool: (typeof row === 'string' ? row : row.name || row.tool || row.lastTool) || '',
+      ...(row.ok && row.skillId ? { skillIds: [...new Set([...(t.skillIds || []), row.skillId])] } : {}),
       stage: row.stage ?? t.stage, nextStep: row.nextStep ?? t.nextStep,
       lastError: row.ok === false ? String(row.error || '工具失败').slice(0, 300) : '',
       artifacts: [...t.artifacts, ...(row.ok === false ? [] : row.files || [])] });

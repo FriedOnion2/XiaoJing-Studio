@@ -122,7 +122,7 @@ export function createQqOneBotService({
   onReplyFailure = null,
   groupAmbient = createGroupAmbientStore(),
   stickerStore = null,
-  personaAutonomy = null, outboxDrafts,
+  personaAutonomy = null, desk, outboxDrafts, cognitiveWorld,
   ttsClient = null,
   systemAudio = null,
   getReminderService = null,
@@ -787,7 +787,7 @@ export function createQqOneBotService({
         ...contextBlocks({
           critical: { taskContext },
           high: { drafts: drafts?.hint, relationshipBlock },
-          medium: { skill: skillCtx.text, memberCtx },
+          medium: { cognition: isOwnerPrivate && cognitiveWorld?.buildCognitionBrief({ query: plainText }), skill: skillCtx.text, memberCtx },
           low: { ambientCtx, stickerHint },
         }),
         ...gatedMemoryBlocks(gate),
@@ -1046,6 +1046,8 @@ export function createQqOneBotService({
           } else {
             await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: imgSeg });
           }
+          if (isOwnerPrivate) outboxDrafts?.acknowledgeImage?.(img.path,
+            cfg.desk?.rootDir || path.join(configStore.dataDir, 'xiaojing-desk'), 'qq');
           sentImagesCount += 1;
         }
       } finally {
@@ -1347,7 +1349,7 @@ export function createQqOneBotService({
     finally { clearTimeout(timer); }
   }
 
-  async function sendOwnerMessage(text, { imagePath, signal, expectedOwner, correlationId = '', preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
+  async function sendOwnerMessage(text, { imagePath, artifactPath, signal, expectedOwner, correlationId = '', preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
     const cfg = configStore.load();
     const target = String(cfg.qq?.ownerQQ || '').trim();
     if (expectedOwner && String(expectedOwner) !== target) return { ok: false, reason: 'owner_changed' };
@@ -1370,6 +1372,13 @@ export function createQqOneBotService({
         summary: `主动私聊安全闸拦截（${leaks.map((l) => l.label).join('、')}）`,
       });
       return { ok: false, reason: 'guard_blocked' };
+    }
+    let attachment;
+    if (artifactPath) {
+      const file = desk.resolveArtifactPath(artifactPath);
+      if (!fs.statSync(file).isFile()) return { ok: false, reason: 'invalid_desk_file' };
+      attachment = { user_id: Number(target), file, name: path.basename(file) };
+      preferVoice = false;
     }
     let image;
     if (imagePath !== undefined) {
@@ -1427,6 +1436,15 @@ export function createQqOneBotService({
           await callOneBotHttp('send_private_msg', { user_id: Number(target), message: payload });
           sent.push(message);
         }
+        if (attachment && sent.length === segments.length) {
+          if (signal?.aborted || sendEpoch !== sessionEpoch || turn.controller.signal.aborted)
+            return { ok: false, interrupted: true, deliveredText: sent.join('\n') };
+          await callOneBotHttp('upload_private_file', attachment);
+        }
+      } catch (error) {
+        if (!sent.length || (!attachment && !image)) throw error;
+        return { ok: false, interrupted: true, deliveredText: sent.join('\n'),
+          historyRecorded: Boolean(memoryLifecycle), reason: error.message };
       } finally {
         if (sent.length) {
           if (cfg.qq?.bubbleMode === 'adaptive') rhythmMemory.record(convKey, sent.length);

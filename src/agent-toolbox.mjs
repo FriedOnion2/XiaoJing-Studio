@@ -95,7 +95,7 @@ export function createAgentToolbox({
   }
   function addVersion(args, ctx) {
     checkRound(args.projectId, ctx);
-    const entry = creativeReview.recordVersion(args);
+    const entry = creativeReview.recordVersion({ ...args, skillIds: [...ctx.skillIds] });
     ctx.reviewRounds.set(args.projectId, (ctx.reviewRounds.get(args.projectId) || 0) + 1);
     return { ...entry, projectId: args.projectId, iteration: creativeReview.canIterateMore(args.projectId) };
   }
@@ -286,7 +286,7 @@ export function createAgentToolbox({
   }
 
   async function runToolLoop({ messages = [], systemPrompt = '', llmChat, maxSteps, mode, onToolResult, onProgressText, ...options }) {
-    const ctx = { ...options, reviewRounds: new Map(), ...available(options), signal: options.signal ?? options.turnSignal };
+    const ctx = { ...options, reviewRounds: new Map(), skillIds: new Set(), ...available(options), signal: options.signal ?? options.turnSignal };
     const budget = budgets.get(mode) || ctx.cfg.autonomous?.maxSteps || budgets.get(ctx.cfg.autonomous?.mode) || 6;
     const requested = Number.isInteger(maxSteps) ? maxSteps : budget;
     const limit = Number.isInteger(requested) ? Math.min(80, Math.max(1, requested)) : 6;
@@ -344,8 +344,12 @@ export function createAgentToolbox({
           if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('参数必须是对象');
           const result = await tool.execute(args, ctx);
           row = { name, ok: result?.ok !== false, result };
-          if (row.ok && ['desk_write', 'desk_edit', 'desk_run', 'blender_run', 'godot_run', 'zotero_manage'].includes(name)) {
-            row.files = name === 'desk_run' ? result.writtenFiles || result.createdFiles || [] : result?.path ? [result.path] : [];
+          if (row.ok && name === 'skill_run') {
+            row.skillId = args.id || args.name;
+            ctx.skillIds.add(row.skillId);
+          }
+          if (row.ok && ['skill_run', 'desk_write', 'desk_edit', 'desk_run', 'blender_run', 'godot_run', 'zotero_manage'].includes(name)) {
+            row.files = ['skill_run', 'desk_run'].includes(name) ? result.writtenFiles || result.createdFiles || [] : result?.path ? [result.path] : [];
             if (name === 'zotero_manage' && result.bibPath && (result.item || args.action === 'export_bib'))
               row.files = result.item ? ['papers/zotero-library.json', result.bibPath] : [result.bibPath];
             for (const file of row.files) {

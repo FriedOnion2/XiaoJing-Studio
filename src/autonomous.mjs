@@ -1,4 +1,5 @@
-import { createOutboxDrafts, draftAppearsIn } from './outbox-drafts.mjs';
+import { assembleContextBlocks, contextBlocks } from './context-budget.mjs';
+import { createOutboxDrafts, draftAppearsIn, selectArtifact, attachmentOptions, isImageArtifact } from './outbox-drafts.mjs';
 import { createLifeDecisionHistory } from './life-decision.mjs';
 import { createLifeGoals, acceptsArtifact } from './life-goals.mjs';
 import { appendLifeJournal } from './life-journal.mjs';
@@ -77,8 +78,8 @@ function quietAt(ms, cfg) {
   return isWithinQuietHours(shanghaiHour(new Date(ms)), cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
 }
 
-export function createWakeDrafts(configStore, clock = Date.now) {
-  return createOutboxDrafts({ dataDir: configStore.dataDir, clock, isQuietHours: ms => quietAt(ms, configStore.load()) });
+export function createWakeDrafts(configStore, clock = Date.now, onArtifactDelivered) {
+  return createOutboxDrafts({ dataDir: configStore.dataDir, clock, onArtifactDelivered, isQuietHours: ms => quietAt(ms, configStore.load()) });
 }
 
 export function createAutonomousLoop({
@@ -88,7 +89,7 @@ export function createAutonomousLoop({
   memoryLifecycle = null,
   memoryVault = null,
   llmEngine,
-  agentToolbox, taskLedger, outboxDrafts: sharedDrafts,
+  agentToolbox, cognitiveWorld, creativeReview, taskLedger, outboxDrafts: sharedDrafts,
   interestLoop = null,
   biliExplorer = null,
   visionEngine = null,
@@ -386,12 +387,38 @@ export function createAutonomousLoop({
       && cfg.autonomous?.pushToOwnerQQ !== false && Boolean(cfg.qq?.ownerQQ && qqService?.sendOwnerMessage)
       && !(Date.parse(state.seriousUntil) > nowMs)
       && !(nowMs - Date.parse(state.lastInboundAt || state.lastOwnerInboundAt) < 300000);
-    const ready = canPushOwner ? outboxDrafts.pickReadyForProactive(nowMs) : null;
+    const ready = canPushOwner ? outboxDrafts.pickReadyForProactive(nowMs, { verifyArtifact: taskLedger?.verify, owner: cfg.qq.ownerQQ }) : null;
     const due = lifeGoals.pickDueGoals(new Date(nowMs)).filter(g => !projectId || g.id === projectId);
     const decision = wake.decision = decisions.decide({
       personaState: state, activeTasks: due, drafts: ready ? [ready] : [],
       isQuietHours: silent, canPushOwner, nowMs,
     });
+    // Retry the verified original before invoking any planning or generation tools.
+    if (!projectId && ready?.artifactPath) {
+      let receipt;
+      try {
+        receipt = await qqService.sendOwnerMessage(ready.content, {
+          ...attachmentOptions(ready.artifactPath), expectedOwner: ready.expectedOwner || cfg.qq.ownerQQ,
+          signal, correlationId: corrId,
+        });
+      } catch (error) {
+        receipt = { ok: false, reason: error.message };
+      }
+      const delivered = Boolean(receipt?.ok && !receipt.interrupted);
+      if (delivered) {
+        outboxDrafts.markArtifactDelivered(ready.id, 'qq');
+        updateSeenState(state => {
+          state.pushes.push({ at: lastWakeAt, day, channel: 'qq_private', medium: 'artifact', bvid: '' });
+          if (state.lastOwnerReplyAt === seenSnap.lastOwnerReplyAt) state.unrepliedStreak++;
+        });
+      } else if (receipt?.deliveredText) outboxDrafts.markMentioned(ready.id);
+      const retryTask = ready.taskId && taskLedger?.getTask(ready.taskId);
+      if (retryTask && (!delivered || retryTask.deliveryStatus !== 'delivered'))
+        taskLedger.markDelivery(ready.taskId, delivered ? 'delivered' : 'failed', receipt?.reason || '');
+      return { ok: delivered, mode: 'artifact_retry', at: lastWakeAt, qqPushed: delivered,
+        wantsToShare: true, shareAllowed: true, shareSucceeded: delivered,
+        artifacts: [ready.artifactPath], reason: receipt?.reason || '' };
+    }
     const planHint = '本轮活动：' + decision.activity + '。' + decision.reason + ' 不催促回复，不用内疚感引人关注。';
     traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', summary: planHint, meta: decision });
 
@@ -830,7 +857,10 @@ export function createAutonomousLoop({
     const aux = gateChatMemory({ forbiddenTopics: recalled.forbiddenTopics }, { autonomyBlock, thoughtsBlock, openLoopsBlock }, gateContext);
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'autonomous',
-      memoryBlock: [aux.text, filteredRecalledText, skillCtx.text].filter(Boolean).join('\n\n'),
+      memoryBlock: assembleContextBlocks(contextBlocks({
+        high: { memory: aux.text, recall: filteredRecalledText },
+        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: [chosen?.title, skillSeed].filter(Boolean).join(' ') }), skill: skillCtx.text },
+      })).text,
       extraContext: [
         biliDmBlock,
         biliBlock,
@@ -981,6 +1011,12 @@ export function createAutonomousLoop({
     }
     if (taskCompleted && executedIntentId) personaAutonomy?.markIntentFired?.([executedIntentId]);
 
+    const preferred = isImageArtifact(outbound?.imagePath) ? outbound.imagePath : llmRes.latestImg;
+    const artifact = taskCompleted && (evidence.length || preferred)
+      ? selectArtifact({ files: evidence, preferred,
+        projectId: target?.id || llmRes.projectId || corrId, bestVersion: llmRes.bestVersion,
+        creativeReview, verify: taskLedger?.verify }) : null;
+    let artifactDelivered = false;
     const parsedIntents = parseIntentDirectives(planning ? '无须打扰' : llmRes.text || '');
     const parsedMood = parseMoodDirectives(parsedIntents.cleanedText || '');
     const parsedWake = parseNextWakeDirective((planning ? llmRes.text : parsedMood.cleanedText) || '');
@@ -1136,7 +1172,10 @@ export function createAutonomousLoop({
           const preferVoice = outbound?.preferVoice ?? chooseExpressionMedium({
             mood, text: replyText, channel: 'qq_owner_private', isProactive: true, hour: shanghaiHour(sendTime), dailyProactiveVoiceCount, config: cfg,
           }) === 'voice';
-          const sent = await qqService.sendOwnerMessage(replyText, { signal, correlationId: corrId, preferVoice, imagePath: outbound?.imagePath, mood, dailyProactiveVoiceCount });
+          const sent = await qqService.sendOwnerMessage(replyText, { signal, correlationId: corrId, preferVoice,
+            ...(artifact ? attachmentOptions(artifact.artifactPath) : { imagePath: outbound?.imagePath }), expectedOwner: cfg.qq?.ownerQQ,
+            mood, dailyProactiveVoiceCount });
+          artifactDelivered = Boolean(artifact && sent?.ok && !sent.interrupted);
           if (stopped()) return;
           replyText = deliveredText(sent, replyText);
           if (!replyText) pushSkipReason = sent?.reason || 'qq_send_failed';
@@ -1171,7 +1210,14 @@ export function createAutonomousLoop({
       if (delivered) outboxDrafts.markSent(delivered.id);
     }
     const deferred = silent || pushBlockedByQuota || ownerQuiet() || /静默|保护窗|上限|间隔|退避/.test(pushSkipReason);
-    if (deferred && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
+    if (artifact && !artifactDelivered && (deferred || (outbound && (shareAllowed || !canSendQq)))) {
+      const d = outboxDrafts.saveDraft({ ...artifact, taskId: linked?.id, expectedOwner: cfg.qq?.ownerQQ,
+        topic: target?.title || path.basename(artifact.artifactPath), relatedProjectId: artifact.projectId,
+        content: outbound?.text || '刚做完了' + (target?.title || path.basename(artifact.artifactPath)),
+        sourceEvent: corrId, reasonToShare: pushSkipReason || '作品待交付', relevance: 1 });
+      if (qqPushed || biliDmPushed) outboxDrafts.markMentioned(d.id);
+      if (linked && !shareAllowed) taskLedger.markDelivery(linked.id, 'pending');
+    } else if (deferred && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
       const idea = planning && !llmRes.stalled && !rows.some(r => !r.ok) && !budgetExhausted && !pending && !/^无[须需]打扰/.test(parsedWake.cleanedText)
         ? normalizeHumanReply(stripBubbleMarkers(parsedWake.cleanedText)) : '';
       const work = artifacts.length && taskCompleted ? '刚做完了' + (target?.title || path.basename(artifacts[0])) : '';
@@ -1221,11 +1267,11 @@ export function createAutonomousLoop({
       personaAutonomy?.stepDrives?.({ event: 'pushed' });
 
     }
-    if (linked && outbound && shareAllowed) taskLedger.markDelivery(linked.id, biliDmPushed || qqPushed ? 'delivered' : 'failed');
+    if (linked && outbound && shareAllowed) taskLedger.markDelivery(linked.id, (artifact ? artifactDelivered : biliDmPushed || qqPushed) ? 'delivered' : 'failed');
     const outcome = {
       taskCompleted, artifactsCreated: artifacts.length > 0, artifacts, budgetExhausted,
       wantsToShare: planning ? Boolean(outbound) : Boolean(templateDriftBlocked || !wantsSilence),
-      shareAllowed, shareSucceeded: biliDmPushed || qqPushed,
+      shareAllowed, shareSucceeded: artifact ? artifactDelivered : biliDmPushed || qqPushed,
       chosenGoal: target?.title || (willExecuteProspective ? autonomyDecision.dueIntents[0].action : ''),
       toolsUsed: rows.map(r => r.name), nextPlan: nextWakePlan?.goal || '',
     };

@@ -19,7 +19,7 @@ import { parseForgetDirective, executeTargetedForget } from './dream-and-forget.
 import { createVersionChecker, hasVersionQueryIntent } from './version-check.mjs';
 
 export function createDirectChatService({
-  agentToolbox, outboxDrafts,
+  agentToolbox, outboxDrafts, cognitiveWorld,
   configStore, traceHub, personaEngine, memoryEngine, budgetLedger, llmEngine, memoryVault,
   memoryLifecycle, webExplorer, biliExplorer, visionEngine, selfSkills, ttsClient, humanVerify,
   egoExplorer, interestLoop, imageSourceFinder, mcpClient, stickerStore = null, reminderService = null, screenWatcher = null, qqService = null, selfEvolution = null, videoWatcher = null, personaAutonomy = null, onOwnerReply = null, watchTogether, dataDir,
@@ -193,7 +193,7 @@ export function createDirectChatService({
       ...contextBlocks({
         critical: { versionBlock },
         high: { drafts: drafts?.hint, relationship: relationship.buildRelationshipPromptBlock({ ...gate.context, channel: 'direct' }) },
-        medium: { skill: skillCtx.text },
+        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: userText }), skill: skillCtx.text },
         low: { nowPlayingBlock, stickerHint },
       }),
       ...gatedMemoryBlocks(gate),
@@ -356,6 +356,8 @@ export function createDirectChatService({
           revision: promptPack.revision,
         });
         writeDirectHistory(latestHistory);
+        for (const img of imgOut.images) outboxDrafts?.acknowledgeImage?.(img.path,
+          cfg.desk?.rootDir || path.join(dataDir, 'xiaojing-desk'), 'desktop');
         if (body.remember !== false) relationship.observeOwnerMessage(userText, userId);
         memoryLifecycle.appendConversationTurn('direct', { userContent: userText, assistantContent: cleanReply, keepRecent, ownerChannel: 'direct' });
       }
