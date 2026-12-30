@@ -255,7 +255,7 @@ export function createXiaoJingApp({
     })),
     onStatus: task => observe(() => {
       if (task.status === 'completed') cognitiveWorld.syncFromEvidence({ taskLedger });
-      if (['failed', 'paused_budget', 'checkpointed', 'delivery_failed'].includes(task.status))
+      if (['failed', 'delivery_failed'].includes(task.status))
         evolutionLab.captureFailure({ source: 'task_ledger', category: task.status,
           summary: task.lastError || task.stage || task.status, evidence: { taskId: task.id, at: task.updatedAt },
           targetScope: task.lastTool || 'task' });

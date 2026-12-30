@@ -107,7 +107,10 @@ export function createSelfEvolutionEngine({
   }
   if (evolutionLab) traceHub?.subscribe?.(event => {
     if (event.meta.toolFailed) evolutionLab.captureFailure({ source: 'agent_toolbox', category: 'tool_error',
-      summary: event.summary + ' ' + event.meta.error, evidence: event.id, targetScope: event.meta.tool });
+      summary: [event.summary, event.meta.skillName, event.meta.error,
+        event.meta.stderr !== event.meta.error && event.meta.stderr,
+        event.meta.exitCode != null && 'exitCode=' + event.meta.exitCode, event.meta.timedOut && 'timedOut=true']
+        .filter(Boolean).join(' '), evidence: event.id, targetScope: event.meta.tool });
     if (event.meta.rolledBackSnapshot) evolutionLab.captureFailure({ source: 'self_evolution',
       category: 'rollback', summary: event.summary, evidence: event.meta.rolledBackSnapshot, targetScope: 'snapshot' });
   });

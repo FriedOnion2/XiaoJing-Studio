@@ -523,6 +523,8 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     } else if (event === 'pushed') {
       d.social = clamp01(d.social - 0.28);
       st.pad = applyPadStep(st.pad, { p: 0.04, a: -0.02, d: 0.02 }, 0);
+    } else if (event === 'rest_quietly') {
+      st.energy = clamp01(st.energy + 0.25);
     } else if (event === 'slept') {
       d.reflection = clamp01(d.reflection - 0.35);
       st.energy = clamp01(st.energy + 0.25);

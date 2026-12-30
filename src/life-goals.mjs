@@ -1,3 +1,4 @@
+import { roundProgress } from './task-ledger.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -48,7 +49,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     try { return JSON.parse(fs.readFileSync(file, 'utf8')).goals; }
     catch (err) { if (err.code === 'ENOENT') return []; throw err; }
   }
-  function linkProject(goal) {
+  function linkProject(goal, round) {
     if (!taskLedger) return;
     const task = taskLedger.getTask(goal.id);
     if (!task && !isProject(goal)) return;
@@ -57,6 +58,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     const stage = { paused: '手动暂停', completed: '已完成', abandoned: '已取消' }[goal.status]
       || (status === 'running' ? '自主创作' : goal.checkpoint ? '保留断点' : '等待计划');
     const patch = {
+      ...(round && roundProgress(task, round)),
       stage, status, projectPaused: goal.status === 'paused',
       lastError: status === 'completed' ? '' : task?.lastError || '',
       title: goal.title, goal: [goal.title, goal.description].filter(Boolean).join(' '),
@@ -65,8 +67,8 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     if (task) return taskLedger.updateTask(task.id, patch);
     return taskLedger.createTask({ ...patch, id: goal.id, kind: 'autonomous_project', projectId: goal.id });
   }
-  function persist(goals, goal) {
-    linkProject(goal);
+  function persist(goals, goal, round) {
+    linkProject(goal, round);
     fs.mkdirSync(dataDir, { recursive: true });
     atomicWriteFile(file, JSON.stringify({ goals }, null, 2), { mode: 0o600 });
     onChange?.();
@@ -117,22 +119,48 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     }
     if (changed) atomicWriteFile(file, JSON.stringify({ goals }, null, 2), { mode: 0o600 });
   }
-  function createGoal(input) {
+  function createGoal(input, round) {
     const goals = listGoals(), goal = normalize(input);
     if (goal.status === 'completed' && !verified(goal)) throw Error('请先提交可验收的书桌作品');
     goals.push(goal);
-    return persist(goals, goal);
+    return persist(goals, goal, round);
   }
-  function updateGoal(id, input) {
+  function updateGoal(id, input, round) {
     const goals = listGoals(), index = goals.findIndex(g => g.id === id);
     if (index < 0) throw Error('找不到目标');
     const old = goals[index];
     if (input.status === 'completed' && !verified(old)) throw Error('请先提交可验收的书桌作品');
     goals[index] = normalize(input, old);
-    return persist(goals, goals[index]);
+    return persist(goals, goals[index], round);
   }
-  function saveCheckpoint(id, checkpoint) {
-    return updateGoal(id, { checkpoint });
+  function upsertCheckpoint(input, round) {
+    const projectId = round.creativeProjectId;
+    const active = listGoals().filter(g => g.status === 'active' && g.checkpoint);
+    const matchesProject = g => {
+      const task = taskLedger?.getTask(g.id);
+      return g.id === projectId || task?.projectId === projectId || task?.creativeProjectId === projectId;
+    };
+    const existing = (projectId && active.find(matchesProject)) || active.find(g => {
+      const linkedId = taskLedger?.getTask(g.id)?.creativeProjectId;
+      if (projectId && linkedId && linkedId !== projectId) return false;
+      return g.title === input.title || (g.description === input.description && !g.intentId && !input.intentId
+        && g.checkpoint.nextAction === input.checkpoint.nextAction);
+    });
+    if (existing) {
+      const previous = existing.checkpoint;
+      return updateGoal(existing.id, { checkpoint: { ...input.checkpoint,
+        stepSummary: [previous.stepSummary, input.checkpoint.stepSummary].filter(Boolean).join('；').slice(-1200),
+        artifacts: [...new Set([...previous.artifacts, ...input.checkpoint.artifacts])],
+      } }, round);
+    }
+    try { return createGoal(input, round); }
+    catch (error) {
+      if (error.code !== 'PROJECT_LIMIT') throw error;
+      return createGoal({ ...input, status: 'paused' }, round);
+    }
+  }
+  function saveCheckpoint(id, checkpoint, round) {
+    return updateGoal(id, { checkpoint }, round);
   }
   function verified(goal) {
     const files = [...(taskLedger?.getTask(goal.id)?.artifacts || []), ...(goal.checkpoint?.artifacts || [])];
@@ -157,5 +185,5 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
         clip(g.description, 100), clip(g.progressNotes.at(-1), 80)].filter(Boolean).join(' ');
     }).join('\n').slice(0, Math.max(0, maxChars));
   }
-  return { restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun };
+  return { restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, upsertCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun };
 }

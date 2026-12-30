@@ -19,6 +19,15 @@ const transitions = {
 const deliveries = ['pending', 'delivered', 'partial', 'failed', 'not_required'];
 const paths = items => [...new Set(items.filter(p => typeof p === 'string' && p.trim()))];
 
+export function roundProgress(task, { rows, maxSteps, creativeProjectId }) {
+  const previous = task?.stepsDone || 0;
+  return {
+    stepsDone: previous + rows.length, maxSteps: previous + maxSteps,
+    lastTool: rows.at(-1)?.name || task?.lastTool || '',
+    creativeProjectId: creativeProjectId || task?.creativeProjectId,
+  };
+}
+
 export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onStatus, onDeliveryFailed }) {
   const file = path.join(dataDir, 'task-ledger.json');
   const now = () => new Date(clock()).toISOString();

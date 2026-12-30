@@ -8,6 +8,27 @@ import { loadDeskImage } from './outbound-image.mjs';
 import { createLifeGoals } from './life-goals.mjs';
 import { gateChatMemory } from './companion-cognition.mjs';
 
+import { redactSensitiveText } from './trace.mjs';
+
+function toolFailure(row, args, selfSkills) {
+  const result = row.result || {};
+  const stderr = redactSensitiveText(result.stderr).trim().slice(-240);
+  const exitCode = Number.isInteger(result.exitCode) ? result.exitCode : null;
+  const timedOut = Boolean(result.timedOut);
+  let skillName = '';
+  if (row.name.startsWith('skill_')) {
+    skillName = result.skillName || args?.name || args?.id;
+    if (args?.id) {
+      try { skillName = selfSkills?.inspectSkill?.(args.id)?.name || skillName; }
+      catch { /* 未找到技能时保留调用标识 */ }
+    }
+    skillName = redactSensitiveText(skillName).slice(0, 100);
+  }
+  const error = redactSensitiveText(row.error || result.error).trim().slice(-300)
+    || stderr || (timedOut ? '工具执行超时' : exitCode != null ? 'exitCode=' + exitCode : '工具执行失败');
+  return { toolFailed: true, tool: row.name, error, stderr, exitCode, timedOut, skillName };
+}
+
 const PRIVATE = 'private_or_autonomous';
 const SAFE = 'all_safe';
 const budgets = new Map([['free', 10], ['balanced', 6], ['conservative', 3]]);
@@ -58,7 +79,7 @@ function parseCalls(text, limit) {
 export function createAgentToolbox({
   stickerStore, visionEngine, creativeStudio = null, creativeReview = null,
   desk, selfSkills, egoExplorer, webExplorer, biliExplorer, memory, reminders, mcpClient,
-  personaAutonomy, configStore, traceHub, scheduleWake, onGoalsChange, taskLedger,
+  personaAutonomy, configStore, traceHub, onToolError, scheduleWake, onGoalsChange, taskLedger,
 } = {}) {
   const requests = createCapabilityRequests(configStore?.dataDir);
   const registry = new Map();
@@ -72,7 +93,9 @@ export function createAgentToolbox({
     return { ...profile, blogPosts: blogPosts.slice(0, 20).map(({ id, title }) => ({ id, title })) };
   });
   register('space_update', 'bio?,statusLine?,themeAccent?(' + accents.join('|') + '),pinnedArtifacts?书桌路径数组,blogPost?追加{title,body,mood?},preferredMoodAsset?已有立绘文件名或null', a => {
-    const { statusLine, themeAccent, pinnedArtifacts, blogPosts } = space.update(a);
+    const allowed = ['bio', 'statusLine', 'themeAccent', 'pinnedArtifacts', 'blogPost', 'preferredMoodAsset'];
+    const patch = Object.fromEntries(Object.entries(a).filter(([key]) => allowed.includes(key)));
+    const { statusLine, themeAccent, pinnedArtifacts, blogPosts } = space.update(patch);
     return { statusLine, themeAccent, pinnedArtifacts, postCount: blogPosts.length };
   });
   register('desk_list', 'path?', a => desk.listFiles(a.path));
@@ -390,9 +413,11 @@ export function createAgentToolbox({
           if (name === 'goal_manage' || name === 'project_manage') row.action = args.action;
           if (row.ok && name === 'project_manage' && Array.isArray(result?.artifacts)) row.files = result.artifacts;
         } catch (err) {
-          row = { name: tool?.name || 'unavailable', ok: false, error: String(err.message || err).slice(-300) };
+          row = { name: tool?.name || 'unavailable', ok: false, error: redactSensitiveText(err.message || err).slice(-300) };
         }
         signal?.throwIfAborted();
+        const failure = row.ok ? null : toolFailure(row, args, selfSkills);
+        if (failure) row.error = failure.error;
         results.push(row);
         if (row.ok) toolFailStreaks.delete(name);
         else {
@@ -415,9 +440,10 @@ export function createAgentToolbox({
         }
         batch.push(compact(JSON.stringify(row), 6000) + repeatHint);
         traceHub?.record({ channel: ctx.autonomous ? 'autonomous' : 'system', stage: 'info',
-          meta: !row.ok ? { toolFailed: true, tool: row.name, error: row.error || row.result?.error || '' }
+          meta: failure ? failure
             : name === 'space_update' ? { spaceUpdated: true } : {},
           summary: '工具 ' + (tool?.name || '未授权') + (row.ok ? ' 完成' : ' 失败') });
+        if (failure) await (options.onToolError || onToolError)?.(failure);
         await onToolResult?.(row);
         if (stalled) break;
       }

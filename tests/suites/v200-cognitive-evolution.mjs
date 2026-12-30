@@ -148,7 +148,7 @@ export async function registerV200Tests(test) {
       const exp = lab.createExperiment({ ...experiment, failureId });
       lab.evaluateExperiment(exp.id, { baselineMetrics, candidateMetrics });
       const result = await get('/api/evolution/lab');
-      assert.ok(result.failures.some(f => f.category === 'paused_budget'));
+      assert.equal(result.failures.some(f => f.category === 'paused_budget'), false);
       assert.deepEqual(result.experiments[0].baselineMetrics, baselineMetrics);
       assert.equal(result.experiments[0].comparison.passed, true);
       const element = () => ({ addEventListener() {}, append(...children) { this.children = children; },

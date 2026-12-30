@@ -122,22 +122,32 @@
   const stamp = at => new Date(at).toLocaleString('zh-CN', {
     month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
   });
+  const postDate = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  });
   let galleryVersion = 0;
+  let selectedArtifactPath = null;
   function renderSpace({ space }) {
     document.body.dataset.accent = space.themeAccent;
     window.setSpacePortrait?.(space.preferredMoodAsset);
     $('spaceStatus').textContent = space.statusLine || '小鲸的个人空间';
     $('spaceBio').textContent = space.bio || '还没有写下简介';
-    list('spacePosts', space.blogPosts, '还没有发表随笔', p =>
-      card(p.title, [stamp(p.createdAt), p.mood].filter(Boolean).join(' · '), p.body));
+    const posts = [...space.blogPosts].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    list('spacePosts', posts, '还没有发表随笔', p =>
+      card(p.title, [postDate.format(new Date(p.createdAt)), p.mood].filter(Boolean).join(' · '), p.body));
     const pane = $('spacePreview');
-    galleryVersion++;
-    pane.replaceChildren();
+    if (!space.pinnedArtifacts.includes(selectedArtifactPath)) {
+      selectedArtifactPath = null;
+      galleryVersion++;
+      pane.replaceChildren();
+    }
     list('spaceGallery', space.pinnedArtifacts, '还没有从书桌置顶作品', path => {
       const button = node('button');
       button.title = path;
+      button.setAttribute('aria-pressed', String(path === selectedArtifactPath));
       button.append(node('small', path.split('.').pop().toUpperCase()), node('strong', path.split('/').pop()));
       button.onclick = async () => {
+        selectedArtifactPath = path;
         const version = ++galleryVersion;
         for (const other of $('spaceGallery').children) other.setAttribute('aria-pressed', String(other === button));
         pane.textContent = '正在打开…';
@@ -286,8 +296,11 @@
         e.evidenceAnchors.join(' · ')));
   }
   function renderPortrait({ selfPortrait }) {
-    list('cognitivePortrait', selfPortrait.beliefs.slice(0, 3), '还在积累跨事件证据，暂无稳定偏好。',
-      b => card(b.statement, '稳定认知 · ' + b.evidenceCount + ' 条证据'));
+    const { beliefs = [], skills = [] } = selfPortrait;
+    const cards = beliefs.slice(0, 3).map(b => card(b.statement, '稳定认知 · ' + b.evidenceCount + ' 条证据'));
+    if (skills.length) cards.push(card('已确认技能 · ' + skills.length + ' 项',
+      skills.slice(0, 3).map(s => s.subject || s.statement).join('、')));
+    list('cognitivePortrait', cards, '还在积累跨事件证据，暂无稳定偏好。', item => item);
   }
   function renderLab({ failures, experiments }) {
     const states = { repro_defined: '待复现', sandbox_tested: '已测试', baseline_compared: '已对比',
