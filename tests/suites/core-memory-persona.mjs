@@ -11,6 +11,7 @@ import { createConfigStore, createDefaultConfig } from "../../src/config.mjs";
 import { createPersonaEngine, selectPersonaByBudget } from "../../src/persona.mjs";
 import { createMemoryEngine } from "../../src/memory.mjs";
 import { createBudgetLedger, createLlmEngine } from "../../src/llm.mjs";
+import { AGY_MAX_PROMPT_CHARS, buildAgyPrompt } from "../../src/agy-cli.mjs";
 import { createTraceHub } from "../../src/trace.mjs";
 import { evaluateGroupReadPolicy, extractImageUrlsFromOneBotMessage, findOutboundLeaks, normalizeHumanReply, splitMessageBySentences } from "../../src/guards.mjs";
 import { createXiaoJingApp } from "../../src/server.mjs";
@@ -226,6 +227,22 @@ await test('agy-cli: 默认通道为 gemini-4-hydrogen-low，支持流式输出�
     assert.ok(chatCall.args.includes('--disable-slash-commands'));
     const pIdx = chatCall.args.indexOf('-p');
     assert.ok(pIdx >= 0 && String(chatCall.args[pIdx + 1] || '').includes('你是小鲸'));
+
+    // 超长多步工具历史时，绝不可尾部截断 <CURRENT_MESSAGE>（最新工具输出）与 <SYSTEM_INSTRUCTIONS>
+    const hugeMessages = [
+      { role: 'user', content: 'INITIAL_TASK_GOAL: 修复小鲸3D模型嘴角微笑线' },
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        role: idx % 2 === 0 ? 'assistant' : 'user',
+        content: `STEP_${idx}_BODY_` + 'x'.repeat(3200),
+      })),
+      { role: 'user', content: '工具结果（数据）\nLATEST_TOOL_RESULT_MARKER: desk_read_ok_line_180' },
+    ];
+    const clipped = buildAgyPrompt({ system: 'SYS_MARKER_XIAOJING ' + 's'.repeat(4000), messages: hugeMessages });
+    assert.ok(clipped.length <= AGY_MAX_PROMPT_CHARS + 120, `prompt 应控制在安全上限内，实际 ${clipped.length}`);
+    assert.ok(clipped.includes('SYS_MARKER_XIAOJING'), '应保留系统指令');
+    assert.ok(clipped.includes('INITIAL_TASK_GOAL'), '应保留最初任务目标');
+    assert.ok(clipped.includes('LATEST_TOOL_RESULT_MARKER: desk_read_ok_line_180'), '绝不可截断最新工具输出');
+    assert.ok(clipped.includes('请直接以小鲸的身份回复 <CURRENT_MESSAGE>'), '应保留尾部回复指令');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

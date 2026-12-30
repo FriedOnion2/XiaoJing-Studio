@@ -249,7 +249,8 @@ export function createAgentToolbox({
     const system = [systemPrompt, prompt(ctx), '本轮最多调用 ' + limit + ' 次工具。只要每步有进展就可以一口气做到满意，无需刻意早停。'].join('\n');
     const history = [...messages], results = [];
     const { signal } = ctx;
-    const turnStartMs = Date.now(), images = new Map(), files = new Set(), toolFailStreaks = new Map();
+    const turnStartMs = Date.now(), images = new Map(), files = new Set(), toolFailStreaks = new Map(), repeatCallCounts = new Map();
+    const mutatingTools = new Set(['desk_write', 'desk_edit', 'desk_run', 'blender_run', 'godot_run', 'space_update', 'goal_manage', 'project_manage', 'skill_create', 'zotero_manage']);
     let stalled = false;
     function latestImage() {
       return [...images].reverse().filter(([file, stamp]) => imageStamp(desk, file, turnStartMs) === stamp)
@@ -314,7 +315,18 @@ export function createAgentToolbox({
           toolFailStreaks.set(name, { sig, count });
           stalled = count >= 3;
         }
-        batch.push(compact(JSON.stringify(row), 6000));
+        // 防止对同一只读工具+相同参数陷入死循环（例如连续重复 desk_read / desk_inspect_image）
+        let repeatHint = '';
+        if (mutatingTools.has(name)) {
+          repeatCallCounts.clear();
+        } else {
+          const callKey = `${name}:${JSON.stringify(args || {})}`;
+          const seen = (repeatCallCounts.get(callKey) || 0) + 1;
+          repeatCallCounts.set(callKey, seen);
+          if (seen >= 3) repeatHint = `\n⚠️ 提示：你已连续 ${seen} 次用完全相同的参数调用 ${name}，请勿再重复读取，直接基于已有信息推进下一步修改或输出回复。`;
+          if (limit > 10 && seen >= 12) stalled = true;
+        }
+        batch.push(compact(JSON.stringify(row), 6000) + repeatHint);
         traceHub?.record({ channel: ctx.autonomous ? 'autonomous' : 'system', stage: 'info',
           meta: row.ok && name === 'space_update' ? { spaceUpdated: true } : {},
           summary: '工具 ' + (tool?.name || '未授权') + (row.ok ? ' 完成' : ' 失败') });
@@ -322,9 +334,9 @@ export function createAgentToolbox({
         if (stalled) break;
       }
       history.push({ role: 'assistant', content: reply.text }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + (results.length === limit - 1 ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
-      // 长任务历史压缩：保留最初用户消息与最近 4 轮完整交互，把更早的超长 [[TOOL:...]] 源码压缩为单行摘要防上下文膨胀
+      // 长任务历史压缩：保留最初用户消息与最近 2 轮完整交互，把更早的超长 [[TOOL:...]] 源码压缩为单行摘要防上下文膨胀
       const baseLen = messages.length;
-      const keepTail = 8;
+      const keepTail = 4;
       if (history.length > baseLen + keepTail) {
         for (let i = baseLen; i < history.length - keepTail; i++) {
           const m = history[i];

@@ -44,23 +44,70 @@ export function resolveAgyBinary(explicitPath = '') {
   return { found: false, bin: '', source: 'not_installed' };
 }
 
-export function buildAgyPrompt({ system = '', messages = [] } = {}) {
-  const parts = [];
-  if (system && system.trim()) {
-    parts.push(`<SYSTEM_INSTRUCTIONS>\n${system.trim()}\n</SYSTEM_INSTRUCTIONS>`);
-  }
+export const AGY_MAX_PROMPT_CHARS = 28000;
+
+function clipKeepHeadTail(text, maxLen) {
+  const s = String(text || '').trim();
+  if (s.length <= maxLen) return s;
+  if (maxLen < 120) return s.slice(0, Math.max(0, maxLen));
+  const sep = '\n…（中间过长已省略）…\n';
+  const avail = maxLen - sep.length;
+  const headLen = Math.floor(avail * 0.45);
+  const tailLen = avail - headLen;
+  return `${s.slice(0, headLen)}${sep}${s.slice(-tailLen)}`;
+}
+
+export function buildAgyPrompt({ system = '', messages = [], maxChars = AGY_MAX_PROMPT_CHARS } = {}) {
+  const limit = Math.max(2000, Number(maxChars) || AGY_MAX_PROMPT_CHARS);
+  const footer = '请直接以小鲸的身份回复 <CURRENT_MESSAGE>。只输出回复正文，不要调用任何工具、不要读写文件、不要输出 XML 标签或解释。';
   const clean = (messages || []).filter((m) => m && m.role && m.content != null);
   const history = clean.slice(0, -1);
   const latest = clean[clean.length - 1];
 
-  if (history.length) {
-    const histLines = history.map((m) => `${m.role === 'assistant' ? '小鲸' : '对方'}：${String(m.content).trim()}`);
-    parts.push(`<CONVERSATION_HISTORY>\n${histLines.join('\n')}\n</CONVERSATION_HISTORY>`);
+  // 1) 优先保留 <CURRENT_MESSAGE>（最新用户输入 / 最新工具输出绝不可被尾部截断！）
+  const latestMax = Math.min(12000, Math.floor(limit * 0.45));
+  const latestText = latest ? clipKeepHeadTail(latest.content, latestMax) : '';
+  const latestBlock = latestText ? `<CURRENT_MESSAGE>\n${latestText}\n</CURRENT_MESSAGE>` : '';
+
+  // 2) 其次保留 <SYSTEM_INSTRUCTIONS>（为最新历史留出至少 2400 字符余量）
+  const reservedForFixed = footer.length + latestBlock.length + 120;
+  const sysMax = Math.max(1200, Math.min(14000, limit - reservedForFixed - (history.length ? 2400 : 0)));
+  const sysText = system && system.trim() ? clipKeepHeadTail(system.trim(), sysMax) : '';
+  const sysBlock = sysText ? `<SYSTEM_INSTRUCTIONS>\n${sysText}\n</SYSTEM_INSTRUCTIONS>` : '';
+
+  // 3) 剩余预算从最新往最旧填充 <CONVERSATION_HISTORY>（同时尽量保留第 1 条原始任务目标）
+  let histBlock = '';
+  const histBudget = limit - footer.length - latestBlock.length - sysBlock.length - 80;
+  if (history.length && histBudget > 200) {
+    const formatLine = (m) => `${m.role === 'assistant' ? '小鲸' : '对方'}：${String(m.content).trim()}`;
+    const allLines = history.map(formatLine);
+    const fullJoined = allLines.join('\n');
+    if (fullJoined.length <= histBudget) {
+      histBlock = `<CONVERSATION_HISTORY>\n${fullJoined}\n</CONVERSATION_HISTORY>`;
+    } else {
+      const pickedTail = [];
+      let used = 0;
+      const firstLine = allLines.length > 2 ? clipKeepHeadTail(allLines[0], Math.min(1200, Math.floor(histBudget * 0.2))) : '';
+      const omitMarker = '…（更早的对话已省略，保留最初任务与最新进展）…';
+      const headReserve = firstLine ? firstLine.length + omitMarker.length + 4 : omitMarker.length + 2;
+      const tailBudget = Math.max(200, histBudget - headReserve);
+      for (let i = allLines.length - 1; i >= (firstLine ? 1 : 0); i -= 1) {
+        const line = allLines[i].length > Math.floor(tailBudget * 0.65)
+          ? clipKeepHeadTail(allLines[i], Math.floor(tailBudget * 0.65))
+          : allLines[i];
+        if (used + line.length + 1 > tailBudget) {
+          if (!pickedTail.length) pickedTail.unshift(clipKeepHeadTail(line, tailBudget));
+          break;
+        }
+        pickedTail.unshift(line);
+        used += line.length + 1;
+      }
+      const assembled = firstLine ? [firstLine, omitMarker, ...pickedTail] : [omitMarker, ...pickedTail];
+      histBlock = `<CONVERSATION_HISTORY>\n${assembled.join('\n')}\n</CONVERSATION_HISTORY>`;
+    }
   }
-  if (latest) {
-    parts.push(`<CURRENT_MESSAGE>\n${String(latest.content).trim()}\n</CURRENT_MESSAGE>`);
-  }
-  parts.push('请直接以小鲸的身份回复 <CURRENT_MESSAGE>。只输出回复正文，不要调用任何工具、不要读写文件、不要输出 XML 标签或解释。');
+
+  const parts = [sysBlock, histBlock, latestBlock, footer].filter(Boolean);
   return `${parts.join('\n\n')}\n`;
 }
 
@@ -176,9 +223,8 @@ export async function runAgyChat({
 
   const bin = resolved.bin || 'agy';
   const model = String(provider.model || 'gemini-4-hydrogen-low').trim();
-  const rawPrompt = buildAgyPrompt({ system, messages });
-  // Windows CreateProcessW 命令行上限 32,767 字符，安全截断避免超长报错
-  const promptText = rawPrompt.length > 24000 ? `${rawPrompt.slice(0, 23980)}\n` : rawPrompt;
+  // Windows CreateProcessW 命令行上限 32,767 字符；由 buildAgyPrompt 智能裁剪中段旧历史，确保 system 与最新工具输出绝不被截断
+  const promptText = buildAgyPrompt({ system, messages, maxChars: AGY_MAX_PROMPT_CHARS });
   const effectiveTimeoutMs = Math.min(Math.max(15000, Number(timeoutMs) || 55000), 90000);
   const sec = Math.max(15, Math.round(effectiveTimeoutMs / 1000));
   const args = [
