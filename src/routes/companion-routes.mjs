@@ -93,6 +93,7 @@ export function createCompanionRoutes({
         dataUrl: body.dataUrl || '',
         name: body.name || '',
         tags: body.tags || [],
+        public: body.public === true,
         autoTag: body.autoTag !== false,
       });
       traceHub.record({ channel: 'system', stage: 'info', summary: `新增表情包：${item.name}（标签：${item.tags.join('、')}）` });

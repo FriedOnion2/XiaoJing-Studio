@@ -33,7 +33,7 @@ import {
   evolveLinkedMemoriesOnDb,
   formatProvenanceStamp,
   planMemoryRecallBudget,
-  searchVideoResources,
+  searchVideoResources, canRecallOwnerVideo,
 } from './memory-v2.mjs';
 import { runCachedLocalGraphPpr } from './memory-graph-ppr.mjs';
 import { autoArchiveStaleLowTrustOnDb, consolidateLowTrustDuplicatesOnDb } from './memory-metabolism.mjs';
@@ -915,8 +915,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     tryPush(lowHeader, [...lowActive.slice(0, effectiveLimit), ...lowArchived.slice(0, 1)], Math.floor(effectiveMaxChars * 0.75), '【/低信任只读参考区】');
 
     // MIRIX 多模态视频 Resource Memory 回查（仅私域，群聊严禁穿透）
-    const isPrivateViewer = Array.isArray(viewer?.privateKeys) && viewer.privateKeys.length > 0 && !viewer?.groupId;
-    if (!localOnly && isPrivateViewer && q.length >= 2 && used + 140 < effectiveMaxChars) {
+    if (!localOnly && canRecallOwnerVideo(viewer, cfg.qq?.ownerQQ) && q.length >= 2 && used + 140 < effectiveMaxChars) {
       const vidHits = searchVideoResources(configStore.dataDir, q, { limit: 2 });
       if (vidHits.length) {
         const vh = '【已看过的视频记忆（MIRIX 资源回溯）】';
@@ -1267,6 +1266,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     platform = 'cross',
     scopeKey = 'pet',
     pinned = false,
+    publishable,
     firstMet = false,
     anchor = false,
     emotional = false,
@@ -1303,6 +1303,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       ...(speaker && { speaker }),
       ...(evidenceType && { evidenceType }),
       ...(utterances?.length && { utterances }),
+      ...(allowAnchor && typeof publishable === 'boolean' ? { publishable } : {}),
       pinned: allowAnchor ? Boolean(pinned) : false,
       ...(allowAnchor && firstMet ? { firstMet: true } : {}),
       ...(allowAnchor && anchor ? { anchor: true } : {}),

@@ -290,6 +290,20 @@
     }
   }
 
+  const voice = window.__xjVoiceController = { active: null, listening: false, pending: [] };
+
+  function flushVoice() {
+    if (state.chatSending || !voice.pending.length) return;
+    const input = $('chatInput');
+    const phrase = voice.pending.splice(0).join(' ');
+    if (!state.voiceCall || input.value.trim() || readingImages || state.pendingImages.length) {
+      input.value = [input.value, phrase].filter(Boolean).join(' ');
+      return;
+    }
+    input.value = phrase;
+    void sendChatMessage();
+  }
+
   function scheduleVoiceListen() {
     if (!state.voiceCall || state.chatSending || !state.recognition) return;
     const player = $('chatAudioPlayer');
@@ -300,26 +314,34 @@
       }
       return;
     }
-    try { state.recognition.start(); } catch {}
+    if (voice.listening) return;
+    try { state.recognition.start(); voice.listening = true; } catch (error) {
+      if (error.name !== 'InvalidStateError') { toggleVoiceCall(); showToast(error.message, true); }
+    }
   }
 
   function toggleVoiceCall() {
     const button = $('btnVoiceCall');
     if (state.voiceCall) {
       state.voiceCall = false;
-      try { state.recognition?.stop(); } catch {}
+      const rec = state.recognition;
+      if (voice.listening) {
+        try { rec.abort(); } catch { voice.active = null; voice.listening = false; }
+      } else voice.active = null;
       state.recognition = null;
       $('chatAudioPlayer')?.pause();
       if ('speechSynthesis' in window) window.speechSynthesis.cancel();
       button?.classList.remove('on'); button?.setAttribute('aria-pressed', 'false');
       return;
     }
+    if (voice.active) { showToast('请先结束单次录音'); return; }
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Recognition) { showToast('当前浏览器不支持实时语音识别，请使用支持 SpeechRecognition 的浏览器。', true); return; }
     try {
       const rec = new Recognition();
       rec.lang = 'zh-CN'; rec.continuous = true; rec.interimResults = true;
       rec.onresult = (event) => {
+        if (!state.voiceCall || voice.active !== rec) return;
         let phrase = '';
         for (let i = event.resultIndex || 0; i < event.results.length; i++) {
           if (!event.results[i].isFinal && event.results[i][0]?.transcript?.trim()) {
@@ -329,19 +351,24 @@
           if (event.results[i].isFinal) phrase += event.results[i][0]?.transcript || '';
         }
         phrase = phrase.trim();
-        if (!phrase || state.chatSending) return;
+        if (!phrase) return;
         $('chatAudioPlayer')?.pause();
         if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-        $('chatInput').value = phrase;
-        void sendChatMessage();
+        voice.pending.push(phrase);
+        flushVoice();
       };
       rec.onerror = (event) => { if (state.voiceCall && event.error !== 'no-speech' && event.error !== 'aborted') showToast(`语音识别暂不可用：${event.error}`, true); };
-      rec.onend = () => { if (state.voiceCall) setTimeout(scheduleVoiceListen, 250); };
-      state.recognition = rec; state.voiceCall = true;
+      rec.onend = () => {
+        if (voice.active !== rec) return;
+        voice.listening = false;
+        if (state.voiceCall) setTimeout(scheduleVoiceListen, 250);
+        else voice.active = null;
+      };
+      voice.active = state.recognition = rec; state.voiceCall = true;
       $('chkChatVoice').checked = true;
       button?.classList.add('on'); button?.setAttribute('aria-pressed', 'true');
       scheduleVoiceListen();
-    } catch (error) { state.voiceCall = false; state.recognition = null; showToast(`无法启动语音通话：${error.message}`, true); }
+    } catch (error) { voice.active = null; state.voiceCall = false; state.recognition = null; showToast(`无法启动语音通话：${error.message}`, true); }
   }
 
   function agentPillText(agent) {
@@ -469,6 +496,7 @@
     if (!metaText) metaEl.classList.add('hidden');
     div.appendChild(metaEl);
     box.appendChild(div);
+    while (box.childElementCount > 160) box.firstElementChild.remove();
     box.scrollTop = box.scrollHeight;
     return { div, bodyEl, metaEl };
   }
@@ -656,6 +684,7 @@
       state.chatSending = false;
       $('btnSendChat').disabled = false;
       input.focus();
+      flushVoice();
       if (state.voiceCall && !state.chatSending) scheduleVoiceListen();
     }
   }

@@ -69,7 +69,8 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
       steps: 0, lastTool: '', files: [], controller: new AbortController() };
     jobs.set(t.id, t);
     const { signal } = t.controller;
-    let lastReport = t.startedAt;
+    let reportedPreview = false;
+    let finalAttempted = false;
     async function deliver(text, imagePath) {
       signal.throwIfAborted();
       const owner = configStore?.load?.()?.qq?.ownerQQ;
@@ -94,13 +95,14 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
             t.lastOk = row.ok;
             if (!row.ok) return;
             t.files = [...new Set([...t.files, ...(row.files || [])])];
-            const progress = { blender_run: '刚跑完一轮 Blender，我再看看效果。', godot_run: 'Godot 这轮检查过了，我接着往下做。',
-              desk_write: row.files?.length && '刚把这一版存到书桌上了，我接着弄。' }[row.name];
-            if (!progress || Date.now() - lastReport < 60000) return;
-            lastReport = Date.now();
+            if (reportedPreview) return;
+            const preview = row.files?.find(file => imageStamp(desk, file, t.startedAt));
+            if (!preview) return;
+            reportedPreview = true;
+            const progress = '第一版出来了，给你看看。';
             try {
               if (onMilestone) await onMilestone(progress, snapshot(t), signal);
-              else await deliver(progress);
+              else await deliver(progress, preview);
             } catch (error) { traceHub?.record({ channel: 'qq', stage: 'info', summary: '进展发送失败 ' + error.message }); }
           },
         });
@@ -108,12 +110,14 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
         const text = String(result.text || '').replace(/\[\[\s*(?:SEND_IMAGE|TOOL|STICKER):[\s\S]*?\]\]/gi, '').trim();
         const file = result.latestImg;
         const imagePath = file && result.imageStamp && imageStamp(desk, file, t.startedAt) === result.imageStamp ? file : undefined;
+        finalAttempted = true;
         await deliver(text || (imagePath ? '老爹，看看这一版。' : '这次没拿到可交付的结果。'), imagePath);
         signal.throwIfAborted();
         t.status = result.stalled ? 'failed' : (result.budgetExhausted || result.exhausted) ? 'paused_budget' : 'completed';
       } catch (error) {
         if (!signal.aborted) {
           t.status = 'failed';
+          if (!finalAttempted) await deliver('这次没能继续做下去，任务已经停了。').catch(() => {});
           t.error = String(error.message || error).slice(0, 300);
           traceHub?.record({ channel: 'qq', stage: 'info', summary: '后台任务失败 ' + t.id });
         }

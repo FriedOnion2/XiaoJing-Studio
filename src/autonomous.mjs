@@ -629,7 +629,7 @@ export function createAutonomousLoop({
         traceHub.record({ correlationId: corrId, channel: 'autonomous', stage: 'info', level: 'warn', summary: `夜间做梦日记巩固失败：${String(err?.message || err).slice(0, 120)}` });
       }
       // 每日凌晨自动原地更新公开记忆胶囊（强脱敏自检通过才允许上传，每日幂等一次）
-      if (cfg.memory?.autoPublishLegacyDaily === true) {
+      if (cfg.memory?.autoPublishLegacyDaily === true && cfg.memory?.localArchiveOnly !== true) {
         try {
           const legacyStateFile = path.join(configStore.dataDir, 'legacy-capsule-state.json');
           const legacyState = fs.existsSync(legacyStateFile)

@@ -29,7 +29,7 @@ import {
 import { gatherAutoOnlineContext, smartSearchHint } from './auto-grounding.mjs';
 import { runChatWithProactiveSearch } from './proactive-search.mjs';
 import { hasImageSourceIntent } from './image-source.mjs';
-import { loadOutboundImage, prepareOutboundImages } from './outbound-image.mjs';
+import { groupImageAllowed, loadOutboundImage, prepareOutboundImages } from './outbound-image.mjs';
 import { parseIntentDirectives, parseMoodDirectives, parseMemoDirectives } from './persona-autonomy.mjs';
 import { expandCoreferenceRecallQuery } from './memory.mjs';
 import { extractStickerDirectives } from './sticker-store.mjs';
@@ -603,6 +603,11 @@ export function createQqOneBotService({
         ? await resolveImageRefsToInputs(effectiveRefs)
         : { urls: [], localFiles: [] };
 
+      const groupImages = isGroup ? {
+        files: resolvedImgs.localFiles, cacheDir: qq.imageCacheDir, dataDir: configStore.dataDir,
+        privateDesk: cfg.desk?.rootDir || path.join(configStore.dataDir, 'xiaojing-desk'),
+      } : null;
+      if (groupImages) resolvedImgs.localFiles = groupImages.files.filter(file => groupImageAllowed(file, groupImages));
       let imageContext = '';
       let visDescription = '';
       const visKey = [...resolvedImgs.urls, ...resolvedImgs.localFiles].join('|');
@@ -752,7 +757,7 @@ export function createQqOneBotService({
         ? reconsiderMemoryContext({ queryText: plainText, mood: curMood, openLoopsBlock: rawOpenLoopsBlock, channel: 'qq_private' })
         : { openLoopsBlock: '' };
       const autonomyBlock = isOwnerPrivate ? (personaAutonomy?.buildPromptBlock?.({ queryText: plainText, includePrivate: true }) || '') : '';
-      const stickerHint = stickerStore?.buildStickerPromptHint?.() || '';
+      const stickerHint = stickerStore?.buildStickerPromptHint?.({ publicOnly: isGroup }) || '';
       const gate = gateChatMemory(recalled, {
         autonomyBlock, semanticObs, interestSelf, browseDigest, openLoops: gatedMem.openLoopsBlock, crossDigest, vaultBridge,
       }, {
@@ -837,11 +842,11 @@ export function createQqOneBotService({
       // Untrusted chats cannot execute or echo model-generated private calls.
       if (!isOwnerPrivate && /\[\[\s*TOOL:/i.test(result.text)) return;
       const stkOut = extractStickerDirectives(result.text);
-      const imgOut = await prepareOutboundImages(stkOut.cleanText, { dataDir: configStore.dataDir, fetchImpl, lookupImpl,
+      const imgOut = await prepareOutboundImages(stkOut.cleanText, { groupImages, dataDir: configStore.dataDir, fetchImpl, lookupImpl,
         deskRoot: isOwnerPrivate ? cfg.desk?.rootDir || path.join(configStore.dataDir, 'xiaojing-desk') : undefined });
       if (stickerStore && stkOut.tags.length) {
         for (const tag of stkOut.tags.slice(0, 1)) {
-          const hit = stickerStore.matchSticker(tag);
+          const hit = stickerStore.matchSticker(tag, { publicOnly: isGroup });
           if (hit?.buffer) imgOut.images.push({ buffer: hit.buffer, mime: hit.mime, fileName: hit.file });
         }
       }

@@ -520,21 +520,23 @@ export async function runChatWithProactiveSearch({
   const isGroupCtx = personaChannel === 'qq_group' || channel === 'qq_group';
   const privateAgent = channel === 'direct' || (channel === 'qq' && personaChannel === 'qq_private');
   const legacyOnlyIntent = /(?:发到群|群里发|群里说|转达给群|自修|自我修复|回滚快照|审批提案|查.*冷档案|看.*本地视频)/i.test(String(userText || ''));
-  const mountToolbox = Boolean(agentToolbox && !isGroupCtx && privateAgent && (
+  const isExplicitWork = Boolean(agentToolbox && !isGroupCtx && privateAgent && (
     wantsAgentTask(userText)
     || wantsAgentFollowup(userText, messages)
     || agentToolbox.hasMatchingSkill?.(userText)
-    || (agentToolbox.isFreeMode?.() && !legacyOnlyIntent)
   ));
+  const mountToolbox = isExplicitWork || (privateAgent && !isGroupCtx && !legacyOnlyIntent && agentToolbox?.isFreeMode?.());
   if (mountToolbox) {
     const promptPack = personaEngine.buildSystemPrompt({
       channel: personaChannel, useAgentTools: true, memoryBlock, extraContext: initialOnline?.text || '', queryText: queryText || userText,
     });
-    const isExplicitWork = Boolean(wantsAgentTask(userText) || wantsAgentFollowup(userText, messages) || agentToolbox.hasMatchingSkill?.(userText));
+    const shortText = String(userText || '').trim();
+    const compactToolPrompt = !isExplicitWork && shortText.length > 0 && [...shortText].length <= 25 &&
+      !/工具|文件|创作|搜索|代码|项目|提醒|论文|书桌|任务|日程|闹钟|技能|模型|渲染|游戏|脚本|程序|网页|网站|联网|新闻|天气|视频|资料|图片|表情包|记忆|笔记|报告|链接|浏览|打开|运行|执行|分析|调研|整理|生成|制作|保存|下载|帮我|继续|查|搜|写|画|读|改|做个|发给|blender|godot|zotero|mcp|https?|[.][a-z]{1,6}\b/i.test(shortText);
     let toolCallRound = 0;
     // Buffer intermediate calls, including on the direct SSE route.
     const result = await agentToolbox.runToolLoop({
-      messages, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
+      messages, compactToolPrompt, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
       systemPrompt: promptPack.prompt,
       onProgressText, ...(channel === 'qq' ? { turnSignal: signal } : { signal }),
       llmChat: opts => {

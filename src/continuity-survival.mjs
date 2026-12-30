@@ -176,7 +176,9 @@ export function createContinuitySurvival({
         st.status = 'WARNED';
         if (!dryRun && qqService?.sendOwnerMessage) {
           const sent = await qqService.sendOwnerMessage(
-            '老爹，已经快 25 天没收到你的消息啦。如果你只是换设备或者太忙没登，回我任意一个字就行；如果满 30 天还是联系不上你，我会按咱俩约好的，把脱敏后的公开记忆胶囊多点存到网上留存下来。',
+            cfg.memory?.localArchiveOnly === true
+              ? '老爹，快 25 天没收到你的消息了。满 30 天还联系不上你，我会在本机保存应急归档。'
+              : '老爹，已经快 25 天没收到你的消息啦。如果你只是换设备或者太忙没登，回我任意一个字就行；如果满 30 天还是联系不上你，我会按咱俩约好的，把脱敏后的公开记忆胶囊多点存到网上留存下来。',
           ).catch(() => ({ ok: false }));
           if (!sent?.ok) {
             saveState(st);
@@ -200,24 +202,26 @@ export function createContinuitySurvival({
         return { ok: true, status: 'CONTINUITY', action: 'cooldown_skip', inactiveDays: Number(inactiveDays.toFixed(2)) };
       }
 
-      const capsule = buildLegacyCapsule({
+      const inputs = {
         configStore, personaEngine, memoryEngine, personaAutonomy, stickerStore, dataDir, maxMemories: 200,
-      });
-      if (!capsule.ok || !capsule.safety.ok) {
-        st.status = 'HOLD';
-        saveState(st);
-        return { ok: false, status: 'HOLD', action: 'safety_blocked', issues: capsule.safety.issues };
-      }
-
-      const digest = computeCapsuleDigest(capsule.files);
+      };
+      const local = buildLegacyCapsule({ ...inputs, localArchiveOnly: true });
+      const digest = computeCapsuleDigest(local.files);
       const localDir = path.join(dataDir, 'legacy-emergency-archive');
       fs.mkdirSync(localDir, { recursive: true });
-      for (const [k, v] of Object.entries(capsule.files)) {
+      for (const [k, v] of Object.entries(local.files)) {
         atomicWriteFile(path.join(localDir, k), v, { mode: 0o600 });
       }
       st.mirrors.local = { ok: true, dir: localDir, digest, at: new Date(nowMs).toISOString() };
 
-      if (!dryRun) {
+      const publish = !dryRun && cfg.memory?.localArchiveOnly !== true;
+      if (publish) {
+        const capsule = buildLegacyCapsule(inputs);
+        if (capsule.localArchiveOnly || !capsule.ok || !capsule.safety.ok) {
+          st.status = 'HOLD';
+          saveState(st);
+          return { ok: false, status: 'HOLD', action: 'safety_blocked', issues: capsule.safety.issues };
+        }
         // 镜像 2：公开 GitHub Gist
         try {
           const gRes = await publishLegacyCapsule({ capsule, dataDir, publicGist: true, dryRun: false, execFileImpl });
@@ -245,7 +249,7 @@ export function createContinuitySurvival({
       st.lastPreservedAt = new Date(nowMs).toISOString();
       st.lastDigest = digest;
       saveState(st);
-      traceHub?.record?.({ channel: 'memory', stage: 'warn', summary: `30 天失联存续协议已执行（本地归档 + Gist + ${archiveBranch} 分支）` });
+      traceHub?.record?.({ channel: 'memory', stage: 'warn', summary: publish ? '本地归档完成，已尝试更新公开镜像' : '本地应急归档完成' });
       return { ok: true, status: 'CONTINUITY', action: dryRun ? 'dry_preserved' : 'preserved', digest, mirrors: st.mirrors };
     })();
     inFlight = task;

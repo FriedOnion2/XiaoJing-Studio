@@ -172,6 +172,14 @@ export function evolveLinkedMemoriesOnDb(db, {
 }
 
 /** 5. MIRIX：检索已观看视频的多模态 Resource Memory 索引 */
+
+export function canRecallOwnerVideo(viewer, ownerQQ) {
+  const keys = viewer?.privateKeys;
+  const owner = String(ownerQQ || '').trim();
+  return !viewer?.groupId && Array.isArray(keys) && keys.length > 0 &&
+    keys.every(key => key === 'direct' || key === 'pet' || (owner && key === 'private:' + owner));
+}
+
 export function searchVideoResources(dataDir, query, { limit = 2 } = {}) {
   const q = String(query || '').trim();
   if (!dataDir || q.length < 2) return [];

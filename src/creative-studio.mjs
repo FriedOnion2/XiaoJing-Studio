@@ -16,7 +16,14 @@ function safeEnv() {
   return env;
 }
 
-function findExe(names, extraGlobs = []) {
+const exeCache = new Map();
+function findExe(names, extraGlobs = [], refresh = false) {
+  const key = JSON.stringify([names, extraGlobs]);
+  if (refresh || !exeCache.has(key)) exeCache.set(key, probeExe(names, extraGlobs));
+  return exeCache.get(key);
+}
+
+function probeExe(names, extraGlobs) {
   const dirs = (process.env.PATH || '').split(';').filter(Boolean);
   const localApp = process.env.LOCALAPPDATA || '';
   if (localApp) dirs.push(path.join(localApp, 'Microsoft', 'WinGet', 'Links'));
@@ -102,12 +109,18 @@ function toBibTeX(items) {
 }
 
 export function createCreativeStudio({ desk, heavyScheduler = createHeavyScheduler(), fetchImpl = globalThis.fetch, traceHub = null } = {}) {
-  function status() {
+  const lastSuccess = {};
+  function status({ refresh = false } = {}) {
     return {
-      blender: findExe(['blender.exe']),
-      godot: findExe(['godot_console.exe', 'godot.exe', 'Godot_v*_win64_console.exe', 'Godot_v*_win64.exe']),
-      zotero: findExe(['zotero.exe'], ['C:\\Program Files\\Zotero\\zotero.exe', 'C:\\Program Files (x86)\\Zotero\\zotero.exe']),
+      blender: findExe(['blender.exe'], [], refresh),
+      godot: findExe(['godot_console.exe', 'godot.exe', 'Godot_v*_win64_console.exe', 'Godot_v*_win64.exe'], [], refresh),
+      zotero: findExe(['zotero.exe'], ['C:\\Program Files\\Zotero\\zotero.exe', 'C:\\Program Files (x86)\\Zotero\\zotero.exe'], refresh),
     };
+  }
+
+  function getStudioHealth(options) {
+    return Object.fromEntries(Object.entries(status(options)).map(([name, path]) =>
+      [name, { path, available: Boolean(path), lastSuccessAt: lastSuccess[name] || null }]));
   }
 
   async function runBlender({ scriptPath, outputImage = '', timeoutMs = 60000, signal } = {}) {
@@ -115,7 +128,7 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
     if (!bin) throw Error('未检测到 Blender，请先安装 Blender');
     if (!scriptPath || !String(scriptPath).toLowerCase().endsWith('.py')) throw Error('需要书桌内的 .py Blender 脚本路径');
     const abs = desk.resolveSafePath(String(scriptPath));
-    const code = desk.readFile(String(scriptPath), { maxChars: 256 * 1024 });
+    const code = desk.readFile(String(scriptPath), { maxChars: 512 * 1024 });
     if (!scanCodeSafety(code, { isSkill: true }).ok || BLENDER_DENY.test(code)) throw Error('Blender 脚本安全扫描未通过');
     const args = ['--background', '--factory-startup', '--python-exit-code', '1'];
     let absOut, before;
@@ -136,6 +149,7 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
         res.error = 'Blender 未生成新的非空目标图片';
       } else res.path = outputImage;
     }
+    if (res.ok) lastSuccess.blender = new Date().toISOString();
     traceHub?.record({ channel: 'system', stage: 'info', summary: `Blender 执行${res.ok ? '成功' : '失败'} (${res.durationMs}ms)`, meta: { scriptPath } });
     return res;
   }
@@ -148,6 +162,8 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
     const args = ['--headless', '--path', absProj];
     if (scriptPath) {
       const absScript = desk.resolveSafePath(String(scriptPath));
+      const code = desk.readFile(String(scriptPath), { maxChars: 512 * 1024 });
+      if (!scanCodeSafety(code, { isSkill: true }).ok) throw Error('Godot 脚本安全扫描未通过');
       args.push('--script', absScript);
       if (checkOnly !== false) args.push('--check-only');
       args.push('--quit');
@@ -155,6 +171,7 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
       args.push('--import', '--quit');
     }
     const res = await runHeadless(bin, args, { cwd: absProj, signal, timeoutMs: Math.min(Number(timeoutMs) || 30000, 90000) });
+    if (res.ok) lastSuccess.godot = new Date().toISOString();
     traceHub?.record({ channel: 'system', stage: 'info', summary: `Godot 校验${res.ok ? '成功' : '失败'} (${res.durationMs}ms)`, meta: { projectDir } });
     return res;
   }
@@ -182,6 +199,7 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
       try {
         const r = await fetchImpl('http://127.0.0.1:23119/api/users/0/items?limit=1', { signal: AbortSignal.timeout(1500) });
         localApi = r.ok;
+        if (localApi) lastSuccess.zotero = new Date().toISOString();
       } catch {}
       return { ok: true, zoteroExe: Boolean(status().zotero), localApi, deskPaperCount: readLib().length, bibPath };
     }
@@ -216,5 +234,5 @@ export function createCreativeStudio({ desk, heavyScheduler = createHeavySchedul
     const signal = context.signal ?? args.signal;
     return heavyScheduler.run(() => execute({ ...args, signal }), { signal, autonomous: context.autonomous });
   };
-  return { status, runBlender: scheduled(runBlender), runGodot: scheduled(runGodot), manageZotero };
+  return { status, getStudioHealth, runBlender: scheduled(runBlender), runGodot: scheduled(runGodot), manageZotero };
 }

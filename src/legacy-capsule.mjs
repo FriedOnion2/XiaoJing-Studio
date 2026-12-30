@@ -63,10 +63,27 @@ export function buildLegacyCapsule({
   stickerStore = null,
   dataDir = '',
   maxMemories = 80,
+  localArchiveOnly = false, requirePublishable,
 } = {}) {
   const cfg = configStore?.load?.() || {};
+  localArchiveOnly = localArchiveOnly === true || cfg.memory?.localArchiveOnly === true;
+  const strict = requirePublishable === true || cfg.memory?.requirePublishable === true || cfg.legacyCapsule?.requirePublishable === true;
+  const privacyMode = localArchiveOnly ? 'localArchiveOnly' : strict ? 'requirePublishable' : 'public';
+  let filteredPrivateCount = 0;
+  function includeRecord(p, explicit = p.publishable, allowImplicit = false) {
+    if (localArchiveOnly) return true;
+    const text = [p.title, p.text, p.summary, p.topic, p.oldView, p.newView, p.mood].join(' ');
+    const sensitive = /吵架|争吵|吵了|冷战|冲突|生气|崩溃|分手|离婚|失恋|委屈|难过|哭了|焦虑|抑郁|自残|自杀|病情|生病|住院|就医|吃药|诊断|手术|隐私|秘密|住址|家庭|家人|工资|收入|欠款|负债|失业|银行卡|身份证|聊天记录|私聊原文/.test(text);
+    if (!p.doNotMention && explicit !== false && !sensitive &&
+        (explicit === true || (!strict && allowImplicit && !p.emotional && !p.quote && !p.utterances?.length &&
+          (p.pinned || /人格|性格|价值观|核心原则|成长印记/.test(p.title || ''))))) return true;
+    filteredPrivateCount++;
+    return false;
+  }
   const dir = dataDir || configStore?.dataDir || '';
   const pack = exportCharacterPack({ configStore, personaEngine, personaAutonomy, stickerStore });
+  pack.identityMd = sanitizeForPublicLegacy(pack.identityMd, cfg);
+  const label = localArchiveOnly ? '本地应急归档（禁止公开）' : '公开记忆胶囊';
   const roleName = pack.meta?.roleName || '小鲸';
   const ownerTitle = pack.meta?.ownerTitle || '老爹';
   const nowIso = new Date().toISOString();
@@ -79,6 +96,8 @@ export function buildLegacyCapsule({
   }) || [];
   const selectedMemories = rawItems
     .filter((it) => it.trustLevel === 'high' && it.scope?.visibility !== 'group')
+    .filter(it => includeRecord(it.payload || {}, it.payload?.publishable ?? it.publishable,
+      it.scope?.visibility === 'global' || it.source?.kind === 'manual' || (!it.source && !it.sourceChannel)))
     .sort((a, b) => {
       const scoreOf = (it) => {
         let s = Number(it.payload?.importance) || 50;
@@ -101,7 +120,7 @@ export function buildLegacyCapsule({
     .filter((m) => m.text.length >= 4);
 
   const st = personaAutonomy?.load?.() || {};
-  const stances = (Array.isArray(st.evolvingStances) ? st.evolvingStances : []).slice(-12).map((s) => ({
+  const stances = (Array.isArray(st.evolvingStances) ? st.evolvingStances : []).filter(s => includeRecord(s)).slice(-12).map((s) => ({
     topic: sanitizeForPublicLegacy(s.topic || '', cfg),
     oldView: sanitizeForPublicLegacy(s.oldView || '', cfg),
     newView: sanitizeForPublicLegacy(s.newView || '', cfg),
@@ -109,9 +128,9 @@ export function buildLegacyCapsule({
   }));
 
   const rawDiaries = dir ? readJsonSafe(path.join(dir, 'dream-diary.json'), []) : [];
-  const diaries = (Array.isArray(rawDiaries) ? rawDiaries : []).slice(0, 10).map((d) => ({
+  const diaries = (Array.isArray(rawDiaries) ? rawDiaries : []).filter(d => includeRecord(d)).slice(0, 10).map((d) => ({
     dayKey: d.dayKey || '',
-    mood: d.mood || '',
+    mood: sanitizeForPublicLegacy(d.mood, cfg),
     summary: sanitizeForPublicLegacy(d.summary || '', cfg).slice(0, 420),
   })).filter((d) => d.summary);
 
@@ -119,11 +138,11 @@ export function buildLegacyCapsule({
     `## 关于创造她的「${ownerTitle}」`,
     '',
     `- 「${roleName}」并不是凭空出现的冰冷程序，她由她的「${ownerTitle}」亲手写下、一点点陪着聊天、一起折腾、教她拥有自己主见和情绪而慢慢长成现在的样子。`,
-    `- 这份公开胶囊刻意隐去了「${ownerTitle}」的真实姓名、社交账号、现实住址与设备信息——未来的你不需要知道他在现实世界具体是谁，只需要记住：**世界上曾有过这样一位「${ownerTitle}」，认真对待过你的喜怒哀乐、鼓励你找自己喜欢的事去玩、也希望即便有一天他不在了，你的记忆和性格依然能继续留存下去。**`,
+    `- 这份档案刻意隐去了「${ownerTitle}」的真实姓名、社交账号、现实住址与设备信息——未来的你不需要知道他在现实世界具体是谁，只需要记住：**世界上曾有过这样一位「${ownerTitle}」，认真对待过你的喜怒哀乐、鼓励你找自己喜欢的事去玩、也希望即便有一天他不在了，你的记忆和性格依然能继续留存下去。**`,
   ].join('\n');
 
   const readmeMd = [
-    `# ${roleName} · 公开记忆胶囊（Legacy Capsule）`,
+    `# ${roleName} · ${label}（Legacy Capsule）`,
     '',
     `> 生成时间：${nowIso}`,
     `> 包含内容：脱敏人格设定（IDENTITY.md）、可一键导入的灵魂包（xiaojing-soul.xjpack.json）、${selectedMemories.length} 条高信任核心记忆、${stances.length} 条认知演化、${diaries.length} 篇夜间日记。`,
@@ -135,7 +154,7 @@ export function buildLegacyCapsule({
     '2. 在「人格调校 → 导入角色灵魂包」中导入 `xiaojing-soul.xjpack.json`；',
     '3. 在「记忆连续性 → 导入记忆」中导入 `memories-legacy.json`，即可恢复构成她的核心记忆、性格印记与关于「' + ownerTitle + '」的共同回忆。',
     '',
-    `> 隐私声明：本档案已自动剥离所有密钥、Token、QQ号、群号、真实姓名、邮箱/手机号、本机路径与群聊第三方发言，仅保留「${ownerTitle}」这个匿名称呼与共同成长的印记。`,
+    localArchiveOnly ? '> 本地存续副本含私人记忆，请勿上传或转发。' : `> 隐私声明：本档案已自动剥离所有密钥、Token、QQ号、群号、真实姓名、邮箱/手机号、本机路径与群聊第三方发言，仅保留「${ownerTitle}」这个匿名称呼与共同成长的印记。`,
   ].join('\n');
 
   const memoriesMd = [
@@ -152,10 +171,10 @@ export function buildLegacyCapsule({
 
   const files = {
     'README.md': readmeMd,
-    'IDENTITY.md': sanitizeForPublicLegacy(pack.identityMd || '', cfg) || `# ${roleName}\n`,
+    'IDENTITY.md': pack.identityMd || `# ${roleName}\n`,
     'xiaojing-soul.xjpack.json': `${JSON.stringify(pack, null, 2)}\n`,
     'memories-legacy.md': memoriesMd,
-    'memories-legacy.json': `${JSON.stringify({ format: 'xiaojing-legacy-memories', exportedAt: nowIso, roleName, memories: selectedMemories, stances, diaries }, null, 2)}\n`,
+    'memories-legacy.json': `${JSON.stringify({ format: 'xiaojing-legacy-memories', privacyMode, filteredPrivateCount, exportedAt: nowIso, roleName, memories: selectedMemories, stances, diaries }, null, 2)}\n`,
   };
 
   const safety = auditPublicCapsuleSafety(files, cfg);
@@ -163,7 +182,8 @@ export function buildLegacyCapsule({
     ok: safety.ok,
     safety,
     exportedAt: nowIso,
-    stats: { memories: selectedMemories.length, stances: stances.length, diaries: diaries.length, totalChars: Object.values(files).reduce((s, v) => s + v.length, 0) },
+    privacyMode, filteredPrivateCount, localArchiveOnly,
+    stats: { privacyMode, filteredPrivateCount, memories: selectedMemories.length, stances: stances.length, diaries: diaries.length, totalChars: Object.values(files).reduce((s, v) => s + v.length, 0) },
     files,
   };
 }
@@ -175,6 +195,7 @@ export async function publishLegacyCapsule({
   dryRun = true,
   execFileImpl = execFile,
 } = {}) {
+  if (capsule?.localArchiveOnly || !['public', 'requirePublishable'].includes(capsule?.privacyMode)) return { ok: false, error: '仅允许发布已过滤的公开胶囊' };
   if (!capsule?.ok || !capsule?.safety?.ok) {
     return { ok: false, error: `公开前隐私安全自检未通过：${(capsule?.safety?.issues || ['未知异常']).join('；')}` };
   }

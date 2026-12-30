@@ -142,7 +142,24 @@ async function probeImageCandidate(url, { fetchImpl = globalThis.fetch, lookupIm
   }
 }
 
+// 群聊仅复用本轮已解析的 QQ 图片，禁止回退到通用本地目录。
+export function groupImageAllowed(file, { files, cacheDir, privateDesk, dataDir }) {
+  if (!file || !files.includes(file) || !path.isAbsolute(file)) return false;
+  try {
+    const real = fs.realpathSync(file);
+    if (real !== file || !fs.statSync(real).isFile()) return false;
+    const inside = root => {
+      if (!root || !fs.existsSync(root)) return false;
+      const rel = path.relative(fs.realpathSync(root), real);
+      return rel && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+    };
+    if (inside(privateDesk) || inside(path.join(dataDir, 'explore-cache')) || inside(path.join(dataDir, 'tmp'))) return false;
+    return Boolean(inside(cacheDir) || /[\\/](?:tencent files|nt_qq|napcat|llonebot|lagrange|onebot)[\\/]/i.test(real));
+  } catch { return false; }
+}
+
 export async function loadOutboundImage(target, {
+  groupImages,
   deskRoot, deskOnly = false,
   dataDir = path.join(APP_ROOT, 'data'),
   fetchImpl = globalThis.fetch,
@@ -150,6 +167,10 @@ export async function loadOutboundImage(target, {
   maxBytes = MAX_OUTBOUND_IMAGE_BYTES,
 } = {}) {
   const raw = String(target || '').trim();
+  if (groupImages && !/^https?:/i.test(raw)) {
+    if (!groupImageAllowed(raw, { ...groupImages, dataDir })) throw Error('群聊图片未经授权');
+    deskRoot = undefined;
+  }
   if (deskOnly || (deskRoot && raw && !/^https?:/i.test(raw) && !path.isAbsolute(raw) && !/^(local:|file:)/i.test(raw))) {
     if (!deskRoot) throw Error('书桌未配置');
     const img = await loadDeskImage(createXiaojingDesk({ dataDir, rootDir: deskRoot }), raw);
@@ -172,7 +193,7 @@ export async function loadOutboundImage(target, {
     const fileName = `img-${Date.now()}${magic.ext}`;
     return { buffer, mime: magic.mime, dataUrl: `data:${magic.mime};base64,${buffer.toString('base64')}`, fileName, source: 'url', url: raw };
   }
-  const safePath = isAllowedOutboundLocalImage(raw, { dataDir, deskRoot });
+  const safePath = groupImages ? raw : isAllowedOutboundLocalImage(raw, { dataDir, deskRoot });
   if (!safePath) throw new Error('本地图片不在允许发送的安全目录内');
   if (deskRoot && fs.existsSync(deskRoot)) {
     const rel = path.relative(fs.realpathSync(deskRoot), safePath);

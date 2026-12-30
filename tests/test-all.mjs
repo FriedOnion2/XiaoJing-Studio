@@ -14,6 +14,8 @@ import { registerCompanionV2FeatureTests } from './suites/companion-v2-features.
 import { registerV12FrontierTests } from './suites/v12-frontier-features.mjs';
 import { registerV163FixTests } from './suites/v163-fixes.mjs';
 
+import { registerV164Tests } from './suites/v164-security-lean.mjs';
+
 const results = [];
 const failed = [];
 async function test(name, fn) {
@@ -36,6 +38,7 @@ try {
   await registerCompanionV2FeatureTests(test);
   await registerV12FrontierTests(test);
   await registerV163FixTests(test);
+  await registerV164Tests(test);
 } finally {
   cleanupTempDirs();
 }

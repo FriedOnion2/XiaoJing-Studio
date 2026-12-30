@@ -256,33 +256,31 @@
   setTimeout(() => { void syncWatchButton(); }, 500);
 
   // ── 1. 语音输入 + 打断 ──
-  let recognition = null;
-  let recognizing = false;
-  let voiceStarting = false;
+  const voice = window.__xjVoiceController;
+  let single = null;
   function toggleVoiceInput() {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) { toast('当前浏览器内核暂不支持语音识别，请使用打字或外部语音输入法', true); return; }
+    if (!SR) { toast('当前浏览器不支持语音识别', true); return; }
+    if (single) { try { single.stop(); } catch {} return; }
+    if (voice.active) { toast('请先结束连续通话'); return; }
     stopSpeakingNow();
-    if ((recognizing || voiceStarting) && recognition) {
-      try { recognition.stop(); } catch {}
-      return;
-    }
-    voiceStarting = true;
-    recognition = new SR();
+    const recognition = new SR();
+    voice.active = single = recognition;
     recognition.lang = 'zh-CN';
     recognition.interimResults = true;
     recognition.continuous = false;
     const btn = $('btnVoiceInput');
-    recognition.onstart = () => { voiceStarting = false; recognizing = true; if (btn) btn.textContent = '⏹️ 停止录音'; };
+    recognition.onstart = () => { if (btn) btn.textContent = '⏹️ 停止录音'; };
     recognition.onresult = (ev) => {
+      if (voice.active !== recognition) return;
       let text = '';
       for (let i = 0; i < ev.results.length; i += 1) text += ev.results[i][0]?.transcript || '';
       const input = $('chatInput');
       if (input && text.trim()) input.value = text.trim();
     };
-    recognition.onerror = (ev) => { voiceStarting = false; toast(`语音识别中止：${ev.error || '未知'}`, true); };
-    recognition.onend = () => { voiceStarting = false; recognizing = false; if (btn) btn.textContent = '🎤 语音'; };
-    try { recognition.start(); } catch (err) { voiceStarting = false; toast(`启动语音识别失败：${err.message}`, true); }
+    recognition.onerror = (ev) => { toast(`语音识别中止：${ev.error || '未知'}`, true); };
+    recognition.onend = () => { if (voice.active !== recognition) return; voice.active = single = null; if (btn) btn.textContent = '🎤 语音'; };
+    try { recognition.start(); } catch (err) { recognition.onend(); toast(`启动语音识别失败：${err.message}`, true); }
   }
 
   // ── 2. 记忆演化时间线 ──
@@ -461,7 +459,8 @@
         try {
           const tags = $('stickerTagsInput')?.value?.trim() || '';
           toast('正在导入表情包并自动打标签…');
-          await api('/api/stickers', { method: 'POST', body: { dataUrl: reader.result, name: file.name.replace(/\.[^.]+$/, ''), tags } });
+          await api('/api/stickers', { method: 'POST', body: { dataUrl: reader.result, name: file.name.replace(/\.[^.]+$/, ''), tags, public: $('stickerPublic')?.checked === true } });
+          if ($('stickerPublic')) $('stickerPublic').checked = false;
           if ($('stickerTagsInput')) $('stickerTagsInput').value = '';
           toast('表情包已入库');
           void refreshStickers();

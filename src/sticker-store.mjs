@@ -54,11 +54,11 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
     atomicWriteFile(indexFile, JSON.stringify({ version: 1, items }, null, 2));
   }
 
-  function listStickers() {
-    return loadIndex().filter((it) => it?.file && fs.existsSync(path.join(dir, it.file)));
+  function listStickers({ publicOnly = false } = {}) {
+    return loadIndex().filter((it) => it?.file && (!publicOnly || it.public === true) && fs.existsSync(path.join(dir, it.file)));
   }
 
-  async function addSticker({ dataUrl = '', name = '', tags = [], keywords = [], autoTag = true } = {}) {
+  async function addSticker({ dataUrl = '', name = '', tags = [], keywords = [], public: isPublic = false, autoTag = true } = {}) {
     const m = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || '').trim());
     if (!m) throw new Error('仅支持 png / jpg / webp / gif 格式的 dataUrl 表情包');
     const mime = m[1].toLowerCase();
@@ -102,6 +102,7 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
       name: String(name || cleanTags[0] || id).trim().slice(0, 40),
       tags: cleanTags,
       keywords: Array.isArray(keywords) ? keywords.map(String).slice(0, 16) : [],
+      public: isPublic === true,
       bytes: buf.length,
       createdAt: new Date().toISOString(),
     };
@@ -146,9 +147,9 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
     return full;
   }
 
-  function matchSticker(query) {
+  function matchSticker(query, { publicOnly = false } = {}) {
     const q = String(query || '').trim().toLowerCase();
-    const items = listStickers();
+    const items = listStickers({ publicOnly });
     if (!q || !items.length) return null;
     let best = null;
     let bestScore = 0;
@@ -166,12 +167,13 @@ export function createStickerStore({ dataDir, visionEngine = null } = {}) {
       }
     }
     if (!best) return null;
-    const fullPath = path.join(dir, best.file);
+    const fullPath = resolveStickerFile(best.file);
+    if (!fullPath || path.dirname(fs.realpathSync(fullPath)) !== fs.realpathSync(dir)) return null;
     return { ...best, fullPath, buffer: fs.readFileSync(fullPath), url: `/api/stickers/file/${encodeURIComponent(best.file)}` };
   }
 
-  function buildStickerPromptHint() {
-    const items = listStickers();
+  function buildStickerPromptHint({ publicOnly = false } = {}) {
+    const items = listStickers({ publicOnly });
     if (!items.length) return '';
     const tagSet = [...new Set(items.flatMap((it) => it.tags || []).filter(Boolean))].slice(0, 20);
     return `【自有表情包库（${items.length}张 · 可选情绪标签：${tagSet.join('、')}）】聊天语气很贴合时，可在回复末尾附带 1 个 [[STICKER: 情绪标签]] 发一张对应表情包（自然克制，不必每条都发）。`;

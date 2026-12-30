@@ -167,11 +167,12 @@ export function createMemoryRoutes({
       const maxMemories = Number(urlObj.searchParams.get('maxMemories') || 80);
       const capsule = buildLegacyCapsule({
         configStore, personaEngine, memoryEngine, personaAutonomy, stickerStore,
-        dataDir: configStore.dataDir, maxMemories,
+        dataDir: configStore.dataDir, maxMemories, requirePublishable: urlObj.searchParams.get('requirePublishable') === 'true',
       });
       sendJson(res, 200, {
         ok: capsule.ok,
         safety: capsule.safety,
+        privacyMode: capsule.privacyMode, filteredPrivateCount: capsule.filteredPrivateCount,
         stats: capsule.stats,
         exportedAt: capsule.exportedAt,
         filesPreview: Object.fromEntries(Object.entries(capsule.files).map(([k, v]) => [k, v.slice(0, 1200)])),
@@ -181,6 +182,7 @@ export function createMemoryRoutes({
       const body = await readJsonBody(req);
       const capsule = buildLegacyCapsule({
         configStore, personaEngine, memoryEngine, personaAutonomy, stickerStore,
+        requirePublishable: body.requirePublishable === true,
         dataDir: configStore.dataDir, maxMemories: Number(body.maxMemories) || 80,
       });
       const result = await publishLegacyCapsule({
