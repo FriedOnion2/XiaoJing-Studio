@@ -167,7 +167,8 @@ export async function registerV300Tests(test) {
     const controller = new AbortController();
     try {
       const { url, token } = await app.listen(0);
-      assert.equal((await (await fetch(url + '/api/health')).json()).version, '3.0.2');
+      const { default: pkg } = await import('../../package.json', { with: { type: 'json' } });
+      assert.equal((await (await fetch(url + '/api/health')).json()).version, pkg.version);
       assert.equal((await fetch(url + '/speech.js')).status, 200);
       const post = (text, signal) => fetch(url + '/api/chat/stream', {
         method: 'POST', headers: { 'x-xj-token': token }, signal,

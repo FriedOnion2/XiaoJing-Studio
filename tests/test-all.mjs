@@ -1,3 +1,4 @@
+import { registerGrowthTests } from './suites/growth.mjs';
 import { cleanupTempDirs } from './helpers/isolated-env.mjs';
 import { registerAuditFixTests } from './suites/audit-regressions.mjs';
 import { registerCompanionAuditTests } from './suites/companion-audit-fixes.mjs';
@@ -68,6 +69,7 @@ try {
   await registerV300Tests(test);
   await registerV301Tests(test);
   await registerV302Tests(test);
+  await registerGrowthTests(test);
 } finally {
   cleanupTempDirs();
 }
