@@ -114,6 +114,9 @@ export function createDeskReading(desk, bookmarks = []) {
 
   return {
     read, counts,
+    restore(entries) {
+      for (const mark of mergeBookmarks(entries)) saved.set(mark.path, mark);
+    },
     get repeatStreak() { return repeatStreak; },
     advance() { repeatStreak = 0; },
     bookmarks: () => mergeBookmarks([...recent.values()]),

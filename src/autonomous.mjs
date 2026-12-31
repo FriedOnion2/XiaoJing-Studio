@@ -971,6 +971,7 @@ export function createAutonomousLoop({
     });
     let outbound = null;
     const written = new Set();
+    let focus = chosen, countedSteps = false, detached = false;
     let llmRes;
     if (planning) {
       if (chosen) {
@@ -978,14 +979,19 @@ export function createAutonomousLoop({
         wake.targetTaskId = chosen.id;
       }
       const previous = chosen;
-      const project = chosen && taskLedger?.getTask(chosen.id);
+      let project = chosen && taskLedger?.getTask(chosen.id);
       const creativeProjectId = project?.creativeProjectId || chosen?.id;
-      if (project) {
-        if (!lifeGoals.listGoals().some(g => g.id === project.id && g.status === 'active')) return;
+      const segment = [];
+      function startProject() {
         activeProject = wake.project = project.id;
         taskLedger.updateTask(project.id, { status: 'running', stage: '自主创作',
           maxSteps: project.stepsDone + maxSteps,
           resumedCount: project.resumedCount + Number(['checkpointed', 'paused_budget', 'failed'].includes(project.status)) });
+        countedSteps = true;
+      }
+      if (project) {
+        if (!lifeGoals.listGoals().some(g => g.id === project.id && g.status === 'active')) return;
+        startProject();
       }
       const deskHint = !previous && agentToolbox.deskSummary?.({ maxChars: 360 });
       const activeGoals = !previous && lifeGoals?.buildGoalsPromptBlock?.({ goals: due, maxChars: 400 });
@@ -1024,15 +1030,40 @@ export function createAutonomousLoop({
             return { ok: false };
           }
         },
-        onToolResult(row) {
+        onToolResult(row, { currentGoal, release, deliveredReading } = {}) {
           signal.throwIfAborted();
           hasResults = true;
+          if (currentGoal?.status === 'active' && (detached || currentGoal.id !== focus?.id)) {
+            detached = false;
+            focus = currentGoal;
+            project = taskLedger?.getTask(focus.id);
+            if (project) {
+              startProject();
+              for (const earlier of segment) taskLedger.recordStep(project.id, earlier);
+            }
+          }
+          segment.push(row);
           for (const file of outputFiles(row)) written.add(file);
           if (project && row.creativeProjectId && row.creativeProjectId !== (project.creativeProjectId || project.id)) {
             project.creativeProjectId = row.creativeProjectId;
             taskLedger.updateTask(project.id, { creativeProjectId: row.creativeProjectId });
           }
           if (project) taskLedger.recordStep(project.id, row);
+          if (release) {
+            if (currentGoal.status === 'paused') {
+              const outputs = segment.flatMap(outputFiles).filter(file => !taskLedger || taskLedger.verify(file).ok);
+              if (outputs.length || deliveredReading?.length) {
+                lifeGoals.saveCheckpoint(currentGoal.id, { reading: deliveredReading,
+                  artifacts: [...new Set([...(currentGoal.checkpoint?.artifacts || []), ...outputs])] }, { outputs });
+              }
+            }
+            project = null;
+            activeProject = wake.project = null;
+            countedSteps = false;
+            detached = true;
+            segment.length = 0;
+            written.clear();
+          }
         },
         queueOwnerMessage({ text, preferVoice, artifactSummary, imagePath, artifactPath }) {
           if (outbound || !text?.trim()) throw Error('消息为空或本轮已提交');
@@ -1040,7 +1071,7 @@ export function createAutonomousLoop({
           if (artifactPath && (!taskLedger || !written.has(artifactPath))) throw Error('文件附件只可选择本轮写出的作品');
           const preferred = imagePath || artifactPath;
           const attachment = preferred && taskLedger && selectArtifact({ files: [preferred], preferred, fixedArtifact: true,
-            projectId: project?.creativeProjectId || creativeProjectId || corrId, creativeReview, verify: taskLedger.verify });
+            projectId: project?.creativeProjectId || project?.id || corrId, creativeReview, verify: taskLedger.verify });
           if (preferred && taskLedger && !attachment) throw Error('所选附件无法核验，请重新选择或只发文字');
           outbound = { imagePath, attachment, text: [text, artifactSummary].filter(Boolean).join('\n'),
             preferVoice: typeof preferVoice === 'boolean' ? preferVoice : undefined };
@@ -1055,7 +1086,7 @@ export function createAutonomousLoop({
         return { ok: true, mode: 'idle_rest_skip', chosenGoal: chosen?.title, toolUsage: llmRes.toolUsage };
       }
       if (llmRes.text && !llmRes.exhausted && !llmRes.stalled && !/^无[须需]打扰/.test(llmRes.text)) {
-        innerThoughts.addThought({ topic: previous?.title || '自主活动', thought: llmRes.text.slice(0, 420), motivation: 0.55, source: 'agent' });
+        innerThoughts.addThought({ topic: focus?.title || '自主活动', thought: llmRes.text.slice(0, 420), motivation: 0.55, source: 'agent' });
       }
     } else {
       const request = { system: promptPack.prompt, messages: [{ role: 'user', content: [planHint, draftHint, wakeUserMsg].filter(Boolean).join('\n') }], signal };
@@ -1064,18 +1095,21 @@ export function createAutonomousLoop({
     }
 
     if (stopped()) return;
-    const rows = llmRes.results || [];
+    const allRows = llmRes.results || [];
+    const rows = llmRes.projectStart ? allRows.slice(llmRes.projectStart) : allRows;
     const budgetExhausted = Boolean(llmRes.exhausted || llmRes.budgetExhausted);
     // Registering or reviewing an existing file is not a write. Verify outputs again
     // after the last tool, since later steps may have removed or invalidated them.
     const references = new Set(rows.filter(r => r.ok && ['project_manage', 'creative_review'].includes(r.name))
       .flatMap(r => r.files || r.result?.artifacts || []));
-    const outputs = new Set([...rows.flatMap(outputFiles), ...(llmRes.files || []).filter(file => !references.has(file))]);
+    const extraFiles = llmRes.projectStart ? [] : (llmRes.files || []).filter(file => !references.has(file));
+    const outputs = new Set([...rows.flatMap(outputFiles), ...extraFiles]);
     const artifacts = [...outputs].filter(file => file && (!taskLedger || taskLedger.verify(file).ok));
     const saves = rows.filter(r => r.ok && r.name === 'goal_manage' && (r.savedCheckpoint || r.action === 'checkpoint'));
     // Keep the same focus as runToolLoop. A later note on another goal must
     // not redirect this round's reading positions, work or progress summary.
-    let target = chosen || saves.find(r => r.result?.status === 'active')?.result;
+    let target = focus || saves.find(r => r.result?.status === 'active')?.result;
+    if (llmRes.projectStart && detached && rows.some(r => r.ok && (r.page || outputFiles(r).length))) target = null;
     const saved = saves.some(r => r.result?.id === target?.id);
     let checkpointSaved = saved;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
@@ -1105,7 +1139,7 @@ export function createAutonomousLoop({
     wake.selfSatisfaction = review?.result?.versions?.find(v => v.version === review.version)?.score ?? llmRes.selfSatisfaction;
     if (planning) {
       const activity = llmRes.toolUsage && rows.length ? llmRes.progressSummary?.slice(-380) : '';
-      const round = { ...(!chosen && { rows, maxSteps, creativeProjectId: recordedProjectId }),
+      const round = { ...(!countedSteps && { rows, maxSteps, creativeProjectId: recordedProjectId }),
         outputs: artifacts, ...(activity && { activity }) };
       const interruptedWork = llmRes.ok === false && (artifacts.length || llmRes.reading?.length || target);
       if (budgetExhausted || llmRes.stalled || pending || !verified || interruptedWork || needsConfirmation || (linked && !taskCompleted)) {
@@ -1127,8 +1161,8 @@ export function createAutonomousLoop({
           lifeGoals.saveCheckpoint(target.id, checkpoint, round);
           checkpointSaved = true;
         }
-      } else if (chosen && taskCompleted && current?.schedule.nextRunAt === chosen.schedule.nextRunAt) {
-        lifeGoals.completeRun(chosen.id, clock());
+      } else if (target && taskCompleted && current?.schedule.nextRunAt === target.schedule.nextRunAt) {
+        lifeGoals.completeRun(target.id, clock());
       }
       if (target && taskLedger?.getTask(target.id)?.status === 'running') {
         taskLedger.updateTask(target.id, { status: taskCompleted ? 'queued' : budgetExhausted ? 'paused_budget' : 'checkpointed',
@@ -1140,7 +1174,7 @@ export function createAutonomousLoop({
     if (planning && llmRes.ok === false) {
       // Keep verified work, but never send or defer a draft from an incomplete turn.
       return { ok: false, mode: 'agent_wake', at: lastWakeAt, steps: llmRes.steps,
-        toolUsage: llmRes.toolUsage, toolsUsed: rows.map(row => row.name), chosenGoal: target?.title || '',
+        toolUsage: llmRes.toolUsage, toolsUsed: allRows.map(row => row.name), chosenGoal: target?.title || '',
         artifacts, artifactsCreated: artifacts.length > 0, checkpointSaved, wantsToShare: Boolean(outbound),
         reason: '模型未正常返回', entry: { pushSkipReason: '模型未正常返回' } };
     }
@@ -1409,7 +1443,7 @@ export function createAutonomousLoop({
       wantsToShare: planning ? Boolean(outbound) : Boolean(templateDriftBlocked || !wantsSilence),
       shareAllowed, shareSucceeded: artifact ? artifactDelivered : biliDmPushed || qqPushed,
       chosenGoal: target?.title || (willExecuteProspective ? autonomyDecision.dueIntents[0].action : ''),
-      toolsUsed: rows.map(r => r.name), nextPlan: nextWakePlan?.goal || '',
+      toolsUsed: allRows.map(r => r.name), nextPlan: nextWakePlan?.goal || '',
     };
     const entry = {
       ...outcome,

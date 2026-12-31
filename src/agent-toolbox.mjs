@@ -447,6 +447,7 @@ export function createAgentToolbox({
       : fullSystem();
     const history = [...messages], results = [];
     let currentGoal = ctx.autonomous ? ctx.currentGoal : null;
+    let projectStart = 0, releasedAt = 0;
     ctx.reading = createDeskReading(desk, currentGoal?.status === 'active' ? currentGoal.checkpoint?.reading : []);
     const recentPages = new Map();
     ctx.produced = new Map();
@@ -520,6 +521,7 @@ export function createAgentToolbox({
     function progress(budgetExhausted) {
       const actions = new Map();
       for (const [index, { name, ok, result, page }] of results.entries()) {
+        if (index < projectStart) continue;
         const detail = ok && (result?.path || result?.id || (Array.isArray(result) && result.length + ' 项'));
         const label = page ? (ctx.autonomous && index >= deliveredSteps ? '正文尚未送达 ' : '读过 ') + page.path
           : name + (ok ? ' 完成' : ' 失败') + (detail ? ' ' + String(detail).slice(0, 80) : '');
@@ -535,6 +537,7 @@ export function createAgentToolbox({
         ...(ctx.autonomous && ctx.tools.has('interest_note') && { interests: interestUsage }),
         stopReason: stopReason || (budgetExhausted ? 'budget' : 'returned') };
       return { results, steps: results.length, budgetExhausted, progressSummary, stalled,
+        ...(projectStart && { projectStart }),
         toolUsage, reading: ctx.autonomous ? deliveredReading : ctx.reading.bookmarks(),
         files: [...files], latestImg, imageStamp: images.get(latestImg) };
     }
@@ -599,6 +602,7 @@ export function createAgentToolbox({
       ctx.pageLimit = Math.max(1500, Math.min(6000, Math.floor(room / Math.max(1, calls.length))));
       for (const { name, args = {}, [incompleteCall]: incomplete } of calls) {
         signal?.throwIfAborted();
+        if (releasedAt) projectStart = releasedAt;
         const tool = ctx.tools.get(name);
         let rejected = false;
         let row;
@@ -677,8 +681,12 @@ export function createAgentToolbox({
           if (name === 'goal_manage' || name === 'project_manage') row.action = args.action;
           if (row.ok && name === 'goal_manage' && result?.checkpoint && (args.action === 'checkpoint' ||
               (['create', 'update'].includes(args.action) && args.checkpoint))) row.savedCheckpoint = true;
-          if (row.ok && ctx.autonomous && name === 'goal_manage' && result?.id &&
-              (result.id === currentGoal?.id || (!currentGoal && row.savedCheckpoint && result.status === 'active'))) {
+          if (row.ok && ctx.autonomous && name === 'goal_manage' && !readOnlyActions.has(args.action) && result?.id &&
+              (result.id === currentGoal?.id || (currentGoal?.status !== 'active' && row.savedCheckpoint && result.status === 'active'))) {
+            if (currentGoal && currentGoal.status !== 'active' && result.status === 'active') {
+              ctx.creativeProjectId = taskLedger?.getTask(result.id)?.creativeProjectId || result.id;
+              ctx.reading.restore(result.checkpoint?.reading);
+            }
             currentGoal = result;
             ctx.creativeTitle = result.status === 'active' ? result.title : '';
             ctx.projectContext = [result.description, result.checkpoint?.nextAction].filter(Boolean).join(' ');
@@ -753,7 +761,22 @@ export function createAgentToolbox({
             : name === 'space_update' ? { spaceUpdated: true } : {},
           summary: '工具 ' + (tool?.name || '未授权') + (row.ok ? ' 完成' : ' 失败') });
         if (failure) await (options.onToolError || onToolError)?.(failure);
-        await onToolResult?.(row);
+        const release = ctx.autonomous && row.ok && name === 'goal_manage' && row.result === currentGoal
+          && currentGoal && currentGoal.status !== 'active';
+        await onToolResult?.(row, { currentGoal, release, deliveredReading });
+        if (release) {
+          // A pause or completion ends the current project, not the tool budget.
+          // Keep total counts, but never advance the next project's bookmarks.
+          releasedAt = results.length;
+          const counts = ctx.reading.counts;
+          ctx.reading = createDeskReading(desk);
+          Object.assign(ctx.reading.counts, counts);
+          deliveredReading = [];
+          recentPages.clear();
+          ctx.skillIds.clear();
+          ctx.creativeProjectId = undefined;
+          ctx.projectContext = '';
+        }
         if (stalled) break;
       }
       if (requestedCalls.length > calls.length) batch.push('为保证正文完整，本批只处理前 ' + calls.length + ' 项，余下请求未执行，可按需重新提交。');

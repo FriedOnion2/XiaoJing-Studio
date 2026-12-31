@@ -373,4 +373,47 @@ export async function registerHandoffTests(test) {
       assert.equal(goals.listGoals()[0].status, 'completed');
       assert.equal(goals.listGoals()[0].checkpoint, null);
     }));
+
+  await test('暂停旧项目再改做另一件事，已写文件、已读位置、工具计数和当前目标分别归档', async () =>
+    isolated(async ({ goals, wake, app, desk, requests }) => {
+      const a = goals.createGoal({ title: '旧稿', checkpoint: { nextAction: '下回再看' } });
+      const write = path => tool('desk_write', { path, content: '一\n二\n三' });
+      const read = path => tool('desk_read', { path, endLine: 1 });
+      const result = await wake([write('first.txt'), read('first.txt'),
+        tool('goal_manage', { action: 'update', id: a.id, status: 'paused' }),
+        tool('goal_manage', { action: 'create', title: '新稿', checkpoint: { nextAction: '补一行' } }),
+        write('second.txt'), read('second.txt'), '[[PENDING]]'], a.id);
+      const [old, next] = goals.listGoals();
+      assert.equal(old.status, 'paused');
+      assert.equal(next.status, 'active');
+      assert.equal(result.chosenGoal, next.title);
+      assert.equal(result.checkpointSaved, true);
+      assert.equal(result.toolUsage.deskReads, 2);
+      assert.deepEqual(result.toolsUsed, ['desk_write', 'desk_read', 'goal_manage', 'goal_manage', 'desk_write', 'desk_read']);
+      assert.ok(requests.at(-1).includes(next.id));
+      for (const [g, file, other] of [[old, 'first.txt', 'second.txt'], [next, 'second.txt', 'first.txt']]) {
+        const t = app.taskLedger.getTask(g.id);
+        assert.deepEqual(t.artifacts, [file]);
+        assert.deepEqual(g.checkpoint.artifacts, [file]);
+        assert.deepEqual(g.checkpoint.reading.map(x => x.path), [file]);
+        assert.equal(t.stepsDone, 3);
+        assert.equal(t.status, 'checkpointed');
+        assert.ok(!JSON.stringify(g.checkpoint).includes(other));
+        assert.ok(desk.readFile(file));
+      }
+    }));
+
+  await test('同轮结案后为已有项目写断点，后续文件不计入已结束的项目', async () =>
+    isolated(async ({ goals, wake, app }) => {
+      const a = goals.createGoal({ title: '先休息一下', checkpoint: { nextAction: '回顾' } });
+      const b = goals.createGoal({ title: '下一篇', checkpoint: { nextAction: '再看' } });
+      const out = await wake([tool('goal_manage', { action: 'complete', id: a.id }) +
+        tool('goal_manage', { action: 'checkpoint', id: b.id, nextAction: '再写一点' }) +
+        tool('desk_write', { path: 'b.md', content: '第二段' }), '[[PENDING]]'], a.id);
+      assert.deepEqual(app.taskLedger.getTask(a.id).artifacts, []);
+      assert.equal(app.taskLedger.getTask(a.id).status, 'completed');
+      assert.equal(out.chosenGoal, b.title);
+      assert.equal(out.taskCompleted, false);
+      assert.deepEqual(goals.listGoals()[1].checkpoint.artifacts, ['b.md']);
+    }));
 }

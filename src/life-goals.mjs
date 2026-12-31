@@ -40,7 +40,7 @@ const normalizedPath = s => s.replaceAll('\\', '/').replace(/^\.\//, '').normali
 export function acceptsGoalWork(goal, files, ledger, { currentOnly = false, intent = '' } = {}) {
   const step = goal?.checkpoint?.nextAction || '';
   const text = [goal?.title, goal?.description, step, intent].filter(Boolean).join(' ');
-  const action = step || goal?.title || intent;
+  const action = step || (ledger ? goal?.title || intent : '');
   if (currentOnly && !changeStep.test(action)) return true;
   if (currentOnly && !files.length) return false;
   if (!ledger) return true;
