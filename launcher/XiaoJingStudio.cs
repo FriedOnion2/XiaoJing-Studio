@@ -473,6 +473,16 @@ namespace XiaoJingStudio
             }
         }
 
+        private bool StopForRestart()
+        {
+            // Only the child we started belongs to this launcher. An existing
+            // listener is fine on initial attach, but cannot prove a restart.
+            StopServer();
+            if (!IsPortOpen(_port)) return true;
+            AppendLog("[Restart] Port " + _port + " remains occupied. Restart skipped, loaded version unchanged.");
+            return false;
+        }
+
         private async Task RestartBackendWithWatchdogAsync(string snapshotId, string reason)
         {
             if (_restartingBackend) return;
@@ -480,14 +490,14 @@ namespace XiaoJingStudio
             try
             {
                 AppendLog("[SelfHeal] Auto-restart triggered: reason=" + reason + " snapshotId=" + snapshotId);
-                StopServer();
-                bool ok = await Task.Run(() => EnsureServerRunning(true));
+                if (!StopForRestart()) return;
+                bool ok = await Task.Run(() => EnsureServerRunning(true, false));
                 if (!ok && !string.IsNullOrWhiteSpace(snapshotId))
                 {
                     AppendLog("[SelfHeal] New backend failed health check; invoking watchdog rollback for " + snapshotId);
-                    StopServer();
+                    if (!StopForRestart()) return;
                     bool rolled = await Task.Run(() => RunRollbackScript(snapshotId));
-                    if (rolled) ok = await Task.Run(() => EnsureServerRunning(true));
+                    if (rolled) ok = await Task.Run(() => EnsureServerRunning(true, false));
                     AppendLog("[SelfHeal] Watchdog recovery result: rolled=" + rolled + " alive=" + ok);
                 }
                 else
@@ -508,12 +518,17 @@ namespace XiaoJingStudio
             _restartingBackend = true;
             try
             {
+                if (!StopForRestart())
+                {
+                    MessageBox.Show("本地服务端口仍由其他进程占用，未执行重启。请在原启动位置重启服务。", "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
                 _splash.Text = "正在重启小鲸本地服务…";
                 _splash.Visible = true;
                 _webView.Visible = false;
-                StopServer();
-                bool ok = await Task.Run(() => EnsureServerRunning(false));
+                bool ok = await Task.Run(() => EnsureServerRunning(false, false));
                 if (ok && _webView.CoreWebView2 != null) _webView.CoreWebView2.Navigate(_baseUrl);
+                else _splash.Text = "本地服务未重启，请查看启动日志。";
             }
             finally
             {
@@ -560,9 +575,9 @@ namespace XiaoJingStudio
             catch { return false; }
         }
 
-        private bool EnsureServerRunning(bool silent = false)
+        private bool EnsureServerRunning(bool silent = false, bool allowAttach = true)
         {
-            if (IsServerAlive()) return true;
+            if (IsServerAlive()) return allowAttach;
             string node = FindNodeExe();
             if (string.IsNullOrEmpty(node))
             {
@@ -593,8 +608,8 @@ namespace XiaoJingStudio
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < 15000)
             {
-                if (IsServerAlive()) return true;
                 if (_serverProc.HasExited) break;
+                if (IsServerAlive() && !_serverProc.HasExited) return true;
                 Thread.Sleep(200);
             }
             if (!silent) MessageBox.Show("本地服务启动超时，请查看日志：\n" + _logFile, "小鲸独立舱", MessageBoxButtons.OK, MessageBoxIcon.Warning);
