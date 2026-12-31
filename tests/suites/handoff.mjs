@@ -279,7 +279,8 @@ export async function registerHandoffTests(test) {
     const older = record('旧稿', ended - 100 * min);
     const recent = record('新稿', ended - 90 * min);
     now = ended + 5 * min;
-    const restart = () => createAutonomousLoop({ configStore, clock, agentToolbox: {}, traceHub: { record() {} } });
+    const restart = () => createAutonomousLoop({ configStore, clock, agentToolbox: {},
+      traceHub: { record() {}, newCorrelationId: () => 'test' } });
     const history = restart().decisions;
     history.recordOutcome({ targetTaskId: older.id, activity: 'continue_project', outcome: 'interrupted', nowMs: ended - 60 * min });
     history.recordOutcome({ targetTaskId: recent.id, activity: 'share_with_owner', outcome: 'completed', projectPending: true, nowMs: ended });
@@ -297,6 +298,37 @@ export async function registerHandoffTests(test) {
     scheduled(ended + 35 * min);
     now = ended + 36 * min;
     scheduled(now);
+  });
+
+  await test('重启后按新日程唤醒时，真正交给决策的也只有新日程', async () => {
+    const { createAutonomousLoop } = await import('../../src/autonomous.mjs');
+    const dataDir = makeTempDir(), min = 60000, ended = Date.parse('2026-04-01T03:00:00Z');
+    const configStore = testConfig(dataDir, { autonomous: { intervalMinutes: 35, useLlmOnWake: true } });
+    let now = ended - 100 * min;
+    const clock = () => new Date(now);
+    const goals = createLifeGoals({ dataDir, clock });
+    const record = (name, when) => goals.createGoal({ title: name, checkpoint: { nextAction: '接着看' },
+      schedule: { nextRunAt: new Date(when).toISOString() } });
+    const older = record('旧稿', now), recent = record('近稿', now + min);
+    now = ended + 5 * min;
+    const restart = () => createAutonomousLoop({ configStore, clock, agentToolbox: {},
+      traceHub: { record() {}, newCorrelationId: () => 'test' } });
+    const history = restart().decisions;
+    history.recordOutcome({ targetTaskId: older.id, activity: 'continue_project', outcome: 'interrupted', nowMs: ended - 60 * min });
+    history.recordOutcome({ targetTaskId: recent.id, activity: 'continue_project', outcome: 'interrupted', nowMs: ended });
+    const next = record('稍后核对', now + 2 * min);
+    const live = restart();
+    try {
+      now = Date.parse(live.start().nextWakeAt);
+      assert.equal(now, ended + 7 * min);
+      let received;
+      live.decisions.decide = input => {
+        received = input.activeTasks.map(g => g.id);
+        return { activity: 'rest_quietly', reason: '保留原稿' };
+      };
+      await live.runWakeOnce({ withLlm: true, fromTimer: true });
+      assert.deepEqual(received, [next.id]);
+    } finally { live.stop(); }
   });
 
   await test('格式错误的参数不会进入下一轮完整提示，包含右括号的源码也不会混进对话开场', async () =>

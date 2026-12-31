@@ -1,4 +1,5 @@
 import { registerSelectionTests } from './suites/selection.mjs';
+import { registerScheduleTests } from './suites/wake-schedule.mjs';
 import { registerHandoffTests } from './suites/handoff.mjs';
 import { registerExplorationControls } from './suites/exploration-controls.mjs';
 import { registerInterestTests } from './suites/interests.mjs';
@@ -81,6 +82,7 @@ try {
   await registerInterestTests(test);
   await registerExplorationControls(test);
   await registerHandoffTests(test);
+  await registerScheduleTests(test);
   await registerContinuityTests(test);
 } finally {
   cleanupTempDirs();

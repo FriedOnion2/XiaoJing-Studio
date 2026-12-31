@@ -28,7 +28,7 @@ export function createChannelRoutes({
       sendJson(res, 200, { ok: true, autonomous: autonomousLoop.start() });
     }],
     ['POST /api/autonomous/stop', async (_req, res) => {
-      sendJson(res, 200, { ok: true, autonomous: autonomousLoop.stop() });
+      sendJson(res, 200, { ok: true, autonomous: autonomousLoop.stop({ forgetSchedule: true }) });
     }],
     ['POST /api/autonomous/wake-once', async (req, res) => {
       const body = await readJsonBody(req);

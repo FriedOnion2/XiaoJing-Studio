@@ -196,7 +196,7 @@ export function createCoreRoutes({
           autonomousLoop.stop();
           autonomousLoop.start();
         } else if (body.autonomous.enabled === false) {
-          autonomousLoop.stop();
+          autonomousLoop.stop({ forgetSchedule: true });
         }
       }
       traceHub.record({ channel: 'system', stage: 'info', summary: '运行配置已更新（自动备份并热生效）' });

@@ -4,6 +4,7 @@ import { createOutboxDrafts, draftAppearsIn, selectArtifact, attachmentOptions, 
 import { createLifeDecisionHistory } from './life-decision.mjs';
 import { createLifeGoals, acceptsGoalWork } from './life-goals.mjs';
 import { explorationGuard } from './interest-policy.mjs';
+import { createWakeSchedule } from './wake-schedule.mjs';
 import { defaultActivity, defaultDescription, defaultNext } from './project-brief.mjs';
 import { appendLifeJournal } from './life-journal.mjs';
 /**
@@ -125,7 +126,8 @@ export function createAutonomousLoop({
   let lastWakeAt = null;
   let nextWakeAt = null;
   let nextWakeReason = '';
-  const projectNotBefore = new Map();
+  const schedule = createWakeSchedule(configStore.dataDir, traceHub);
+  let projectNotBefore = new Map();
   let lastResult = null;
   const planFile = path.join(configStore.dataDir, 'autonomous-plan.json');
   let nextWakePlan = null;
@@ -350,7 +352,7 @@ export function createAutonomousLoop({
     const defaults = { taskCompleted: false, artifactsCreated: false, wantsToShare: false, shareAllowed: false, shareSucceeded: false };
     let outcome = { ...defaults, mode: 'error' };
     wakeAbortController = new AbortController();
-    const wake = { epoch: wakeEpoch, signal: wakeAbortController.signal, scheduledExplicitWake: false };
+    const wake = { epoch: wakeEpoch, signal: wakeAbortController.signal };
     inFlight = executeWakeOnce(opts, wake).catch(error => {
       if (!wake.signal.aborted) throw error;
       return { skipped: true, reason: 'stopped' };
@@ -376,7 +378,7 @@ export function createAutonomousLoop({
       } catch {
         traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '生活记录写入失败' });
       }
-      if (running && agentToolbox && !wake.scheduledExplicitWake) scheduleNextWake({ deferOverdue: true });
+      if (running && (agentToolbox || wake.explicitWake)) scheduleNextWake({ deferOverdue: true, ...wake.explicitWake });
     });
     return inFlight;
   }
@@ -1207,8 +1209,7 @@ export function createAutonomousLoop({
       personaAutonomy?.applySelfMood?.({ ...parsedMood.moodDirective, source: 'autonomous_self' });
     }
     if (parsedWake.nextWake && running) {
-      scheduleNextWake({ requestedMinutes: parsedWake.nextWake.minutes, requestedReason: parsedWake.nextWake.reason });
-      wake.scheduledExplicitWake = true;
+      wake.explicitWake = { requestedMinutes: parsedWake.nextWake.minutes, requestedReason: parsedWake.nextWake.reason };
     }
     let replyText = normalizeHumanReply(stripBubbleMarkers(planning ? outbound?.text || '无须打扰' : parsedWake.cleanedText));
     let templateDriftBlocked = '';
@@ -1609,13 +1610,12 @@ export function createAutonomousLoop({
     return dmPollInFlight;
   }
 
-  function scheduleNextWake({ deferOverdue = false, restarting = false, requestedMinutes = null, requestedReason = '' } = {}) {
+  function scheduleNextWake({ deferOverdue = false, requestedMinutes = null, requestedReason = '' } = {}) {
     if (!running) return;
     if (timer) { clearTimeout(timer); timer = null; }
     const cfg = configStore.load();
     const baseMins = Math.max(25, Math.min(240, Number(cfg.autonomous?.intervalMinutes) || 90));
-    const shHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
-    const quietNow = isWithinQuietHours(shHour, cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
+    const now = +clock(), quietNow = quietAt(now, cfg);
     const seenSnap = readBiliSeen();
     const topThought = innerThoughts.pickBestThought({ minMotivation: 0.2 });
     const plan = personaAutonomy?.computeNextWakeMinutes
@@ -1629,43 +1629,18 @@ export function createAutonomousLoop({
       })
       : { minutes: requestedMinutes ?? baseMins, reason: requestedReason || '默认定时节律', selfChosen: requestedMinutes != null };
     const active = syncPlan();
-    const now = +clock(), interval = plan.minutes * 60000;
-    let next = now + interval;
-    nextWakeReason = plan.reason;
-    projectNotBefore.clear();
-    if (agentToolbox && cfg.autonomous?.useLlmOnWake && active.length) {
-      // Overdue schedules survive restarts. Count a pause from the last actual
-      // attempt, leaving new schedules and explicit manual resumes untouched.
-      const outcomes = decisions.list().filter(row => row.outcome);
-      // The previous round deferred all already-due work, including other projects.
-      // Reconstruct that window on restart, without delaying a newly scheduled goal.
-      const lastEnd = Date.parse(outcomes.at(-1)?.at);
-      const restoring = restarting && lastEnd <= now && lastEnd + interval > now;
-      if (restoring) next = lastEnd + interval;
-      for (const goal of active) {
-        const due = Date.parse(goal.schedule.nextRunAt);
-        const last = outcomes.findLast(row => row.targetTaskId === goal.id);
-        const ended = Date.parse(last?.at);
-        let at = due;
-        if (ended >= due && ended <= now && (last.projectPending || last.outcome !== 'completed') &&
-            ended + interval > (restoring ? lastEnd : now)) {
-          at = ended + interval;
-          if (at > now) projectNotBefore.set(goal.id, at);
-        }
-        if (restoring && at <= lastEnd && Date.parse(goal.updatedAt || goal.createdAt) <= lastEnd) continue;
-        if (at <= next && (!deferOverdue || at > now)) {
-          next = at;
-          nextWakeReason = goal.title;
-        }
-      }
-    }
-    const delayMs = Math.max(0, next - now);
+    const choice = schedule.select({ now, cfg, quietNow, plan,
+      active: agentToolbox && cfg.autonomous?.useLlmOnWake ? active : [],
+      outcomes: decisions.list().filter(row => row.outcome), resuming: !deferOverdue && requestedMinutes == null, deferOverdue });
+    projectNotBefore = choice.notBefore;
+    nextWakeReason = choice.reason;
+    const delayMs = choice.at - now;
     nextWakeAt = new Date(now + delayMs).toISOString();
     timer = setTimeout(() => {
       timer = null;
       if (!running) return;
       const c = configStore.load();
-      const hour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai', hour: 'numeric', hour12: false })) % 24;
+      const hour = Math.floor(shanghaiHour(clock()));
       const startH = Number(c.autonomous?.activeHoursStart ?? 9);
       const endH = Number(c.autonomous?.activeHoursEnd ?? 23);
       if (isWithinActiveHours(hour, startH, endH)) {
@@ -1683,7 +1658,7 @@ export function createAutonomousLoop({
     traceHub.record({
       channel: 'autonomous',
       stage: 'info',
-      summary: `自主排程下一次唤醒：${Math.ceil(delayMs / 60000)} 分钟后（${nextWakeReason !== plan.reason ? '自定目标' : plan.reason}）`,
+      summary: `自主排程下一次唤醒：${Math.ceil(delayMs / 60000)} 分钟后（${choice.project ? '自定目标' : nextWakeReason}）`,
     });
   }
 
@@ -1692,7 +1667,7 @@ export function createAutonomousLoop({
     const cfg = configStore.load();
     const dmPollMins = Math.max(1, Math.min(60, Number(cfg.autonomous?.biliDmPollMinutes) || 3));
     running = true;
-    scheduleNextWake({ restarting: true });
+    scheduleNextWake();
     dmTimer = setInterval(() => { void pollOwnerBiliDmOnce(); }, dmPollMins * 60 * 1000);
     const startH = Number(cfg.autonomous?.activeHoursStart ?? 9);
     const endH = Number(cfg.autonomous?.activeHoursEnd ?? 23);
@@ -1707,7 +1682,8 @@ export function createAutonomousLoop({
     return status();
   }
 
-  function stop() {
+  function stop({ forgetSchedule = false } = {}) {
+    if (forgetSchedule) schedule.forget();
     running = false;
     wakeEpoch++;
     if (activeProject && taskLedger.getTask(activeProject)?.status === 'running')
