@@ -31,7 +31,7 @@ export function roundProgress(task, { rows, maxSteps, creativeProjectId }) {
 export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onStatus, onDeliveryFailed }) {
   const file = path.join(dataDir, 'task-ledger.json');
   const now = () => new Date(clock()).toISOString();
-  const verify = rel => verifyArtifact(desk, rel);
+  const verify = (rel, options) => verifyArtifact(desk, rel, options);
   let tasks = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).tasks : [];
   function commit(next) {
     fs.mkdirSync(dataDir, { recursive: true });

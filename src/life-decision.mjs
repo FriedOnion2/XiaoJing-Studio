@@ -70,12 +70,12 @@ export function createLifeDecisionHistory(dataDir) {
     atomicWriteFile(file, JSON.stringify(kept));
   }
   function recordOutcome({ activity, outcome, energySpent = 0, selfSatisfaction = null,
-    targetTaskId = '', note = '', nowMs = Date.now(), decisionAt }) {
+    targetTaskId = '', projectPending = false, note = '', nowMs = Date.now(), decisionAt }) {
     if (!activity || !['completed', 'failed', 'interrupted', 'skipped'].includes(outcome))
       throw Error('无效的活动或执行结果');
     const rows = list();
     const index = decisionAt ? rows.findLastIndex(r => !r.outcome && r.at === decisionAt) : -1;
-    const row = { ...rows[index], activity, outcome, energySpent, selfSatisfaction,
+    const row = { ...rows[index], activity, outcome, energySpent, selfSatisfaction, ...(projectPending && { projectPending: true }),
       targetTaskId, note: String(note).slice(0, 300), at: new Date(nowMs).toISOString() };
     if (index >= 0) rows.splice(index, 1);
     save([...rows, row]);

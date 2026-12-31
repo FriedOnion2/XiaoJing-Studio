@@ -275,7 +275,7 @@ export function createAgentToolbox({
     serverId: a.serverId, toolName: a.toolName, args: a.args, channel: ctx.scope, caller: ctx.autonomous ? 'autonomous' : 'owner', isOwner: !ctx.autonomous, isGroup: false,
   }));
   // The wake owns delivery. Never give a model a direct QQ transport.
-  register('send_owner_message', 'text,preferVoice?,artifactSummary?,imagePath?', (a, ctx) => ctx.queueOwnerMessage(a));
+  register('send_owner_message', 'text,preferVoice?,artifactSummary?,imagePath?或artifactPath?本轮写出的文件，默认不附文件', (a, ctx) => ctx.queueOwnerMessage(a));
 
   function available({ scope, isOwner, isGroup, allowBrowser = true, allowedScopes, cfg = configStore?.load?.() || {} }) {
     const allowed = allowedScopes && new Set(allowedScopes);

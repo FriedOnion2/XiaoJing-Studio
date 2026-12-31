@@ -13,6 +13,7 @@ const shareLabels = {
   quiet: '静默时段', privacy: '暂不打扰', active_chat: '正在对话', serious: '严肃对话保护',
   daily_limit: '当天额度已满', cooldown: '仍在冷却', duplicate: '与最近分享重复',
   no_channel: '通道未开放', filtered: '内容已过滤', blocked: '分享受限',
+  attachment_changed: '所选附件已变化或无法核验',
 };
 
 function shareOutcome(result) {
@@ -20,6 +21,7 @@ function shareOutcome(result) {
   if (!result.wantsToShare) return 'no_request';
   if (result.shareAllowed) return 'delivery_failed';
   const reason = result.entry?.pushSkipReason || '';
+  if (/所选附件/.test(reason)) return 'attachment_changed';
   if (/静默/.test(reason)) return 'quiet';
   if (/想静静/.test(reason)) return 'privacy';
   if (/活跃私聊/.test(reason)) return 'active_chat';

@@ -129,6 +129,8 @@ export async function registerContinuityTests(test) {
       finally { loop.stop(); }
     }
     scheduled(ended + 35 * 60000);
+    restart().decisions.recordOutcome({ targetTaskId: project.id, activity: 'share_with_owner',
+      outcome: 'completed', projectPending: true, nowMs: ended });
     now += 10 * 60000;
     scheduled(ended + 35 * 60000);
     const sooner = now + 120000;

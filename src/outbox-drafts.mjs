@@ -26,7 +26,7 @@ export function attachmentOptions(file) {
   return isImageArtifact(file) ? { imagePath: file } : { artifactPath: file };
 }
 
-export function selectArtifact({ files, projectId, creativeReview, verify, preferred, bestVersion }) {
+export function selectArtifact({ files, projectId, creativeReview, verify, preferred, bestVersion, fixedArtifact = false }) {
   if (!verify) return null;
   const candidates = [...new Set([preferred, ...files.slice().reverse()].filter(Boolean))];
   const project = creativeReview?.getProject?.(projectId) || creativeReview?.listProjects?.()
@@ -34,14 +34,14 @@ export function selectArtifact({ files, projectId, creativeReview, verify, prefe
   const versions = project?.versions.filter(v => v.verified) || [];
   const best = creativeReview?.getBestArtifact?.(project?.projectId || projectId)
     ?? versions.find(v => v.version === project?.bestVersion);
-  const order = [best?.artifactPath, preferred, ...candidates.filter(isImageArtifact), ...candidates].filter(Boolean);
+  const order = fixedArtifact ? [preferred] : [best?.artifactPath, preferred, ...candidates.filter(isImageArtifact), ...candidates].filter(Boolean);
   for (const file of new Set(order)) {
     if (project?.versions.some(v => key(v.artifactPath) === key(file)) &&
         !versions.some(v => key(v.artifactPath) === key(file))) continue;
-    const check = verify(file);
-    if (!check?.ok) continue;
+    const check = verify(file, { fingerprint: fixedArtifact });
+    if (!check?.ok || (fixedArtifact && !check.digest)) continue;
     const version = file === best?.artifactPath ? best : versions.findLast(v => key(v.artifactPath) === key(file));
-    return { artifactPath: file, projectId: project?.projectId || projectId,
+    return { artifactPath: file, projectId: project?.projectId || projectId, ...(fixedArtifact && { fixedArtifact: true, artifactDigest: check.digest }),
       bestVersion: version?.version || bestVersion || 'v1', artifactSize: check.size, artifactUpdatedAt: check.updatedAt };
   }
   return null;
@@ -75,7 +75,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
   }
   function saveDraft({ topic, content, reasonToShare = '', relatedProjectId = null,
     artifactPath = null, projectId = relatedProjectId, bestVersion = null, ownerFeedback = null,
-    expectedOwner, taskId, artifactSize, artifactUpdatedAt,
+    expectedOwner, taskId, artifactSize, artifactUpdatedAt, fixedArtifact = false, artifactDigest,
     ttlHours = 36, relevance = 0.65, sourceEvent = null }) {
     const now = +clock();
     topic = String(topic || '').trim();
@@ -85,7 +85,8 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
     if (artifactPath) {
       const existing = rows.find(d => d.artifactPath && d.deliveryState !== 'expired'
         && String(d.expectedOwner || '') === String(expectedOwner || '')
-        && (key(d.artifactPath) === key(artifactPath) || (projectId && bestVersion && d.projectId === projectId && d.bestVersion === bestVersion))
+        && Boolean(d.fixedArtifact) === fixedArtifact && (!fixedArtifact || d.artifactDigest === artifactDigest)
+        && (key(d.artifactPath) === key(artifactPath) || (!fixedArtifact && projectId && bestVersion && d.projectId === projectId && d.bestVersion === bestVersion))
         && (!artifactUpdatedAt || !d.artifactUpdatedAt || artifactUpdatedAt === d.artifactUpdatedAt));
       if (existing) return existing;
     }
@@ -97,7 +98,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
     const old = sameTopic.find(d => d.status === 'pending');
     const draft = { id: old?.id || randomUUID(), topic, reasonToShare, content, relatedProjectId,
       artifactPath, projectId, bestVersion, ownerFeedback, deliveredChannels: [], deliveryState: 'pending',
-      expectedOwner, taskId, artifactSize, artifactUpdatedAt,
+      expectedOwner, taskId, artifactSize, artifactUpdatedAt, ...(fixedArtifact && { fixedArtifact: true, artifactDigest }),
       relevance: Math.max(0, Math.min(1, Number(relevance) || 0)),
       createdAt: old?.createdAt || new Date(now).toISOString(),
       expiresAt: new Date(now + ttlHours * hour).toISOString(), status: 'pending', sourceEvent };
@@ -158,7 +159,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
           d.relevance < 0.5 || Date.parse(d.createdAt) > nowMs ||
           (owner && d.expectedOwner && String(owner) !== String(d.expectedOwner))) continue;
       try {
-        const best = d.projectId && creativeReview?.getBestArtifact?.(d.projectId);
+        const best = !d.fixedArtifact && d.projectId && creativeReview?.getBestArtifact?.(d.projectId);
         if (best && key(best.artifactPath) !== key(d.artifactPath)) {
           const check = verifyArtifact?.(best.artifactPath);
           if (!check?.ok) continue;
@@ -171,7 +172,8 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
           write(rows);
           return d;
         }
-        const result = verifyArtifact?.(d.artifactPath);
+        const result = verifyArtifact?.(d.artifactPath, { fingerprint: Boolean(d.fixedArtifact) });
+        if (d.fixedArtifact && (!d.artifactDigest || result?.digest !== d.artifactDigest)) continue;
         if (result === true || (result?.ok && (!d.artifactSize || result.size === d.artifactSize)
           && (!d.artifactUpdatedAt || result.updatedAt === d.artifactUpdatedAt))) return d;
       } catch { /* Try the next draft if the file became inaccessible. */ }

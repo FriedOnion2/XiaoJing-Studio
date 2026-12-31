@@ -4,14 +4,141 @@ import { createInterestLoop } from '../../src/interest-loop.mjs';
 import { createAgentToolbox } from '../../src/agent-toolbox.mjs';
 import { gateChatMemory } from '../../src/companion-cognition.mjs';
 import { createXiaoJingApp } from '../../src/server.mjs';
+import { createLifeGoals } from '../../src/life-goals.mjs';
 import { createGrowthJournal } from '../../src/growth-journal.mjs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, utimesSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import * as learning from '../../src/learning-tools.mjs';
 
+const request = (name, args = {}) => '[[TOOL:' + JSON.stringify({ name, args }) + ']]';
+async function withWake(activity, run, maxSteps = 10) {
+  const dataDir = makeTempDir();
+  testConfig(dataDir, { qq: { enabled: false, ownerQQ: '12345' }, explore: { enabled: false },
+    autonomous: { enabled: false, maxSteps, pushToOwnerQQ: true, autoBiliOnWake: false,
+      quietHoursStart: 0, quietHoursEnd: 0 } });
+  const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+  const loop = app.autonomousLoop;
+  const sent = [];
+  app.qqService.sendOwnerMessage = async (text, opts) => {
+    sent.push({ text, image: opts.imagePath, file: opts.artifactPath });
+    return { ok: true, deliveredText: text };
+  };
+  loop.decisions.decide = () => ({ activity, reason: '测试' });
+  async function wake(replies, projectId) {
+    app.llmEngine.chat = async () => ({ ok: true, text: replies.shift() || '[[PENDING]]' });
+    const result = await loop.runWakeOnce({ withLlm: true, projectId });
+    const latest = loop.decisions.list().at(-1);
+    return { ...result, feedback: latest.outcome, projectPending: latest.projectPending };
+  }
+  try { await run({ app, dataDir, wake, sent }); }
+  finally { await app.close(); }
+}
+
 export async function registerAgencyTests(test) {
+  await test('本轮写入不等于同意分享，指定附件只交付选中的那一份', async () => {
+    for (const choice of ['text', 'note', 'lost', 'replaced']) await withWake('share_with_owner', async ({ app, wake, sent }) => {
+      const args = { text: '我发现了一个倒影' };
+      if (choice !== 'text') args.artifactPath = choice === 'lost' ? '旧日记.txt' : '水面.txt';
+      app.xiaojingDesk.writeFile('旧日记.txt', '没有选择');
+      const out = await wake([request('desk_write', { path: '水面.txt', content: '初稿' }),
+        request('desk_write', { path: '私下.txt', content: '不想发送' }), request('send_owner_message', args),
+        ...(choice === 'replaced' ? [request('desk_write', { path: '水面.txt', content: '重新写的私稿' })] : []), '好了']);
+      if (choice === 'lost' || choice === 'replaced') {
+        assert.equal(sent.length, 0);
+        assert.equal(out.shareSucceeded, false);
+        assert.equal(app.outboxDrafts.listDrafts().length, 0);
+      } else {
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].file, choice === 'note' ? '水面.txt' : undefined);
+        assert.equal(out.shareSucceeded, true);
+      }
+    });
+  });
+
+  await test('自主分享选中的文件在延期后仍按原版本核对，不能换成项目里另一份作品', async () =>
+    withWake('share_with_owner', async ({ app, wake, sent }) => {
+      const hour = (new Date().getUTCHours() + 8) % 24;
+      app.configStore.save({ autonomous: { quietHoursStart: hour, quietHoursEnd: (hour + 2) % 24 } });
+      const out = await wake([request('desk_write', { path: 'A.txt', content: 'A' }),
+        request('send_owner_message', { text: '看看这段', artifactPath: 'A.txt' }), '结束']);
+      assert.equal(out.shareSucceeded, false);
+      assert.equal(sent.length, 0);
+      const [draft] = app.outboxDrafts.listDrafts();
+      assert.equal(draft.artifactPath, 'A.txt');
+      app.xiaojingDesk.writeFile('B.txt', '不想发送');
+      const box = app.outboxDrafts;
+      app.configStore.save({ autonomous: { quietHoursStart: 0, quietHoursEnd: 0 } });
+      const options = { verifyArtifact: app.taskLedger.verify, owner: '12345',
+        creativeReview: { getBestArtifact: () => ({ artifactPath: 'B.txt', version: 'v2' }) } };
+      const pick = () => box.pickReadyForProactive(Date.now(), options);
+      assert.equal(pick()?.artifactPath, 'A.txt');
+      const file = app.xiaojingDesk.resolveSafePath('A.txt');
+      // Simulate a copy tool retaining the recorded mtime even after replacing the bytes.
+      app.xiaojingDesk.writeFile('A.txt', 'Z');
+      utimesSync(file, new Date(draft.artifactUpdatedAt), new Date(draft.artifactUpdatedAt));
+      assert.equal(app.taskLedger.verify('A.txt').size, draft.artifactSize);
+      assert.equal(app.taskLedger.verify('A.txt').updatedAt, draft.artifactUpdatedAt);
+      assert.equal(pick(), null);
+    }));
+
+  await test('中间一次工具不可用不把已送达的分享记为失败，也不替她宣布结项', () =>
+    withWake('share_with_owner', async ({ wake, sent }) => {
+      const result = await wake([request('missing_tool'), request('send_owner_message', { text: '窗边的风变凉了' }), '[[PENDING]]']);
+      assert.equal(sent.length, 1);
+      assert.equal(result.shareSucceeded, true);
+      assert.equal(result.taskCompleted, false);
+      assert.equal(result.feedback, 'completed');
+      assert.equal(result.projectPending, true);
+    }));
+
+  await test('已有有效结果时，额度耗尽或自己决定暂缓都记为中断，执行报错仍可追踪', async () => {
+    for (const end of ['budget', 'pending']) await withWake('explore_interest', async ({ wake }) => {
+      const out = await wake([request('missing_tool'), request('desk_write', { path: '云.txt', content: '一朵云' }), '[[PENDING]]']);
+      assert.equal(out.budgetExhausted, end === 'budget');
+      assert.equal(out.taskCompleted, false);
+      assert.equal(out.artifactsCreated, true);
+      assert.equal(out.toolUsage.toolFailures, 1);
+      assert.equal(out.feedback, 'interrupted');
+    }, end === 'budget' ? 2 : 6);
+    await withWake('explore_interest', async ({ wake }) => {
+      const out = await wake(Array(3).fill(request('missing_tool')));
+      assert.equal(out.toolUsage.stopReason, 'tool_error');
+      assert.equal(out.feedback, 'failed');
+    });
+  });
+
+  await test('只更新项目说明时，不能把账上旧作品和不存在的文件记作本轮新作', () =>
+    withWake('explore_interest', async ({ app, wake }) => {
+      app.xiaojingDesk.writeFile('旧稿.txt', '原来的内容');
+      const { id } = app.xiaojingDesk.createProject({ title: '读稿' });
+      app.xiaojingDesk.updateProject(id, { artifacts: ['旧稿.txt', '还没有.txt'] });
+      const out = await wake([request('project_manage', { action: 'update', id, progressNote: '看了封面' }), '整理好了']);
+      assert.deepEqual(out.artifacts, []);
+      assert.equal(out.artifactsCreated, false);
+    }));
+
+  await test('空作品没有通过实际验收，不记为本轮产出', () =>
+    withWake('explore_interest', async ({ wake }) => {
+      const out = await wake([request('desk_write', { path: '空稿.txt', content: '' }), '写好了']);
+      assert.equal(out.artifactsCreated, false);
+      assert.deepEqual(out.artifacts, []);
+      assert.equal(out.taskCompleted, false);
+    }));
+
+  await test('续做项目中只想聊一句时，不附上以前的私人文件', () =>
+    withWake('continue_project', async ({ app, dataDir, wake, sent }) => {
+      app.xiaojingDesk.writeFile('旧草稿.txt', '不准备分享');
+      const goal = createLifeGoals({ dataDir, taskLedger: app.taskLedger }).createGoal({
+        title: '看看天空', checkpoint: { artifacts: ['旧草稿.txt'], nextAction: '看云' } });
+      const result = await wake([request('send_owner_message', { text: '今天云的边缘像一道光' }), '看完了'], goal.id);
+      assert.equal(result.shareSucceeded, true);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].file, undefined);
+      assert.equal(sent[0].image, undefined);
+    }));
+
   await test('学习工具优先采用明确路径，也支持工作区相邻的工具目录', () => {
     const root = makeTempDir();
     const appRoot = path.join(root, 'studio');

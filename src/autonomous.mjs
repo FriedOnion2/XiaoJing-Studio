@@ -31,6 +31,12 @@ import {
   summarizeRecentStylePatterns,
 } from './bili-style-guard.mjs';
 
+function outputFiles(row) {
+  if (!row.ok || row.name === 'project_manage' || row.name === 'creative_review') return [];
+  return row.files || (['desk_write', 'desk_edit', 'blender_run', 'godot_run'].includes(row.name) && row.result?.path
+    ? [row.result.path] : []);
+}
+
 function readHeadOrTail(filePath, maxChars = 6000, tail = true) {
   try {
     if (!filePath || !fs.existsSync(filePath)) return '';
@@ -298,11 +304,12 @@ export function createAutonomousLoop({
     const activity = resting ? 'rest_quietly' : wake.activity || wake.decision?.activity || 'wake';
     let outcome;
     if (interrupted) outcome = 'interrupted';
-    else if (result.mode === 'error' || result.ok === false || wake.failed) outcome = 'failed';
+    else if (result.mode === 'error' || result.ok === false) outcome = 'failed';
+    else if (activity === 'share_with_owner' && result.shareSucceeded) outcome = 'completed';
+    else if (wake.failed) outcome = 'failed';
     else if (result.budgetExhausted || wake.pending) outcome = 'interrupted';
     else if (resting || result.skipped || result.mode === 'local_snapshot_only') outcome = 'skipped';
-    else if (activity === 'share_with_owner') outcome = result.shareSucceeded ? 'completed'
-      : result.shareAllowed ? 'failed' : 'skipped';
+    else if (activity === 'share_with_owner') outcome = result.shareAllowed ? 'failed' : 'skipped';
     else if (result.taskCompleted || result.shareSucceeded || result.browse || result.mode === 'quiet_sleep_consolidation') outcome = 'completed';
     else outcome = 'skipped';
     if (resting && !interrupted) personaAutonomy?.stepDrives?.({ event: 'rest_quietly' });
@@ -310,6 +317,7 @@ export function createAutonomousLoop({
     const energySpent = Math.max(0, wake.energyBefore - energyAfter) || 0;
     decisions.recordOutcome({ activity, outcome, energySpent, decisionAt: wake.decisionAt,
       targetTaskId: wake.targetTaskId, selfSatisfaction: wake.selfSatisfaction,
+      projectPending: Boolean(wake.targetTaskId && !result.taskCompleted && result.mode === 'agent_wake'),
       note: result.reason || result.note || result.mode, nowMs: +clock() });
   }
 
@@ -431,7 +439,7 @@ export function createAutonomousLoop({
       let receipt;
       try {
         receipt = await qqService.sendOwnerMessage(ready.content, {
-          ...attachmentOptions(ready.artifactPath), expectedOwner: ready.expectedOwner || cfg.qq.ownerQQ,
+          ...attachmentOptions(ready.artifactPath), expectedDigest: ready.artifactDigest, expectedOwner: ready.expectedOwner || cfg.qq.ownerQQ,
           signal, correlationId: corrId,
         });
       } catch (error) {
@@ -948,6 +956,7 @@ export function createAutonomousLoop({
       ...opts, signal,
     });
     let outbound = null;
+    const written = new Set();
     let llmRes;
     if (planning) {
       if (chosen) {
@@ -986,7 +995,7 @@ export function createAutonomousLoop({
         willExecuteProspective && '待办：' + autonomyDecision.dueIntents[0].action,
         (silent || ownerQuiet() || pushBlockedByQuota)
           ? '现在不宜打扰。想稍后分享时才用 send_owner_message 留稿。未提交的文字和作品只留给自己。'
-          : '做出得意作品或有真心想聊的发现时，可用 send_owner_message（可附 imagePath 或 preferVoice）自然分享给老爹。',
+          : '有真心想聊的发现时，可用 send_owner_message 自然分享。默认只发文字，想附图用 imagePath，想附本轮写出的文件用 artifactPath。',
       ].filter(Boolean).join('\n');
       llmRes = await agentToolbox.runToolLoop({
         signal, scope: 'autonomous', maxSteps, creativeProjectId, creativeTitle: chosen?.title, currentGoal: chosen,
@@ -994,16 +1003,24 @@ export function createAutonomousLoop({
         messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
         onToolResult(row) {
           signal.throwIfAborted();
+          for (const file of outputFiles(row)) written.add(file);
           if (project && row.creativeProjectId && row.creativeProjectId !== (project.creativeProjectId || project.id)) {
             project.creativeProjectId = row.creativeProjectId;
             taskLedger.updateTask(project.id, { creativeProjectId: row.creativeProjectId });
           }
           if (project) taskLedger.recordStep(project.id, row);
         },
-        queueOwnerMessage({ text, preferVoice, artifactSummary, imagePath }) {
+        queueOwnerMessage({ text, preferVoice, artifactSummary, imagePath, artifactPath }) {
           if (outbound || !text?.trim()) throw Error('消息为空或本轮已提交');
-          outbound = { imagePath, text: [text, artifactSummary].filter(Boolean).join('\n'), preferVoice: typeof preferVoice === 'boolean' ? preferVoice : undefined };
-          return { queued: true, delivered: false };
+          if (imagePath && (artifactPath || !isImageArtifact(imagePath))) throw Error('请只选择一份附件，图片用 imagePath');
+          if (artifactPath && (!taskLedger || !written.has(artifactPath))) throw Error('文件附件只可选择本轮写出的作品');
+          const preferred = imagePath || artifactPath;
+          const attachment = preferred && taskLedger && selectArtifact({ files: [preferred], preferred, fixedArtifact: true,
+            projectId: project?.creativeProjectId || creativeProjectId || corrId, creativeReview, verify: taskLedger.verify });
+          if (preferred && taskLedger && !attachment) throw Error('所选附件无法核验，请重新选择或只发文字');
+          outbound = { imagePath, attachment, text: [text, artifactSummary].filter(Boolean).join('\n'),
+            preferVoice: typeof preferVoice === 'boolean' ? preferVoice : undefined };
+          return { queued: true, delivered: false, attachment: Boolean(preferred) };
         },
       });
       if (stopped()) return;
@@ -1023,9 +1040,12 @@ export function createAutonomousLoop({
     if (stopped()) return;
     const rows = llmRes.results || [];
     const budgetExhausted = Boolean(llmRes.exhausted || llmRes.budgetExhausted);
-    const artifacts = [...new Set([...(llmRes.files || []), ...rows.filter(r => r.ok).flatMap(r =>
-      r.files || (r.name === 'project_manage' ? r.result?.artifacts || [] :
-        ['desk_write', 'desk_edit', 'blender_run', 'godot_run'].includes(r.name) ? [r.result?.path] : []))].filter(Boolean))];
+    // Registering or reviewing an existing file is not a write. Verify outputs again
+    // after the last tool, since later steps may have removed or invalidated them.
+    const references = new Set(rows.filter(r => r.ok && ['project_manage', 'creative_review'].includes(r.name))
+      .flatMap(r => r.files || r.result?.artifacts || []));
+    const outputs = new Set([...rows.flatMap(outputFiles), ...(llmRes.files || []).filter(file => !references.has(file))]);
+    const artifacts = [...outputs].filter(file => file && (!taskLedger || taskLedger.verify(file).ok));
     const saved = rows.findLast(r => r.ok && r.name === 'goal_manage' && r.action === 'checkpoint');
     let target = chosen || saved?.result;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
@@ -1037,13 +1057,14 @@ export function createAutonomousLoop({
     const recordedProjectId = rows.findLast(row => row.ok && row.creativeProjectId)?.creativeProjectId;
     const evidence = [...new Set([...(linked?.artifacts || []), ...(current?.checkpoint?.artifacts || []), ...artifacts])];
     if (linked && linked.status === 'running') taskLedger.updateTask(linked.id, { artifacts: evidence });
-    const verified = acceptsArtifact(goalText, evidence, taskLedger);
+    const verified = (!outputs.size || artifacts.length > 0) && acceptsArtifact(goalText, evidence, taskLedger);
     const taskCompleted = llmRes.ok !== false && verified && !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0)) && (current?.status === 'completed' ||
       (!pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
         && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning)));
-    wake.failed = llmRes.ok === false || llmRes.stalled || (!taskCompleted &&
-      (rows.some(row => !row.ok) || (!verified && !budgetExhausted && !pending)));
-    wake.pending = !taskCompleted && Boolean(pending || saved);
+    const repeatPause = ['repeated_read', 'repeated_tool'].includes(llmRes.toolUsage?.stopReason);
+    wake.pending = !taskCompleted && Boolean(pending || saved || repeatPause);
+    wake.failed = llmRes.ok === false || (llmRes.stalled && !repeatPause) || (!taskCompleted &&
+      !budgetExhausted && !wake.pending && (rows.some(row => !row.ok) || !verified));
     const review = rows.findLast(row => row.ok && row.name === 'creative_review' && row.action === 'record_review');
     wake.selfSatisfaction = review?.result?.versions?.find(v => v.version === review.version)?.score ?? llmRes.selfSatisfaction;
     if (planning) {
@@ -1074,11 +1095,11 @@ export function createAutonomousLoop({
     if (target) wake.targetTaskId = target.id;
     if (taskCompleted && executedIntentId) personaAutonomy?.markIntentFired?.([executedIntentId]);
 
-    const preferred = isImageArtifact(outbound?.imagePath) ? outbound.imagePath : llmRes.latestImg;
-    const artifact = taskCompleted && (evidence.length || preferred)
-      ? selectArtifact({ files: evidence, preferred,
-        projectId: recordedProjectId || linked?.creativeProjectId || target?.id || llmRes.projectId || corrId, bestVersion: llmRes.bestVersion,
-        creativeReview, verify: taskLedger?.verify }) : null;
+    const selected = outbound?.attachment;
+    const check = selected && taskLedger.verify(selected.artifactPath, { fingerprint: true });
+    const attachmentChanged = selected && (!check.ok || selected.artifactDigest !== check.digest ||
+      selected.artifactSize !== check.size || selected.artifactUpdatedAt !== check.updatedAt);
+    const artifact = attachmentChanged ? null : selected;
     let artifactDelivered = false;
     const parsedIntents = parseIntentDirectives(planning ? '无须打扰' : llmRes.text || '');
     const parsedMood = parseMoodDirectives(parsedIntents.cleanedText || '');
@@ -1134,7 +1155,7 @@ export function createAutonomousLoop({
     }
     if (stopped()) return;
     const explicitSilence = /^无[须需]打扰/.test(replyText);
-    const wantsSilence = !replyText || explicitSilence || Boolean(templateDriftBlocked);
+    const wantsSilence = !replyText || explicitSilence || Boolean(templateDriftBlocked || attachmentChanged);
 
     // 记录已看过的 B 站 BV 号（私信 key 仅在实际送达或模型明确判断无需回复时才记为已处理，失败时留待下轮重发）
     const seenState = readBiliSeen();
@@ -1145,7 +1166,7 @@ export function createAutonomousLoop({
     let biliDmPushed = false;
     let qqPushed = false;
     let shareAllowed = false;
-    let pushSkipReason = templateDriftBlocked || '';
+    let pushSkipReason = attachmentChanged ? '所选附件已变化或无法核验' : templateDriftBlocked || '';
     const isBiliShare = biliVideos.length > 0
       || newOwnerDmKeys.length > 0
       || /(?:bilibili\.com|b23\.tv|bili2233\.cn|BV[0-9A-Za-z]{10})/i.test(`${browseResult?.picked?.url || ''}\n${replyText}`);
@@ -1236,7 +1257,8 @@ export function createAutonomousLoop({
             mood, text: replyText, channel: 'qq_owner_private', isProactive: true, hour: shanghaiHour(sendTime), dailyProactiveVoiceCount, config: cfg,
           }) === 'voice';
           const sent = await qqService.sendOwnerMessage(replyText, { signal, correlationId: corrId, preferVoice,
-            ...(artifact ? attachmentOptions(artifact.artifactPath) : { imagePath: outbound?.imagePath }), expectedOwner: cfg.qq?.ownerQQ,
+            ...(artifact ? attachmentOptions(artifact.artifactPath) : { imagePath: outbound?.imagePath }),
+            expectedDigest: artifact?.artifactDigest, expectedOwner: cfg.qq?.ownerQQ,
             mood, dailyProactiveVoiceCount });
           if (sent?.interrupted && !chosen) wake.interrupted = true;
           artifactDelivered = Boolean(artifact && sent?.ok && !sent.interrupted);
@@ -1524,7 +1546,7 @@ export function createAutonomousLoop({
         const last = outcomes.findLast(row => row.targetTaskId === goal.id);
         const ended = Date.parse(last?.at);
         let at = due;
-        if (ended >= due && ended <= now && last.outcome !== 'completed' && ended + interval > now) {
+        if (ended >= due && ended <= now && (last.projectPending || last.outcome !== 'completed') && ended + interval > now) {
           at = ended + interval;
           projectNotBefore.set(goal.id, at);
         }

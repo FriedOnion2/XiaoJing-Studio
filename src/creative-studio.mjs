@@ -2,16 +2,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHeavyScheduler } from './background-worker.mjs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { scanCodeSafety } from './evolution-guard.mjs';
 
-export function verifyArtifact(desk, relPath) {
+// Only hash explicitly selected attachments. Ordinary project checks stay lightweight.
+export function attachmentDigest(file) {
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const fd = fs.openSync(file, 'r');
+  try {
+    let bytes;
+    while ((bytes = fs.readSync(fd, buffer, 0, buffer.length, null))) hash.update(buffer.subarray(0, bytes));
+    return hash.digest('hex');
+  } finally { fs.closeSync(fd); }
+}
+
+export function verifyArtifact(desk, relPath, { fingerprint = false } = {}) {
   const result = { path: relPath, ok: false };
   try {
     if (!relPath || typeof relPath !== 'string') throw Error('缺少书桌路径');
     const resolve = rel => desk.resolveArtifactPath ? desk.resolveArtifactPath(rel) : desk.resolveSafePath(rel);
     let file = resolve(relPath);
-    if (fs.statSync(file).isDirectory()) file = resolve(path.join(relPath, 'project.godot'));
+    if (!fingerprint && fs.statSync(file).isDirectory()) file = resolve(path.join(relPath, 'project.godot'));
     const stat = fs.statSync(file);
     if (!stat.isFile() || !stat.size) throw Error('空文件或无效作品');
     if (/\.(png|jpe?g)$/i.test(file)) {
@@ -30,7 +42,8 @@ export function verifyArtifact(desk, relPath) {
           throw Error('缺少文献条目');
       } else if (!/^@\w+\s*\{\s*[^,{}]+,\s*\w+\s*=\s*[\s\S]+\}$/.test(raw)) throw Error('BibTeX 无效');
     }
-    return { ...result, ok: true, size: stat.size, updatedAt: stat.mtime.toISOString() };
+    return { ...result, ok: true, size: stat.size, updatedAt: stat.mtime.toISOString(),
+      ...(fingerprint && { digest: attachmentDigest(file) }) };
   } catch (error) {
     return { ...result, error: error.code ? '书桌文件不存在或不可读' : error instanceof SyntaxError ? 'JSON 无效' : error.message };
   }

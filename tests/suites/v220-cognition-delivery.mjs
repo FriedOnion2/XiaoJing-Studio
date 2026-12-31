@@ -6,7 +6,7 @@ import { createXiaoJingApp } from '../../src/server.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 const ownerQQ = '12345';
-function fixture({ failUpload = false } = {}) {
+function fixture({ failUpload = false, onText } = {}) {
   const dataDir = makeTempDir();
   const store = testConfig(dataDir, {
     qq: { enabled: false, ownerQQ, allowedPrivates: ['67890'], allowedGroups: ['54321'] },
@@ -17,6 +17,7 @@ function fixture({ failUpload = false } = {}) {
   const app = createXiaoJingApp({ dataDir, fetchImpl: async (url, opts) => {
     if (!/send_private_msg|send_group_msg|upload_private_file/.test(url)) throw Error('offline');
     sent.push(JSON.parse(opts.body));
+    if (String(url).endsWith('/send_private_msg')) onText?.(app.xiaojingDesk);
     if (failUpload && String(url).endsWith('/upload_private_file')) return Response.json({ status: 'failed', retcode: 1 });
     return Response.json({ status: 'ok', retcode: 0, data: { message_id: 9 } });
   } });
@@ -24,6 +25,20 @@ function fixture({ failUpload = false } = {}) {
 }
 
 export async function registerV220Tests(test) {
+  await test('QQ 文字回执期间换稿，不上传刚被替换的文件', async () => {
+    const { app, sent } = fixture({ onText: desk => desk.writeFile('海.md', '临时不想分享') });
+    try {
+      const replies = ['[[TOOL:{"name":"desk_write","args":{"path":"海.md","content":"一段潮声"}}]]',
+        '[[TOOL:{"name":"send_owner_message","args":{"text":"听听海","artifactPath":"海.md"}}]]', '结束'];
+      app.llmEngine.chat = async () => ({ text: replies.shift() || '结束' });
+      const result = await app.autonomousLoop.runWakeOnce({ withLlm: true });
+      assert.equal(result.qqPushed, true);
+      assert.equal(result.shareSucceeded, false);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].file, undefined);
+      assert.equal(app.outboxDrafts.pickReadyForProactive(Date.now(), { verifyArtifact: app.taskLedger.verify }), null);
+    } finally { await app.close(); }
+  });
   await test('v220 四层熟练度按成功调用、验收作品及完成任务晋升，摘要排除未用技能', () => {
     const dataDir = makeTempDir();
     const world = createCognitiveWorld({ dataDir });
@@ -216,11 +231,13 @@ export async function registerV220Tests(test) {
       const hour = (new Date().getUTCHours() + 8) % 24;
       store.save({ autonomous: { quietHoursStart: hour, quietHoursEnd: (hour + 2) % 24 } });
       let runs = 0;
-      app.agentToolbox.runToolLoop = async ({ queueOwnerMessage }) => {
+      app.agentToolbox.runToolLoop = async ({ queueOwnerMessage, onToolResult }) => {
         runs++;
         app.xiaojingDesk.writeFile('海.md', '潮声');
-        queueOwnerMessage({ text: '想让你看看这段潮声' });
-        return { text: '写好了', files: ['海.md'], results: [{ name: 'desk_write', ok: true }] };
+        const row = { name: 'desk_write', ok: true, files: ['海.md'] };
+        onToolResult(row);
+        queueOwnerMessage({ text: '想让你看看这段潮声', artifactPath: '海.md' });
+        return { text: '写好了', files: ['海.md'], results: [row] };
       };
       await app.autonomousLoop.runWakeOnce({ withLlm: true });
       assert.equal(sent.length, 0);

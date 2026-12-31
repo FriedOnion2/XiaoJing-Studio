@@ -1,4 +1,6 @@
 import { isTransientNetworkError } from './network-retry.mjs';
+import { createHash } from 'node:crypto';
+import { attachmentDigest } from './creative-studio.mjs';
 import { redactSensitiveText } from './trace.mjs';
 import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
 import { createGroupAmbientStore, localAmbientReply, shouldAmbientJoinGroup } from './group-ambient.mjs';
@@ -1349,7 +1351,7 @@ export function createQqOneBotService({
     finally { clearTimeout(timer); }
   }
 
-  async function sendOwnerMessage(text, { imagePath, artifactPath, signal, expectedOwner, correlationId = '', preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
+  async function sendOwnerMessage(text, { imagePath, artifactPath, expectedDigest, signal, expectedOwner, correlationId = '', preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
     const cfg = configStore.load();
     const target = String(cfg.qq?.ownerQQ || '').trim();
     if (expectedOwner && String(expectedOwner) !== target) return { ok: false, reason: 'owner_changed' };
@@ -1377,6 +1379,7 @@ export function createQqOneBotService({
     if (artifactPath) {
       const file = desk.resolveArtifactPath(artifactPath);
       if (!fs.statSync(file).isFile()) return { ok: false, reason: 'invalid_desk_file' };
+      if (expectedDigest && attachmentDigest(file) !== expectedDigest) return { ok: false, reason: 'attachment_changed' };
       attachment = { user_id: Number(target), file, name: path.basename(file) };
       preferVoice = false;
     }
@@ -1385,6 +1388,8 @@ export function createQqOneBotService({
       try {
         const { buffer } = await loadOutboundImage(imagePath, { dataDir: configStore.dataDir,
           deskRoot: cfg.desk?.rootDir || path.join(configStore.dataDir, 'xiaojing-desk'), deskOnly: true });
+        if (expectedDigest && createHash('sha256').update(buffer).digest('hex') !== expectedDigest)
+          return { ok: false, reason: 'attachment_changed' };
         image = { type: 'image', data: { file: 'base64://' + buffer.toString('base64') } };
       } catch {
         return { ok: false, reason: 'invalid_desk_image' };
@@ -1439,6 +1444,8 @@ export function createQqOneBotService({
         if (attachment && sent.length === segments.length) {
           if (signal?.aborted || sendEpoch !== sessionEpoch || turn.controller.signal.aborted)
             return { ok: false, interrupted: true, deliveredText: sent.join('\n') };
+          if (expectedDigest && attachmentDigest(desk.resolveArtifactPath(artifactPath)) !== expectedDigest)
+            return { ok: false, interrupted: true, deliveredText: sent.join('\n'), reason: 'attachment_changed' };
           await callOneBotHttp('upload_private_file', attachment);
         }
       } catch (error) {
