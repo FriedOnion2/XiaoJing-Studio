@@ -84,4 +84,19 @@ export async function registerScheduleTests(test) {
     state.now += 5 * minute;
     assert.equal(restart(), state.now + 90 * minute);
   });
+
+  await test('刚超过自选休息到点时间重启，不用更长的常规节律把已到期项目重新推迟', () => {
+    const { goals, loop, restart, state } = fixture();
+    const a = goals.createGoal({ title: '等一等', checkpoint: { nextAction: '再核对' } });
+    loop().decisions.recordOutcome({ activity: 'continue_project', outcome: 'interrupted', targetTaskId: a.id, nowMs: state.now });
+    state.minutes = 25;
+    assert.equal(restart(), startTime + 25 * minute);
+    state.minutes = 90;
+    state.now += 24 * minute;
+    assert.equal(restart(), startTime + 25 * minute);
+    state.now += 2 * minute;
+    assert.equal(restart(), state.now);
+    state.now += minute;
+    assert.equal(restart(), state.now);
+  });
 }
