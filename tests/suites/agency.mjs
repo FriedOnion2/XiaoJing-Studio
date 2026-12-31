@@ -291,7 +291,7 @@ export async function registerAgencyTests(test) {
       if (url.endsWith('select-best')) sent = opts.body;
       return { projects: [project], entries: [{ at: '2026-10-01', summary: '校对', toolUsage: {
         used: 8, limit: 48, deskReads: 6, repeatedPages: 2, changedFiles: 1, autoContinued: 3, resumedReads: 1, manualContinued: 2, manualResumed: 1, undeliveredReads: 1,
-        toolFailures: 4, malformedCalls: 1, restrictedTools: 1, unknownTools: 1,
+        explicitRereads: 1, repeatedInReview: 2, toolFailures: 4, malformedCalls: 1, restrictedTools: 1, unknownTools: 1,
         growth: { hints: 1, reads: 2, attempts: 1, rechecks: 1, duplicates: 1 } } },
         { at: '2026-10-01', summary: '过去的记录' }],
         interests: [{ topic: '光影', activeDays: 2, state: 'exploring', latest: { action: 'question', detail: '为什么散射' } }],
@@ -308,6 +308,8 @@ export async function registerAgencyTests(test) {
       '执行失败 1', '提示 1', '查阅 2', '尝试 1', '复核 1', '重复未计 1', '过去的记录']) assert.ok(timeline.includes(expected), expected);
     assert.doesNotMatch(timeline, /undefined|NaN/);
     assert.match(targets.lifeTimeline.textContent, /重读 2/);
+    assert.match(targets.lifeTimeline.textContent, /指定重读 1/);
+    assert.match(targets.lifeTimeline.textContent, /复核中再读同页 2/);
     assert.match(targets.lifeTimeline.textContent, /自动续页 3（含跨轮 1）/);
     assert.match(targets.creativeProjects.textContent, /朦胧/);
     assert.match(targets.creativeProjects.textContent, /水蓝/);

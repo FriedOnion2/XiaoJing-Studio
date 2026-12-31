@@ -65,10 +65,17 @@ function pageOf(text, path, args, limit, continued = false) {
 
 export function createDeskReading(desk, bookmarks = []) {
   const saved = new Map(mergeBookmarks(bookmarks).map(b => [b.path, b]));
-  const recent = new Map(), seen = new Set();
-  const counts = { deskReads: 0, repeatedPages: 0, changedFiles: 0, autoContinued: 0, resumedReads: 0,
+  const recent = new Map(), seen = new Set(), reviewed = new Set();
+  const counts = { deskReads: 0, repeatedPages: 0, explicitRereads: 0, repeatedInReview: 0,
+    changedFiles: 0, autoContinued: 0, resumedReads: 0,
     manualContinued: 0, manualResumed: 0 };
-  let repeatStreak = 0;
+  let repeatStreak = 0, backToReviewedPage = false;
+
+  function advance() {
+    repeatStreak = 0;
+    backToReviewedPage = false;
+    reviewed.clear();
+  }
 
   function read(args, limit, options = {}) {
     const { text, version } = source(desk, args.path);
@@ -100,10 +107,16 @@ export function createDeskReading(desk, bookmarks = []) {
     if (previous && previous.version !== version) counts.changedFiles++;
     if (seen.has(key)) {
       counts.repeatedPages++;
+      if (args.reread === true) counts.explicitRereads++;
+      // A second pass through different pages is a review. Guard only when
+      // this pass comes back to a page it has already covered.
+      backToReviewedPage = reviewed.has(key);
+      if (backToReviewedPage) counts.repeatedInReview++;
+      reviewed.add(key);
       repeatStreak++;
     } else {
       seen.add(key);
-      repeatStreak = 0;
+      advance();
     }
     recent.delete(path);
     const range = partial && (requested || (part && previous.range));
@@ -118,7 +131,8 @@ export function createDeskReading(desk, bookmarks = []) {
       for (const mark of mergeBookmarks(entries)) saved.set(mark.path, mark);
     },
     get repeatStreak() { return repeatStreak; },
-    advance() { repeatStreak = 0; },
+    get backToReviewedPage() { return backToReviewedPage; },
+    advance,
     bookmarks: () => mergeBookmarks([...recent.values()]),
   };
 }

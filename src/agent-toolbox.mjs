@@ -741,7 +741,8 @@ export function createAgentToolbox({
           recentPages.set(row.page.path, row.page);
           const repeats = ctx.reading.repeatStreak;
           if (repeats) repeatHint = '\n这段内容与之前读过的片段相同。按需用 page.next 继续，也可以核对、换方向或保存断点。';
-          if (limit > 10 && repeats >= 4) stopReason = 'repeated_read';
+          if (limit > 10 && repeats >= 4 && (!ctx.autonomous || ctx.reading.backToReviewedPage))
+            stopReason = 'repeated_read';
         } else if (row.ok) {
           const callKey = JSON.stringify([name, args, row.result]);
           const seen = (repeatCallCounts.get(callKey) || 0) + 1;

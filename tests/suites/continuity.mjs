@@ -20,6 +20,124 @@ function fixture() {
 }
 
 export async function registerContinuityTests(test) {
+  await test('依次复核不同片段后可以暂停、翻到新页或在同批保存，不丢最后的正文', async () => {
+    for (const mode of ['pause', 'continue', 'save']) {
+      const { dataDir, box, desk } = fixture();
+      const goals = createLifeGoals({ dataDir });
+      const currentGoal = goals.createGoal({ title: '水声', checkpoint: { nextAction: '复核标记' } });
+      const path = '分镜.md';
+      desk.writeFile(path, '潮\n风\n雨\n浪\n舟');
+      const line = (n, reread = false) => tool({ path, startLine: n, endLine: n, reread });
+      const first = [1, 2, 3, 4].map(n => line(n));
+      const second = [1, 2, 3, 4].map(n => line(n, mode === 'continue'));
+      if (mode === 'save') second.push(tool({ action: 'checkpoint', id: currentGoal.id, nextAction: '留意小舟' }, 'goal_manage'));
+      const replies = [first.join('\n'), second.join('\n'), ...(mode === 'continue' ? [line(5)] : []), '[[PENDING]]'];
+      let delivered = '';
+      const out = await box.runToolLoop({ scope: 'autonomous', maxSteps: 48, currentGoal, lifeGoals: goals,
+        llmChat({ messages, system }) {
+          if (messages.length) {
+            const last = messages.at(-1).content;
+            assert.ok(buildAgyPrompt({ messages, system }).includes(last));
+            for (const row of last.split('\n').filter(x => x.startsWith('{"name":"desk_read"')))
+              delivered += JSON.parse(row).result.trim();
+          }
+          return replies.shift();
+        } });
+      assert.equal(out.toolUsage.stopReason, 'returned', mode);
+      assert.equal(out.text, '[[PENDING]]');
+      assert.equal(out.toolUsage.undeliveredReads, 0);
+      assert.equal(out.toolUsage.repeatedPages, 4);
+      assert.equal(out.toolUsage.explicitRereads, mode === 'continue' ? 4 : 0);
+      assert.equal(out.toolUsage.repeatedInReview, 0);
+      assert.equal(out.reading[0].startLine, mode === 'continue' ? 5 : 4);
+      assert.equal(delivered, '潮风雨浪潮风雨浪' + (mode === 'continue' ? '舟' : ''));
+      if (mode === 'save') assert.equal(goals.listGoals()[0].checkpoint.nextAction, '留意小舟');
+    }
+  });
+
+  await test('单页、双页和多页持续循环仍会暂停，显式重读也不放宽工具额度', async () => {
+    for (const period of [1, 2, 3, 4, 8]) {
+      const { desk, run } = fixture();
+      desk.writeFile('读本', '同一内容\n'.repeat(9));
+      let i = 0;
+      const out = await run(() => {
+        const n = i++ % period + 1;
+        return tool({ path: '读本', startLine: n, endLine: n, reread: true });
+      });
+      assert.equal(out.toolUsage.stopReason, 'repeated_read');
+      assert.equal(out.steps, period + Math.max(4, period + 1));
+      assert.equal(out.reading[0].startLine, (out.steps - 2) % period + 1);
+      assert.equal(out.toolUsage.undeliveredReads, 1);
+      assert.equal(out.toolUsage.explicitRereads, out.toolUsage.repeatedPages);
+      assert.ok(out.toolUsage.repeatedInReview > 0);
+    }
+  });
+
+  await test('新片段、成功修改与新版本都能结束前一段复核，历史重读次数保留', async () => {
+    const { run, desk } = fixture();
+    const path = '核对.txt';
+    desk.writeFile(path, '一\n二\n三\n四\n五\n六');
+    const read = n => tool({ path, startLine: n, endLine: n });
+    const write = tool({ path: '进度.md', content: '留个标记' }, 'desk_write');
+    const replies = [1, 2, 3, 4, 1, 2, 3, 5, 1, 2, 3, write, 1, 2, 3, 4, 1, '[[REST]]'];
+    const out = await run(() => {
+      if (replies.length === 2) desk.writeFile(path, '新稿\n二\n三\n四\n五\n六');
+      const arg = replies.shift();
+      return typeof arg === 'number' ? read(arg) : arg;
+    });
+    assert.equal(out.text, '[[REST]]');
+    assert.equal(out.toolUsage.repeatedPages, 10);
+    assert.equal(out.toolUsage.repeatedInReview, 0);
+    assert.equal(out.toolUsage.changedFiles, 1);
+  });
+
+  await test('复核不同片段仍受原额度约束，最后未送达的片段不会推进书签', async () => {
+    const { desk, box } = fixture();
+    desk.writeFile('笔记.md', '一\n二\n三\n四\n五\n六');
+    const lines = [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5];
+    const result = await box.runToolLoop({ scope: 'autonomous', maxSteps: 11, llmChat: () => {
+      const n = lines.shift();
+      return tool({ path: '笔记.md', startLine: n, endLine: n });
+    } });
+    assert.equal(result.toolUsage.stopReason, 'budget');
+    assert.equal(result.steps, 11);
+    assert.equal(result.toolUsage.repeatedPages, 5);
+    assert.equal(result.toolUsage.undeliveredReads, 1);
+    assert.equal(result.reading[0].startLine, 4);
+  });
+
+  await test('虚构多批复核可读到下一条再存断点，正常计数不清零', async () => {
+    const dataDir = makeTempDir();
+    testConfig(dataDir, { explore: { enabled: false }, autonomous: { enabled: false, maxSteps: 48,
+      autoBiliOnWake: false, pushToOwnerQQ: false, autoReflectDaily: false } });
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+    try {
+      const goals = createLifeGoals({ dataDir, taskLedger: app.taskLedger });
+      const goal = goals.createGoal({ title: '复查资料', checkpoint: { nextAction: '慢慢读' } });
+      const path = '资料.md';
+      app.xiaojingDesk.writeFile(path, Array.from({ length: 16 }, (_, i) => '虚构段落' + i).join('\n'));
+      const batch = (...lines) => lines.map(n => tool({ path, startLine: n, endLine: n })).join('\n');
+      const inspect = tool({ action: 'inspect', id: goal.id }, 'goal_manage');
+      const replies = [inspect, batch(1,2,3), batch(1,2), batch(4,5), batch(4,5), inspect, batch(6,7,8),
+        batch(6,7,8), batch(9,10,11), inspect, batch(12,13,14), batch(1,2), batch(3,4), batch(15),
+        tool({ action: 'checkpoint', id: goal.id, nextAction: '看看末段' }, 'goal_manage'), '[[PENDING]]'];
+      app.autonomousLoop.decisions.decide = () => ({ activity: 'continue_project', targetTaskId: goal.id });
+      app.llmEngine.chat = async () => ({ ok: true, text: replies.shift() });
+      const out = await app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
+      const state = goals.listGoals().find(x => x.id === goal.id);
+      assert.equal(state.checkpoint.nextAction, '看看末段');
+      assert.equal(state.checkpoint.reading[0].startLine, 15);
+      assert.equal(out.taskCompleted, false);
+      assert.equal(out.checkpointSaved, true);
+      assert.equal(out.wantsToShare, false);
+      assert.equal(out.toolUsage.used, 30);
+      assert.equal(out.toolUsage.deskReads, 26);
+      assert.equal(out.toolUsage.repeatedPages, 11);
+      assert.equal(out.toolUsage.undeliveredReads, 0);
+      assert.equal(out.toolUsage.stopReason, 'returned');
+    } finally { await app.close(); }
+  });
+
   await test('时间线能分清明确休息、保存断点、只送达分享和真正完成', () => {
     const dataDir = makeTempDir();
     const status = data => {
@@ -603,9 +721,12 @@ export async function registerContinuityTests(test) {
   await test('生活日志只保存计数和已知停止原因，过滤原文和路径', () => {
     const dataDir = makeTempDir();
     appendLifeJournal(dataDir, { toolUsage: { deskReads: 5, used: 5, limit: 48, repeatedPages: 4,
-      changedFiles: 0, autoContinued: 1, resumedReads: 1, stopReason: 'repeated_read', payload: '私人正文' }, reading: [{ path: '隐私.txt' }] }, 'test', '2026-12-01');
+      changedFiles: 0, autoContinued: 1, resumedReads: 1, stopReason: 'repeated_read', payload: '私人正文',
+      explicitRereads: 3, repeatedInReview: 2, reviewedPages: ['隐私.txt'] }, reading: [{ path: '隐私.txt' }] }, 'test', '2026-12-01');
     const row = readLifeJournal(dataDir, 1)[0];
     assert.equal(row.toolUsage?.repeatedPages, 4);
+    assert.equal(row.toolUsage.explicitRereads, 3);
+    assert.equal(row.toolUsage.repeatedInReview, 2);
     assert.equal(row.toolUsage.autoContinued, 1);
     assert.equal(row.toolUsage.resumedReads, 1);
     assert.match(row.summary, /重复阅读/);

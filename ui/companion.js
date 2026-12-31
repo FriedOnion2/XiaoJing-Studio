@@ -422,7 +422,9 @@
     return ['工具 ' + u.used + ' / ' + u.limit, '阅读 ' + u.deskReads,
       u.autoContinued != null && '自动续页 ' + u.autoContinued + resumed(u.resumedReads),
       u.manualContinued && '按坐标续读 ' + u.manualContinued + resumed(u.manualResumed),
-      '重读 ' + u.repeatedPages, u.unchangedViews && '同结果查询 ' + u.unchangedViews, '发现变更 ' + u.changedFiles,
+      '重读 ' + u.repeatedPages, u.explicitRereads && '指定重读 ' + u.explicitRereads,
+      u.repeatedInReview && '复核中再读同页 ' + u.repeatedInReview,
+      u.unchangedViews && '同结果查询 ' + u.unchangedViews, '发现变更 ' + u.changedFiles,
       u.undeliveredReads && '未送达正文 ' + u.undeliveredReads].filter(Boolean);
   }
   function renderLife({ entries }) {
