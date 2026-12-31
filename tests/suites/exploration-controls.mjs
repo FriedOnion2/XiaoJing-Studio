@@ -248,4 +248,52 @@ export async function registerExplorationControls(test) {
     await assert.rejects(web.search({ query: '画具', assertTarget: guard.assertTarget }), /暂不用于/);
     assert.deepEqual(calls, ['fetch']);
   });
+
+  await test('队首的可选主题连续没有合适内容时进入冷却，本轮仍可停下，下轮可选另一项', async () => {
+    const { configStore, calls, pause } = sample();
+    pause();
+    const loop = createInterestLoop({ configStore,
+      webExplorer: {
+        search: async ({ query }) => {
+          calls.push(query);
+          return { results: [{ title: '几句话', snippet: query === '美术' ? '水彩' : '认识昆虫', url: plain }] };
+        },
+        readPage: async () => ({ title: '昆虫', text: '不同种类的昆虫。'.repeat(60) }),
+      },
+      exploreCache: { spillAndSummarize: ({ rawText }) => ({ coreSummary: rawText, keyFacts: [] }) } });
+    loop.addTopic({ topic: '美术', priority: 90 });
+    loop.addTopic({ topic: '昆虫', priority: 80 });
+    assert.equal((await loop.runCuriosityCycle()).skipped, true);
+    assert.deepEqual(calls, ['美术']);
+    assert.equal((await loop.runCuriosityCycle()).skipped, true);
+    assert.equal((await loop.runCuriosityCycle()).topic, '昆虫');
+    assert.deepEqual(calls, ['美术', '美术', '昆虫']);
+    assert.equal(loop.loadGraph().topics.find(t => t.topic === '美术').emptyStreak, 2);
+  });
+
+  await test('正文或摘要被过滤也会冷却，但中途停止与主动搁置不累计空结果', async () => {
+    for (const where of ['page', 'final', 'disable', 'pause', 'abort']) {
+      const { configStore, pause, disable } = sample();
+      const abort = new AbortController();
+      pause();
+      const loop = createInterestLoop({ configStore,
+        webExplorer: {
+          search: async () => ({ results: [{ title: '画布', url: plain }] }),
+          readPage: async () => {
+            if (where === 'disable') disable();
+            if (where === 'pause') loop.reflectInterest({ topic: '美术', action: 'pause', detail: '现在不想读' });
+            if (where === 'abort') abort.abort();
+            return { title: '纸张', text: (where === 'page' ? '水彩' : '画布').repeat(200) };
+          },
+        },
+        exploreCache: { spillAndSummarize: ({ rawText }) => ({ coreSummary: rawText, keyFacts: [] }) },
+        llmEngine: { chat: async () => ({ text: '水彩' }) } });
+      loop.addTopic({ topic: '美术', priority: 90 });
+      const result = await loop.runCuriosityCycle({ signal: abort.signal, useLlm: true });
+      assert.equal(result.skipped, true, where);
+      assert.equal(loop.loadGraph().topics.find(t => t.topic === '美术').emptyStreak || 0,
+        ['page', 'final'].includes(where) ? 1 : 0, where);
+      assert.equal(fs.existsSync(loop.cardsFile), false, where);
+    }
+  });
 }

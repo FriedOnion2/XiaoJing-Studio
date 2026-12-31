@@ -355,6 +355,27 @@ export function createInterestLoop({
     const eligible = item => !guard || guard.snapshot()(item);
     const clean = result => guard ? guard.filterResult(result) : result;
 
+    function noteEmpty() {
+      // A filtered page is a failed search, not a change of preference.
+      // Interrupted or withdrawn topics must retain their previous state.
+      if (!chosen.id || stopped()) return unavailable();
+      const latest = loadGraph();
+      const target = latest.topics.find(t => t.id === chosen.id);
+      if (!target) return unavailable();
+      target.emptyStreak = Math.max(0, Number(target.emptyStreak) || 0) + 1;
+      target.lastEmptyAt = new Date(clock()).toISOString();
+      if (target.emptyStreak >= 2) {
+        const cooldownHours = Math.min(72, 6 * (2 ** (target.emptyStreak - 2)));
+        target.cooldownUntil = new Date(+clock() + cooldownHours * 3_600_000).toISOString();
+        traceHub?.record({
+          channel: 'autonomous', stage: 'info',
+          summary: `主题「${chosen.topic}」连续 ${target.emptyStreak} 次无合适结果，已冷却 ${cooldownHours} 小时`,
+        });
+      }
+      saveGraph(latest);
+      return unavailable();
+    }
+
     const hint = sourceHint || chosen.sourceHint || 'auto';
     const isAuthSource = ['wikipedia', 'arxiv', 'openalex', 'github', 'bangumi'].includes(hint);
 
@@ -387,12 +408,13 @@ export function createInterestLoop({
       if (!automatic) return hits;
       return hits.filter(guard.snapshot());
     };
-    let filtered = scoreAndFilterCandidates(availableHits(rawHits), {
+    const candidates = availableHits(rawHits);
+    let filtered = scoreAndFilterCandidates(candidates, {
       allowlist: g.qualityAllowlist,
       denylist: g.lowQualityDenylist,
     }).slice(0, 6);
 
-    if (!filtered.length && rawHits.length && !availableHits(rawHits).length) return unavailable();
+    if (rawHits.length && !candidates.length) return noteEmpty();
     if (!filtered.length && webExplorer?.search) {
       const rawTopic = String(chosen.topic || '').trim();
       const slashParts = rawTopic.split(/[\/／]+/).map((s) => s.trim()).filter(Boolean);
@@ -428,24 +450,7 @@ export function createInterestLoop({
 
     if (stopped()) return unavailable();
     if (!filtered.length) {
-      if (chosen.id) {
-        const latest = loadGraph();
-        const target = latest.topics.find((t) => t.id === chosen.id);
-        if (target) {
-          target.emptyStreak = Math.max(0, Number(target.emptyStreak) || 0) + 1;
-          target.lastEmptyAt = new Date(clock()).toISOString();
-          if (target.emptyStreak >= 2) {
-            const cooldownHours = Math.min(72, 6 * (2 ** (target.emptyStreak - 2)));
-            target.cooldownUntil = new Date(+clock() + cooldownHours * 3_600_000).toISOString();
-            traceHub?.record({
-              channel: 'autonomous',
-              stage: 'info',
-              summary: `主题「${chosen.topic}」连续 ${target.emptyStreak} 次零结果，已自动冷却 ${cooldownHours} 小时防空转`,
-            });
-          }
-          saveGraph(latest);
-        }
-      }
+      noteEmpty();
       throw new Error(`主题「${chosen.topic}」未找到通过质量筛选的结果`);
     }
 
@@ -563,7 +568,8 @@ export function createInterestLoop({
     }
 
     // 3. 提炼 ≤200 字知识卡片（可选调用模型，默认零费用结构化提炼）
-    if (!digest || stopped() || !eligible(top)) return unavailable();
+    if (stopped()) return unavailable();
+    if (!digest || !eligible(top) || !eligible(digest)) return noteEmpty();
     digest = clean(digest);
     const confidence = usedChannel.startsWith('authority:') || top.trusted ? 0.85 : 0.7;
     let cardText = `${digest.coreSummary}${digest.keyFacts[1] ? `；${digest.keyFacts[1]}` : ''}`.slice(0, 200);
@@ -582,11 +588,12 @@ export function createInterestLoop({
           stream: false, signal,
         });
         if (llmRes.text?.trim()) cardText = llmRes.text.trim().slice(0, 200);
-      } catch (err) { if (err.code === 'EXPLORATION_STOPPED') return unavailable(); }
+      } catch (err) { if (err.code === 'EXPLORATION_STOPPED') return noteEmpty(); }
     }
 
     // 4. 落盘 knowledge-cards.md、DAILY-BROWSE-YYYY-MM-DD.md 与共享记忆库
-    if (stopped() || !eligible(top) || !eligible({ text: cardText }) || !eligible(digest)) return unavailable();
+    if (stopped()) return unavailable();
+    if (!eligible(top) || !eligible({ text: cardText }) || !eligible(digest)) return noteEmpty();
     const stamp = new Date(clock()).toISOString().slice(0, 16).replace('T', ' ');
     const mdLine = `- [${stamp} | ${usedChannel} | 可信度 ${confidence}] **${chosen.topic}** → ${cardText}（来源：${top.url || '无'} · 缓存：${digest.cacheFile}）\n`;
     fs.appendFileSync(cardsFile, mdLine, 'utf8');
