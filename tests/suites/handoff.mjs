@@ -265,4 +265,37 @@ export async function registerHandoffTests(test) {
       assert.deepEqual(recent.slice(0, 2).map(r => r.path), ['series/50.md', paths[0]]);
       assert.equal(recent[1].status, '版本一致');
     }));
+
+  await test('重启时较早到期的另一份旧稿不会挤掉刚排好的休息间隔，新日程仍优先', async () => {
+    const { createAutonomousLoop } = await import('../../src/autonomous.mjs');
+    const dataDir = makeTempDir();
+    const configStore = testConfig(dataDir, { autonomous: { intervalMinutes: 35, useLlmOnWake: true } });
+    const min = 60000, ended = Date.parse('2026-04-01T03:00:00Z');
+    let now = ended - 100 * min;
+    const clock = () => new Date(now);
+    const goals = createLifeGoals({ dataDir, clock });
+    const record = (name, when) => goals.createGoal({ title: name, checkpoint: { nextAction: '接着看' },
+      schedule: { nextRunAt: new Date(when).toISOString() } });
+    const older = record('旧稿', ended - 100 * min);
+    const recent = record('新稿', ended - 90 * min);
+    now = ended + 5 * min;
+    const restart = () => createAutonomousLoop({ configStore, clock, agentToolbox: {}, traceHub: { record() {} } });
+    const history = restart().decisions;
+    history.recordOutcome({ targetTaskId: older.id, activity: 'continue_project', outcome: 'interrupted', nowMs: ended - 60 * min });
+    history.recordOutcome({ targetTaskId: recent.id, activity: 'share_with_owner', outcome: 'completed', projectPending: true, nowMs: ended });
+    function scheduled(expected) {
+      const loop = restart();
+      try { assert.equal(Date.parse(loop.start().nextWakeAt), expected); }
+      finally { loop.stop(); }
+    }
+    scheduled(ended + 35 * min);
+    const next = record('稍后核对', now + 2 * min);
+    scheduled(now + 2 * min);
+    now += 3 * min;
+    scheduled(now);
+    goals.updateGoal(next.id, { status: 'paused' });
+    scheduled(ended + 35 * min);
+    now = ended + 36 * min;
+    scheduled(now);
+  });
 }

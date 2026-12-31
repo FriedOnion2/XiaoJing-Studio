@@ -1564,7 +1564,7 @@ export function createAutonomousLoop({
     return dmPollInFlight;
   }
 
-  function scheduleNextWake({ deferOverdue = false, requestedMinutes = null, requestedReason = '' } = {}) {
+  function scheduleNextWake({ deferOverdue = false, restarting = false, requestedMinutes = null, requestedReason = '' } = {}) {
     if (!running) return;
     if (timer) { clearTimeout(timer); timer = null; }
     const cfg = configStore.load();
@@ -1591,16 +1591,23 @@ export function createAutonomousLoop({
     if (agentToolbox && cfg.autonomous?.useLlmOnWake && active.length) {
       // Overdue schedules survive restarts. Count a pause from the last actual
       // attempt, leaving new schedules and explicit manual resumes untouched.
-      const outcomes = decisions.list().filter(row => row.outcome && row.targetTaskId);
+      const outcomes = decisions.list().filter(row => row.outcome);
+      // The previous round deferred all already-due work, including other projects.
+      // Reconstruct that window on restart, without delaying a newly scheduled goal.
+      const lastEnd = Date.parse(outcomes.at(-1)?.at);
+      const restoring = restarting && lastEnd <= now && lastEnd + interval > now;
+      if (restoring) next = lastEnd + interval;
       for (const goal of active) {
         const due = Date.parse(goal.schedule.nextRunAt);
         const last = outcomes.findLast(row => row.targetTaskId === goal.id);
         const ended = Date.parse(last?.at);
         let at = due;
-        if (ended >= due && ended <= now && (last.projectPending || last.outcome !== 'completed') && ended + interval > now) {
+        if (ended >= due && ended <= now && (last.projectPending || last.outcome !== 'completed') &&
+            ended + interval > (restoring ? lastEnd : now)) {
           at = ended + interval;
-          projectNotBefore.set(goal.id, at);
+          if (at > now) projectNotBefore.set(goal.id, at);
         }
+        if (restoring && at <= lastEnd && Date.parse(goal.updatedAt || goal.createdAt) <= lastEnd) continue;
         if (at <= next && (!deferOverdue || at > now)) {
           next = at;
           nextWakeReason = goal.title;
@@ -1640,7 +1647,7 @@ export function createAutonomousLoop({
     const cfg = configStore.load();
     const dmPollMins = Math.max(1, Math.min(60, Number(cfg.autonomous?.biliDmPollMinutes) || 3));
     running = true;
-    scheduleNextWake();
+    scheduleNextWake({ restarting: true });
     dmTimer = setInterval(() => { void pollOwnerBiliDmOnce(); }, dmPollMins * 60 * 1000);
     const startH = Number(cfg.autonomous?.activeHoursStart ?? 9);
     const endH = Number(cfg.autonomous?.activeHoursEnd ?? 23);
