@@ -11,6 +11,19 @@ function coordinate(n, fallback) {
   return +n;
 }
 
+const valid = n => Number.isSafeInteger(n) && n > 0 && n <= 524289;
+function explicitRange(args) {
+  if (args.startLine == null && args.startColumn == null && args.endLine == null) return null;
+  return { startLine: coordinate(args.startLine, 1), startColumn: coordinate(args.startColumn, 1),
+    ...(args.endLine != null && { endLine: Math.min(524289, coordinate(args.endLine)) }) };
+}
+
+// Detect accidental position edits independently of file content changes.
+function positionStamp({ path, version, startLine, startColumn, next, range }) {
+  return createHash('sha256').update(JSON.stringify([path, version, startLine, startColumn,
+    next?.startLine, next?.startColumn, next?.endLine, range?.startLine, range?.startColumn, range?.endLine])).digest('hex');
+}
+
 // Return exactly the contiguous text that fits in the serialized tool response.
 function pageOf(text, path, args, limit, continued = false) {
   const starts = [0];
@@ -53,18 +66,18 @@ function pageOf(text, path, args, limit, continued = false) {
 export function createDeskReading(desk, bookmarks = []) {
   const saved = new Map(mergeBookmarks(bookmarks).map(b => [b.path, b]));
   const recent = new Map(), seen = new Set();
-  const counts = { deskReads: 0, repeatedPages: 0, changedFiles: 0, autoContinued: 0, resumedReads: 0 };
+  const counts = { deskReads: 0, repeatedPages: 0, changedFiles: 0, autoContinued: 0, resumedReads: 0,
+    manualContinued: 0, manualResumed: 0 };
   let repeatStreak = 0;
 
   function read(args, limit, options = {}) {
     const { text, version } = source(desk, args.path);
     const path = args.path.replaceAll('\\', '/').split('/').filter(p => p && p !== '.').join('/');
     const previous = recent.get(path) ?? saved.get(path);
-    const request = JSON.stringify([args.startLine, args.startColumn, args.endLine]);
-    const byName = args.startLine == null && args.startColumn == null && args.endLine == null;
+    const requested = explicitRange(args);
     // page.next can point beyond a *completed* range. Only replay a range if it was split.
     const resume = options.autoContinue === true && args.reread !== true && previous?.version === version
-      && previous.next && (byName || (previous.partial && previous.request === request));
+      && previous.next && (!requested || (previous.range && JSON.stringify(previous.range) === JSON.stringify(requested)));
     let part;
     if (resume) {
       try { part = pageOf(text, path, previous.next, limit, true); }
@@ -77,6 +90,10 @@ export function createDeskReading(desk, bookmarks = []) {
     if (part) {
       counts.autoContinued++;
       if (!recent.has(path)) counts.resumedReads++;
+    } else if (requested && args.reread !== true && previous?.version === version &&
+        previous.next?.startLine === page.startLine && previous.next.startColumn === page.startColumn) {
+      counts.manualContinued++;
+      if (!recent.has(path)) counts.manualResumed++;
     }
     const key = JSON.stringify([path, version, from, to]);
     counts.deskReads++;
@@ -89,7 +106,9 @@ export function createDeskReading(desk, bookmarks = []) {
       repeatStreak = 0;
     }
     recent.delete(path);
-    recent.set(path, { ...page, version, request, partial });
+    const range = partial && (requested || (part && previous.range));
+    const mark = { ...page, version, ...(range && { range }) };
+    recent.set(path, { ...mark, stamp: positionStamp(mark) });
     return { result, page, ...flags };
   }
 
@@ -103,7 +122,6 @@ export function createDeskReading(desk, bookmarks = []) {
 
 export function mergeBookmarks(...groups) {
   const pages = new Map();
-  const valid = n => Number.isSafeInteger(n) && n > 0 && n <= 524289;
   for (const item of groups.filter(Array.isArray).flatMap(list => list.slice(-4))) {
     const { path, version, startLine, startColumn, next } = item || {};
     if (typeof path !== 'string' || !path || path.length > 300 || /[\x00-\x1f<>:|?*"]/.test(path)
@@ -111,9 +129,20 @@ export function mergeBookmarks(...groups) {
     if (next && (!valid(next.startLine) || !valid(next.startColumn)
         || next.startLine < startLine || (next.startLine === startLine && next.startColumn <= startColumn)
         || (next.endLine != null && (!valid(next.endLine) || next.endLine < next.startLine)))) continue;
+    const mark = { path, version, startLine, startColumn, next: next ? { path,
+      startLine: next.startLine, startColumn: next.startColumn, ...(valid(next.endLine) && { endLine: next.endLine }) } : null };
+    if (item.stamp !== undefined) {
+      const r = item.range;
+      if (r && next && valid(r.startLine) && valid(r.startColumn) && r.startLine <= startLine &&
+          (r.startLine < startLine || r.startColumn <= startColumn) &&
+          (r.endLine == null || (valid(r.endLine) && r.endLine >= next.startLine))) {
+        mark.range = { startLine: r.startLine, startColumn: r.startColumn, ...(r.endLine != null && { endLine: r.endLine }) };
+      }
+      if (positionStamp(mark) !== item.stamp) continue;
+      mark.stamp = item.stamp;
+    }
     pages.delete(path);
-    pages.set(path, { path, version, startLine, startColumn, next: next ? { path,
-      startLine: next.startLine, startColumn: next.startColumn, ...(valid(next.endLine) && { endLine: next.endLine }) } : null });
+    pages.set(path, mark);
   }
   return [...pages.values()].slice(-4);
 }

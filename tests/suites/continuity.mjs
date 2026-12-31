@@ -20,6 +20,105 @@ function fixture() {
 }
 
 export async function registerContinuityTests(test) {
+  await test('明确写出下一页坐标时也能识别续读，与自动续读、换稿和重读分开统计', async () => {
+    const { desk, box, run } = fixture();
+    const path = '幕.txt';
+    desk.writeFile(path, '一\n二\n三\n四');
+    const first = await run(({ messages }) => messages.length ? '结束' : tool({ path, endLine: 1 }));
+    const currentGoal = { status: 'active', id: '项目', checkpoint: { reading: first.reading } };
+    const replies = [tool({ path, startLine: 2, endLine: 2 }), tool({ path, startLine: 3, endLine: 3 }),
+      tool({ path, startLine: 3, endLine: 3, reread: true }), '已看'];
+    const out = await box.runToolLoop({ scope: 'autonomous', currentGoal, llmChat: () => replies.shift() });
+    assert.equal(out.toolUsage.manualContinued, 2);
+    assert.equal(out.toolUsage.manualResumed, 1);
+    assert.equal(out.toolUsage.repeatedPages, 1);
+    assert.equal(out.toolUsage.autoContinued, 0);
+    desk.writeFile(path, '新\n稿\n三\n四');
+    const changed = await box.runToolLoop({ scope: 'autonomous', currentGoal,
+      llmChat: ({ messages }) => messages.length ? '结束' : tool({ path, startLine: 2 }) });
+    assert.equal(changed.toolUsage.manualContinued, 0);
+    assert.equal(changed.toolUsage.manualResumed, 0);
+  });
+
+  await test('本轮最后一批结果尚未交给模型时，进度里区分读取请求和已到达的正文', async () => {
+    const { desk, box } = fixture();
+    desk.writeFile('结尾.txt', '第一行\n第二行\n第三行');
+    const replies = [tool({ path: '结尾.txt', endLine: 1 }), tool({ path: '结尾.txt', startLine: 2, endLine: 2 })];
+    const out = await box.runToolLoop({ scope: 'autonomous', maxSteps: 2, llmChat: () => replies.shift() });
+    assert.equal(out.toolUsage.deskReads, 2);
+    assert.equal(out.toolUsage.undeliveredReads, 1);
+    assert.equal(out.reading[0].next.startLine, 2);
+    assert.doesNotMatch(out.progressSummary, /读过 结尾.txt ×2/);
+    assert.match(out.progressSummary, /尚未送达/);
+  });
+
+  await test('同一项目重启后指定相同行列，读完被拆分的范围后再重读才回到原处', async () => {
+    const { desk, box, dataDir } = fixture();
+    const path = '连载.txt';
+    const lines = ['略过', '题记：' + '云🐋\t'.repeat(4700), '原来如此', '不属于本段'];
+    desk.writeFile(path, lines.join('\r\n'));
+    const goals = createLifeGoals({ dataDir });
+    const { id } = goals.createGoal({ title: '观察', kind: 'ongoing' });
+    const args = { path, startLine: 2, startColumn: 4, endLine: 3, ignored: '不保存其他参数' };
+    const read = async (extra = {}) => {
+      const currentGoal = createLifeGoals({ dataDir }).listGoals()[0];
+      const replies = [tool({ ...args, ...extra }), '[[PENDING]]'];
+      const out = await box.runToolLoop({ scope: 'autonomous', currentGoal, llmChat: () => replies.shift() });
+      goals.saveCheckpoint(id, { reading: out.reading });
+      assert.doesNotMatch(JSON.stringify(out.reading), /不保存其他参数|原来如此|ignored|request/);
+      return out;
+    };
+    const expected = lines[1].slice(3) + '\r\n原来如此\r\n';
+    const first = await read();
+    let joined = first.results[0].result;
+    assert.ok(joined.length > 0 && joined.length < expected.length);
+    for (let i = 0; i < 12 && joined.length < expected.length; i++) {
+      const next = await read();
+      assert.equal(next.toolUsage.resumedReads, 1);
+      joined += next.results[0].result;
+      assert.ok(expected.startsWith(joined));
+    }
+    assert.equal(joined.length, expected.length);
+    const revisit = await read();
+    assert.equal(revisit.toolUsage.resumedReads, 0);
+    assert.equal(revisit.results[0].result, first.results[0].result);
+    assert.equal((await read({ reread: true })).results[0].result, first.results[0].result);
+    desk.writeFile(path, '变更\n开头：新稿\n尾\n另一行');
+    const changed = await read();
+    assert.equal(changed.results[0].result, '新稿\n尾\n');
+    assert.equal(changed.toolUsage.changedFiles, 1);
+  });
+
+  await test('续页位置被改成另一个合法行号也不能跳读，旧版同文件书签仍可继续', async () => {
+    const { desk, run, box } = fixture();
+    const path = '读行.txt';
+    desk.writeFile(path, Array.from({ length: 4000 }, (_, i) => '台词第' + i + '行').join('\n'));
+    const first = await run(({ messages }) => messages.length ? '结束' : tool({ path }));
+    const [mark] = first.reading;
+    const damaged = structuredClone(mark);
+    damaged.next.startLine++;
+    const next = async b => box.runToolLoop({ scope: 'autonomous',
+      currentGoal: { id: '旧项目', status: 'active', checkpoint: { reading: [b] } },
+      llmChat: ({ messages }) => messages.length ? '结束' : tool({ path }) });
+    const invalid = await next(damaged);
+    assert.equal(invalid.results[0].page.startLine, 1);
+    assert.equal(invalid.toolUsage.resumedReads, 0);
+    const legacy = { path, version: mark.version, startLine: 1, startColumn: 1, next: mark.next };
+    assert.equal((await next(legacy)).results[0].page.startLine, mark.next.startLine);
+  });
+
+  await test('按明确范围分批阅读，同一次唤醒不误续另一个范围，指定新起点仍然有效', async () => {
+    const { box, desk } = fixture();
+    const path = '异步稿.txt';
+    desk.writeFile(path, '开头\n' + '正文'.repeat(12000) + '\n最后一行');
+    const call = tool({ path, startLine: 2, endLine: 2 });
+    const replies = [call, call, tool({ path, startLine: 2, startColumn: 3, endLine: 2 }), '结束'];
+    const result = await box.runToolLoop({ scope: 'autonomous', llmChat: () => replies.shift() });
+    assert.equal(result.results[1].page.startColumn, result.results[0].page.next.startColumn);
+    assert.equal(result.results[2].page.startColumn, 3);
+    assert.equal(result.toolUsage.autoContinued, 1);
+  });
+
   await test('不可用请求之间已有正常操作，不当成原地报错，连续三次仍会停下', async () => {
     const { run } = fixture();
     const bad = tool({}, 'not_enabled');

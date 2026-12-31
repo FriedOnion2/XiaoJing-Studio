@@ -442,9 +442,10 @@ export function createAgentToolbox({
     }
     function progress(budgetExhausted) {
       const actions = new Map();
-      for (const { name, ok, result, page } of results) {
+      for (const [index, { name, ok, result, page }] of results.entries()) {
         const detail = ok && (result?.path || result?.id || (Array.isArray(result) && result.length + ' 项'));
-        const label = page ? '读过 ' + page.path : name + (ok ? ' 完成' : ' 失败') + (detail ? ' ' + String(detail).slice(0, 80) : '');
+        const label = page ? (ctx.autonomous && index >= deliveredSteps ? '正文尚未送达 ' : '读过 ') + page.path
+          : name + (ok ? ' 完成' : ' 失败') + (detail ? ' ' + String(detail).slice(0, 80) : '');
         const count = actions.get(label) || 0;
         actions.delete(label);
         actions.set(label, count + 1);
@@ -452,6 +453,7 @@ export function createAgentToolbox({
       const progressSummary = [...actions].map(([label, count]) => label + (count > 1 ? ' ×' + count : '')).join('，');
       const latestImg = latestImage();
       const toolUsage = { ...ctx.reading.counts, ...failures, limit, used: results.length,
+        ...(ctx.autonomous && { undeliveredReads: results.slice(deliveredSteps).filter(row => row.page).length }),
         ...(ctx.autonomous && ctx.tools.has('growth_journal') && { growth: growthUsage }),
         stopReason: stopReason || (budgetExhausted ? 'budget' : 'returned') };
       return { results, steps: results.length, budgetExhausted, progressSummary, stalled,
@@ -468,7 +470,7 @@ export function createAgentToolbox({
         return '[[SEND_IMAGE: ' + best.artifactPath + ']]';
       });
     }
-    let reply, deliveredReading = [];
+    let reply, deliveredReading = [], deliveredSteps = 0;
     while (results.length < limit) {
       signal?.throwIfAborted();
       const hint = ctx.privateAccess && experienceHint(ctx, currentGoal);
@@ -482,6 +484,7 @@ export function createAgentToolbox({
       // A terminal batch can exhaust the budget before its pages reach the next model request.
       if (ctx.autonomous) {
         deliveredReading = ctx.reading.bookmarks();
+        deliveredSteps = results.length;
         if (hint) {
           hinted.add(hint.basis);
           growthUsage.hints = hinted.size;
