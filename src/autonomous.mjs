@@ -1076,12 +1076,17 @@ export function createAutonomousLoop({
           if (currentGoal?.status === 'active' && (detached || currentGoal.id !== focus?.id)) {
             detached = false;
             focus = currentGoal;
-            bindSubmission(focus);
             project = taskLedger?.getTask(focus.id);
             if (project) {
               startProject();
+              const earlierId = segment.findLast(r => r.ok && r.creativeProjectId)?.creativeProjectId;
+              if (earlierId && !project.creativeProjectId) {
+                project.creativeProjectId = earlierId;
+                taskLedger.updateTask(project.id, { creativeProjectId: earlierId });
+              }
               for (const earlier of segment) taskLedger.recordStep(project.id, earlier);
             }
+            bindSubmission(focus);
           }
           segment.push(row);
           for (const file of outputFiles(row)) written.add(file);
@@ -1113,7 +1118,9 @@ export function createAutonomousLoop({
           if (artifactPath && (!taskLedger || !written.has(artifactPath))) throw Error('文件附件只可选择本轮写出的作品');
           const preferred = imagePath || artifactPath;
           const attachment = preferred && taskLedger && selectArtifact({ files: [preferred], preferred, fixedArtifact: true,
-            projectId: project?.creativeProjectId || project?.id || (!detached && focus?.id) || corrId, creativeReview, verify: taskLedger.verify });
+            projectId: project?.creativeProjectId || project?.id || (!detached && focus?.id)
+              || segment.findLast(r => r.ok && r.creativeProjectId)?.creativeProjectId || corrId,
+            creativeReview, verify: taskLedger.verify });
           if (preferred && taskLedger && !attachment) throw Error('所选附件无法核验，请重新选择或只发文字');
           outbound = { segment: segmentNumber, hadWork: written.size > 0,
             imagePath, attachment, text: [text, artifactSummary].filter(Boolean).join('\n'),
@@ -1155,8 +1162,8 @@ export function createAutonomousLoop({
     let target = focus || saves.find(r => r.result?.status === 'active')?.result;
     if (detached && segment.some(r => r.ok && (r.page || outputFiles(r).length))) target = null;
     const saved = saves.some(r => r.result?.id === target?.id);
-    let checkpointSaved = saved;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
+    let checkpointSaved = saved && Boolean(current?.checkpoint);
     const pending = /\[\[(?:PENDING|REST)\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
     const followup = !target && !llmRes.projectStart ? prospective : null;
     const intent = followup?.action || '';

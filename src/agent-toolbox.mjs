@@ -341,7 +341,7 @@ export function createAgentToolbox({
           total: paths.length, next: next < paths.length ? next : null };
       }
       case 'create': return store.createGoal(fields, { asProject });
-      case 'update': return store.updateGoal(id, fields, { asProject });
+      case 'update': return store.updateGoal(id, fields.status === 'completed' ? { ...fields, checkpoint: null } : fields, { asProject });
       case 'checkpoint': return store.saveCheckpoint(id, a.checkpoint || a);
       case 'complete': return store.updateGoal(id, { status: 'completed', checkpoint: null });
       case 'abandon': return store.updateGoal(id, { status: 'abandoned' });
@@ -682,7 +682,8 @@ export function createAgentToolbox({
           }
           if (name === 'goal_manage' || name === 'project_manage') row.action = args.action;
           if (row.ok && name === 'goal_manage' && result?.checkpoint && (args.action === 'checkpoint' ||
-              (['create', 'update'].includes(args.action) && args.checkpoint))) row.savedCheckpoint = true;
+              (['create', 'update'].includes(args.action) && args.checkpoint && (!args.schedule || result.id === currentGoal?.id))))
+            row.savedCheckpoint = true;
           // Once the prior goal is released, creating or explicitly resuming a
           // goal is enough to select it. A side note cannot steal an active goal.
           const selectsGoal = row.savedCheckpoint || (!args.schedule &&
@@ -690,7 +691,7 @@ export function createAgentToolbox({
           if (row.ok && ctx.autonomous && name === 'goal_manage' && !readOnlyActions.has(args.action) && result?.id &&
               (result.id === currentGoal?.id || (currentGoal?.status !== 'active' && selectsGoal && result.status === 'active'))) {
             if (currentGoal?.status !== 'active' && result.status === 'active') {
-              ctx.creativeProjectId = taskLedger?.getTask(result.id)?.creativeProjectId || result.id;
+              ctx.creativeProjectId = taskLedger?.getTask(result.id)?.creativeProjectId || ctx.creativeProjectId || result.id;
               ctx.reading.restore(result.checkpoint?.reading);
             }
             ctx.currentGoal = currentGoal = result;

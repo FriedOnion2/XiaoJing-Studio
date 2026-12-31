@@ -35,6 +35,60 @@ async function isolated(run, maxSteps = 12) {
 }
 
 export async function registerHandoffTests(test) {
+  await test('先登记创作版本再给项目命名，后续复评和已经提交的图稿沿用原作品编号', async () => {
+    for (const switchGoal of [true, false]) await isolated(async ({ goals, app, wake }) => {
+      const a = switchGoal && goals.createGoal({ title: '甲稿', checkpoint: { nextAction: '再看' } });
+      const result = await wake([
+        ...(a ? [tool('goal_manage', { id: a.id, action: 'update', status: 'paused' })] : []),
+        tool('desk_write', { path: 'poem.md', content: '一只船' }),
+        tool('creative_review', { action: 'record_version', projectId: 'boat', kind: 'paper', artifactPath: 'poem.md' }),
+        tool('send_owner_message', { text: '给你看', artifactPath: 'poem.md' }),
+        tool('goal_manage', { action: 'create', title: '纸船' }),
+        tool('creative_review', { action: 'record_review', version: 'v1', score: 7, visualCritique: '字太小' }),
+        '[[PENDING]]',
+      ], a?.id);
+      const goal = goals.listGoals().at(-1);
+      assert.equal(result.chosenGoal, '纸船');
+      assert.equal(app.taskLedger.getTask(goal.id).creativeProjectId, 'boat');
+      assert.equal(app.creativeReview.getProject('boat').versions[0].score, 7);
+      assert.equal(app.outboxDrafts.listDrafts()[0].projectId, 'boat');
+      assert.equal(app.outboxDrafts.listDrafts()[0].taskId, goal.id);
+    });
+  });
+
+  await test('带断点的未来日程既不接管本轮的匿名作品和分享，也不会提前结项', async () => {
+    for (const change of [true, false]) for (const order of [true, false])
+      await isolated(async ({ goals, app, wake }) => {
+        const a = change && goals.createGoal({ title: '甲稿', checkpoint: { nextAction: '核对' } });
+        const future = new Date(Date.now() + 2 * 3600000).toISOString();
+        const book = tool('goal_manage', { action: 'create', title: '明天看星星', schedule: { nextRunAt: future },
+          checkpoint: { nextAction: '看星图' } });
+        const work = [tool('desk_write', { path: 'poem.md', content: '纸船' }),
+          tool('send_owner_message', { text: '小小的船', artifactPath: 'poem.md' })];
+        await wake([...(a ? [tool('goal_manage', { id: a.id, action: 'update', status: 'paused' })] : []),
+          ...(order ? [book, ...work] : [...work, book]), '[[PENDING]]'], a?.id);
+        const list = goals.listGoals(), plan = list.find(g => g.title === '明天看星星');
+        assert.equal(plan.status, 'active');
+        assert.equal(plan.schedule.nextRunAt, future);
+        assert.deepEqual(plan.checkpoint.artifacts, []);
+        assert.deepEqual(app.taskLedger.getTask(plan.id).artifacts, []);
+        const real = list.find(g => g.checkpoint?.artifacts?.includes('poem.md'));
+        assert.ok(real);
+        assert.equal(app.outboxDrafts.listDrafts()[0].taskId, real.id);
+      });
+  });
+
+  await test('先留进度再明确结项，两种结案入口都清除断点，日志不再提示待续', async () => {
+    for (const action of ['complete', 'update']) await isolated(async ({ goals, wake }) => {
+      const a = goals.createGoal({ title: '听潮', checkpoint: { nextAction: '再听一次' } });
+      const result = await wake([tool('goal_manage', { action: 'checkpoint', id: a.id, nextAction: '再看一次' }),
+        tool('goal_manage', { id: a.id, action, status: 'completed' }), '已经结束了。'], a.id);
+      assert.equal(result.taskCompleted, true);
+      assert.equal(goals.listGoals()[0].checkpoint, null);
+      assert.equal(result.checkpointSaved, false);
+    });
+  });
+
   await test('没有预先写断点的新目标，当前完成、主动结项和留待下次都能查到成果和草稿', async () => {
     for (const change of [false, true]) for (const state of ['pending', 'done', 'explicit']) {
       await isolated(async ({ goals, app, wake }) => {
