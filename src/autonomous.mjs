@@ -982,7 +982,16 @@ export function createAutonomousLoop({
       correlationId: corrId,
       ...opts, signal,
     });
-    let outbound = null;
+    let outbound = null, segmentNumber = 0;
+    // An anonymous draft can acquire a checkpoint later in the same segment.
+    // Never reassign it once the author moves to a different project.
+    function bindSubmission(goal) {
+      if (!goal || !outbound || outbound.goalId || outbound.segment !== segmentNumber) return;
+      outbound.goalId = goal.id;
+      outbound.topic = goal.title;
+      if (outbound.attachment?.projectId === corrId)
+        outbound.attachment.projectId = taskLedger?.getTask(goal.id)?.creativeProjectId || goal.id;
+    }
     const written = new Set();
     let focus = chosen, countedSteps = false, detached = false;
     let llmRes;
@@ -1055,6 +1064,7 @@ export function createAutonomousLoop({
           if (currentGoal?.status === 'active' && (detached || currentGoal.id !== focus?.id)) {
             detached = false;
             focus = currentGoal;
+            bindSubmission(focus);
             project = taskLedger?.getTask(focus.id);
             if (project) {
               startProject();
@@ -1076,6 +1086,7 @@ export function createAutonomousLoop({
                   artifacts: [...new Set([...(currentGoal.checkpoint?.artifacts || []), ...outputs])] }, { outputs });
               }
             }
+            segmentNumber++;
             project = null;
             activeProject = wake.project = null;
             countedSteps = false;
@@ -1090,10 +1101,12 @@ export function createAutonomousLoop({
           if (artifactPath && (!taskLedger || !written.has(artifactPath))) throw Error('文件附件只可选择本轮写出的作品');
           const preferred = imagePath || artifactPath;
           const attachment = preferred && taskLedger && selectArtifact({ files: [preferred], preferred, fixedArtifact: true,
-            projectId: project?.creativeProjectId || project?.id || corrId, creativeReview, verify: taskLedger.verify });
+            projectId: project?.creativeProjectId || project?.id || (!detached && focus?.id) || corrId, creativeReview, verify: taskLedger.verify });
           if (preferred && taskLedger && !attachment) throw Error('所选附件无法核验，请重新选择或只发文字');
-          outbound = { imagePath, attachment, text: [text, artifactSummary].filter(Boolean).join('\n'),
+          outbound = { segment: segmentNumber, hadWork: written.size > 0,
+            imagePath, attachment, text: [text, artifactSummary].filter(Boolean).join('\n'),
             preferVoice: typeof preferVoice === 'boolean' ? preferVoice : undefined };
+          if (!detached) bindSubmission(focus);
           return { queued: true, delivered: false, attachment: Boolean(preferred) };
         },
       });
@@ -1202,6 +1215,8 @@ export function createAutonomousLoop({
     if (taskCompleted && executedIntentId && current?.status !== 'completed')
       personaAutonomy?.markIntentFired?.([executedIntentId], +clock());
 
+    if (!detached || target?.id !== focus?.id) bindSubmission(target);
+    const submissionTask = outbound?.goalId && taskLedger?.getTask(outbound.goalId);
     const selected = outbound?.attachment;
     const check = selected && taskLedger.verify(selected.artifactPath, { fingerprint: true });
     const attachmentChanged = selected && (!check.ok || selected.artifactDigest !== check.digest ||
@@ -1403,19 +1418,19 @@ export function createAutonomousLoop({
     }
     const deferred = silent || pushBlockedByQuota || ownerQuiet() || /静默|保护窗|上限|间隔|退避/.test(pushSkipReason);
     if (outbound && artifact && !artifactDelivered && (deferred || shareAllowed || !canSendQq)) {
-      const d = outboxDrafts.saveDraft({ ...artifact, taskId: linked?.id, expectedOwner: cfg.qq?.ownerQQ,
-        topic: target?.title || path.basename(artifact.artifactPath), relatedProjectId: artifact.projectId,
+      const d = outboxDrafts.saveDraft({ ...artifact, taskId: submissionTask?.id, expectedOwner: cfg.qq?.ownerQQ,
+        topic: outbound.topic || path.basename(artifact.artifactPath), relatedProjectId: artifact.projectId,
         content: outbound.text,
         sourceEvent: corrId, reasonToShare: pushSkipReason || '作品待交付', relevance: 1 });
       if (qqPushed || biliDmPushed) outboxDrafts.markMentioned(d.id);
-      if (linked && !shareAllowed) taskLedger.markDelivery(linked.id, 'pending');
+      if (submissionTask && !shareAllowed) taskLedger.markDelivery(submissionTask.id, 'pending');
     } else if (deferred && (!planning || outbound) && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
       const content = !wantsSilence ? replyText : '';
       if (content && !/\[\[|^完成了$/.test(content)) {
         outboxDrafts.saveDraft({
-          topic: target?.title || browseResult?.topic || biliVideos[0]?.title || content.split(/[，。！？\n]/)[0].slice(0, 28) || '灵感',
-          relatedProjectId: target?.id, content: content.slice(0, 600), sourceEvent: corrId,
-          reasonToShare: artifacts.length ? '刚做了新作品' : '自主活动中的新发现',
+          topic: outbound?.topic || browseResult?.topic || biliVideos[0]?.title || content.split(/[，。！？\n]/)[0].slice(0, 28) || '灵感',
+          relatedProjectId: outbound?.goalId, taskId: submissionTask?.id, content: content.slice(0, 600), sourceEvent: corrId,
+          reasonToShare: (outbound?.hadWork ?? artifacts.length) ? '刚做了新作品' : '自主活动中的新发现',
           relevance: outbound || artifacts.length ? 0.85 : 0.6,
         });
       }
@@ -1456,7 +1471,7 @@ export function createAutonomousLoop({
       personaAutonomy?.stepDrives?.({ event: 'pushed' });
 
     }
-    if (linked && outbound && shareAllowed) taskLedger.markDelivery(linked.id, (artifact ? artifactDelivered : biliDmPushed || qqPushed) ? 'delivered' : 'failed');
+    if (submissionTask && shareAllowed) taskLedger.markDelivery(submissionTask.id, (artifact ? artifactDelivered : biliDmPushed || qqPushed) ? 'delivered' : 'failed');
     const outcome = {
       taskCompleted, artifactsCreated: artifacts.length > 0, artifacts, budgetExhausted, checkpointSaved,
       ...(llmRes.toolUsage && { toolUsage: llmRes.toolUsage }),

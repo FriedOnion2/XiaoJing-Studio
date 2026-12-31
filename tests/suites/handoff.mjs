@@ -34,6 +34,62 @@ async function isolated(run, maxSteps = 12) {
 }
 
 export async function registerHandoffTests(test) {
+  await test('切换项目前已交出的分享，附件、文字、送达和失败都属于提交时的目标', async () => {
+    for (const mode of ['draft', 'text', 'sent', 'failed']) await isolated(async ({ goals, app, configStore, wake }) => {
+      const a = goals.createGoal({ title: '旧稿', checkpoint: { nextAction: '核对' } });
+      const hour = (new Date().getUTCHours() + 8) % 24;
+      const quiet = ['text', 'draft'].includes(mode);
+      configStore.save({ qq: { enabled: false, ownerQQ: '12345' }, autonomous: { pushToOwnerQQ: true,
+        quietHoursStart: hour, quietHoursEnd: quiet ? (hour + 2) % 24 : hour } });
+      let attempts = 0;
+      app.qqService.sendOwnerMessage = async text => {
+        attempts++;
+        return mode === 'sent' ? { ok: true, deliveredText: text } : { ok: false, reason: '离线' };
+      };
+      await wake([
+        tool('desk_write', { path: 'a.md', content: '甲' }),
+        tool('send_owner_message', { text: '分享第一稿', ...(mode !== 'text' && { artifactPath: 'a.md' }) }),
+        tool('goal_manage', { action: 'update', id: a.id, status: 'paused' }),
+        tool('goal_manage', { action: 'create', title: '新稿', checkpoint: { nextAction: '再写一点' } }),
+        tool('desk_write', { path: 'b.md', content: '乙' }), '[[PENDING]]',
+      ], a.id);
+      const [, b] = goals.listGoals();
+      const [draft] = app.outboxDrafts.listDrafts();
+      assert.equal(attempts, Number(!quiet));
+      if (mode === 'sent') assert.equal(draft, undefined);
+      else {
+        assert.equal(draft.topic, a.title, mode);
+        assert.equal(draft.taskId, a.id, mode);
+        assert.equal(draft.projectId, a.id, mode);
+        assert.equal(draft.artifactPath, mode === 'text' ? null : 'a.md');
+      }
+      assert.equal(app.taskLedger.getTask(b.id).deliveryStatus, 'not_required');
+      if (mode !== 'text') assert.equal(app.taskLedger.getTask(a.id).deliveryStatus,
+        quiet ? 'pending' : mode === 'sent' ? 'delivered' : 'failed');
+      if (mode === 'draft') {
+        configStore.save({ autonomous: { quietHoursStart: 0, quietHoursEnd: 0 } });
+        app.qqService.sendOwnerMessage = async text => ({ ok: true, deliveredText: text });
+        assert.equal((await wake([], b.id)).mode, 'artifact_retry');
+        assert.equal(app.taskLedger.getTask(a.id).deliveryStatus, 'delivered');
+        assert.equal(app.taskLedger.getTask(b.id).deliveryStatus, 'not_required');
+      }
+    });
+  });
+
+  await test('旧项目暂停后临时留的作品只跟随本段新生成的断点', async () =>
+    isolated(async ({ goals, app, wake }) => {
+      const a = goals.createGoal({ title: '旧稿', checkpoint: { nextAction: '核对' } });
+      await wake([tool('goal_manage', { action: 'update', id: a.id, status: 'paused' }),
+        tool('desk_write', { path: 'b.md', content: '下一稿' }),
+        tool('send_owner_message', { text: '小小的片段', artifactPath: 'b.md' }), '[[PENDING]]'], a.id);
+      const [, b] = goals.listGoals();
+      const [draft] = app.outboxDrafts.listDrafts();
+      assert.equal(draft.taskId, b.id);
+      assert.equal(draft.projectId, b.id);
+      assert.equal(app.taskLedger.getTask(a.id).deliveryStatus, 'not_required');
+      assert.equal(app.taskLedger.getTask(b.id).deliveryStatus, 'pending');
+    }));
+
   await test('先暂停再恢复已有目标或新建空白目标，后面的稿子留在选中的项目里', async () => {
     for (const mode of ['resume', 'new', 'same']) await isolated(async ({ app, goals, wake, requests }) => {
       const a = goals.createGoal({ title: '旧稿', checkpoint: { nextAction: '先放一放' } });
