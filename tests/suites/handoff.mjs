@@ -329,4 +329,48 @@ export async function registerHandoffTests(test) {
       const result = await app.agentToolbox.runToolLoop({ scope: 'owner', maxSteps: 1, llmChat: () => replies.shift() });
       assert.equal(result.text, '这次先到这里。');
     }));
+
+  await test('下一步要求渲染时，直接完成、更新状态和按日程结算都要核验图片', async () =>
+    isolated(async ({ goals, wake, desk }) => {
+      desk.writeFile('draft.py', 'print("scene")');
+      const goal = goals.createGoal({ title: '林间小路', checkpoint: {
+        nextAction: '用 Blender 渲染最终图', artifacts: ['draft.py'] } });
+      const get = () => goals.listGoals().find(g => g.id === goal.id);
+      for (const args of [{ action: 'complete' }, { action: 'update', status: 'completed', checkpoint: null }]) {
+        const result = await wake([tool('goal_manage', { ...args, id: goal.id }), '结束'], goal.id);
+        assert.equal(result.taskCompleted, false);
+        assert.equal(get().status, 'active');
+        assert.equal(get().checkpoint.nextAction, goal.checkpoint.nextAction);
+      }
+      assert.equal(goals.completeRun(goal.id).status, 'active');
+      assert.throws(() => goals.createGoal({ title: '林间小路', status: 'completed', checkpoint: goal.checkpoint }), /验收/);
+    }));
+
+  await test('改指定脚本不能拿旧稿和无关便签或同类型的新文件自动结案，实际改稿才算', async () =>
+    isolated(async ({ goals, wake, desk }) => {
+      desk.writeFile('scene/draw.py', 'print(1)');
+      const goal = goals.createGoal({ title: '修复代码', checkpoint: {
+        nextAction: '修改 scene/draw.py 的背景', artifacts: ['scene/draw.py'] } });
+      for (const path of ['memo.txt', 'sky.py', 'other/draw.py']) {
+        const result = await wake([tool('desk_write', { path, content: 'print(2)' }), '记下想法了'], goal.id);
+        assert.ok(result.artifactsCreated);
+        assert.equal(result.taskCompleted, false);
+        assert.equal(goals.listGoals()[0].checkpoint.nextAction, goal.checkpoint.nextAction);
+      }
+      const done = await wake([tool('desk_write', { path: 'scene/draw.py', content: 'print(3)' }), '好了'], goal.id);
+      assert.equal(done.taskCompleted, true);
+      assert.equal(goals.listGoals()[0].status, 'completed');
+    }));
+
+  await test('只核对既有成稿后可以明确结案，清空断点与本轮结果一致', async () =>
+    isolated(async ({ goals, wake, desk }) => {
+      desk.writeFile('draw.py', 'print(1)');
+      const goal = goals.createGoal({ title: '查看草稿', checkpoint: {
+        nextAction: '修改 draw.py', artifacts: ['draw.py'] } });
+      const result = await wake([tool('desk_read', { path: 'draw.py' }),
+        tool('goal_manage', { id: goal.id, action: 'complete' }), '原来已经改过了。'], goal.id);
+      assert.equal(result.taskCompleted, true);
+      assert.equal(goals.listGoals()[0].status, 'completed');
+      assert.equal(goals.listGoals()[0].checkpoint, null);
+    }));
 }

@@ -2,7 +2,7 @@ import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './conte
 import { createRecallUsage } from './recall-usage.mjs';
 import { createOutboxDrafts, draftAppearsIn, selectArtifact, attachmentOptions, isImageArtifact } from './outbox-drafts.mjs';
 import { createLifeDecisionHistory } from './life-decision.mjs';
-import { createLifeGoals, acceptsArtifact } from './life-goals.mjs';
+import { createLifeGoals, acceptsGoalWork } from './life-goals.mjs';
 import { defaultActivity, defaultDescription, defaultNext } from './project-brief.mjs';
 import { appendLifeJournal } from './life-journal.mjs';
 /**
@@ -1080,20 +1080,20 @@ export function createAutonomousLoop({
     let checkpointSaved = saved;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
     const pending = /\[\[(?:PENDING|REST)\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
-    const goalText = [target?.title, target?.description, target?.checkpoint?.nextAction,
-      willExecuteProspective && autonomyDecision.dueIntents[0].action].filter(Boolean).join(' ');
+    const intent = willExecuteProspective ? autonomyDecision.dueIntents[0].action : '';
+    const goalText = [target?.title, target?.description, target?.checkpoint?.nextAction, intent].filter(Boolean).join(' ');
     const needsTools = /书桌|blender|godot|zotero|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|文件|调用工具|使用工具|用工具|画画|插画|写程序/i.test(goalText);
     const linked = target && taskLedger?.getTask(target.id);
     const recordedProjectId = rows.findLast(row => row.ok && row.creativeProjectId)?.creativeProjectId;
     const evidence = [...new Set([...(linked?.artifacts || []), ...(current?.checkpoint?.artifacts || []), ...artifacts])];
     if (linked && linked.status === 'running') taskLedger.updateTask(linked.id, { artifacts: evidence });
-    const verified = (!outputs.size || artifacts.length > 0) && acceptsArtifact(goalText, evidence, taskLedger);
+    const verified = (!outputs.size || artifacts.length > 0) && acceptsGoalWork(target, evidence, taskLedger, { intent });
     const intendedStep = current?.checkpoint?.nextAction;
-    const requiresChange = intendedStep && /补(?:上|写|充|齐|完|一个)|修改|改写|重做|重写|重画|新建|替换|绘制|添加|修复|调整|另存|渲染|导出/.test(intendedStep);
     // Looking things up, changing notes and sending a message are not new work on a file.
     // An explicit completion remains possible after verifying a prior draft.
-    const needsConfirmation = current?.status === 'active' && !artifacts.length &&
-      (requiresChange || (current.title === defaultActivity && intendedStep === defaultNext));
+    const needsConfirmation = current?.status === 'active' && (
+      (!artifacts.length && current.title === defaultActivity && intendedStep === defaultNext) ||
+      !acceptsGoalWork(current, artifacts, taskLedger, { currentOnly: true, intent }));
     const taskCompleted = !needsConfirmation && llmRes.ok !== false && verified && !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0)) && (current?.status === 'completed' ||
       (!pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
         && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning)));

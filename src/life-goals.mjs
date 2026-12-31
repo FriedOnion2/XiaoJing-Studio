@@ -28,7 +28,28 @@ function nextSlot(schedule, now, initial = false) {
 }
 
 export function needsArtifact(text) {
-  return /blender|godot|zotero|文献|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|画画|插画|程序|网页|游戏|动画|python|html|写.{0,6}文件/i.test(text);
+  return /blender|godot|zotero|文献|代码|作品|创作|画图|绘制|建模|渲染|render|脚本|编程|画画|插画|程序|网页|游戏|动画|python|html|写.{0,6}文件/i.test(text);
+}
+
+const changeStep = /补(?:上|写|充|齐|完|一个)|修改|改写|重做|重写|重画|新建|替换|绘制|添加|修复|调整|另存|渲染|导出|生成并验收|render/i;
+const namedFile = /(?:修改|改写|重写|新建|替换|修复|调整|另存为?|导出为?)\s*(?:文件\s*)?["'“「\x60]?([^\s"'“”「」\x60<>，。；、：:]+?\.[a-z][a-z0-9]{0,8})(?![a-z0-9_.])/giu;
+const normalizedPath = s => s.replaceAll('\\', '/').replace(/^\.\//, '').normalize('NFC').toLowerCase();
+
+// Manual confirmation may use verified earlier work. Automatic completion of
+// an edit needs relevant output from this round, even if the old file survives.
+export function acceptsGoalWork(goal, files, ledger, { currentOnly = false, intent = '' } = {}) {
+  const step = goal?.checkpoint?.nextAction || '';
+  const text = [goal?.title, goal?.description, step, intent].filter(Boolean).join(' ');
+  const action = step || goal?.title || intent;
+  if (currentOnly && !changeStep.test(action)) return true;
+  if (currentOnly && !files.length) return false;
+  if (!ledger) return true;
+  const expected = [...action.matchAll(namedFile)].map(m => normalizedPath(m[1]));
+  if (expected.some(name => !files.some(file => {
+    const normalized = normalizedPath(file);
+    return (normalized === name || (!name.includes('/') && normalized.endsWith('/' + name))) && ledger.verify(file).ok;
+  }))) return false;
+  return acceptsArtifact(text, files, ledger);
 }
 export function acceptsArtifact(text, files, ledger) {
   if (!ledger || !needsArtifact(text)) return true;
@@ -188,7 +209,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
   }
   function verified(goal) {
     const files = [...(taskLedger?.getTask(goal.id)?.artifacts || []), ...(goal.checkpoint?.artifacts || [])];
-    return acceptsArtifact(goal.title + ' ' + goal.description, files, taskLedger);
+    return acceptsGoalWork(goal, files, taskLedger);
   }
   function completeRun(id, now = time()) {
     const goal = listGoals().find(g => g.id === id);
