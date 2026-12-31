@@ -1,4 +1,5 @@
 import { isImageArtifact } from './outbox-drafts.mjs';
+import { isDeepStrictEqual } from 'node:util';
 import { imageStamp } from './background-worker.mjs';
 import { createPersonalSpace, accents } from './personal-space.mjs';
 import path from 'node:path';
@@ -76,7 +77,7 @@ function parseCalls(text, limit) {
         break;
       }
     }
-    if (!parsed) { calls.push({ name: 'invalid_json' }); break; }
+    if (!parsed) { calls.push({}); break; }
   }
   return calls;
 }
@@ -411,6 +412,8 @@ export function createAgentToolbox({
     }
     const { signal } = ctx;
     const turnStartMs = Date.now(), images = new Map(), files = new Set(), toolFailStreaks = new Map(), repeatCallCounts = new Map();
+    const failures = { toolFailures: 0, malformedCalls: 0, unknownTools: 0, restrictedTools: 0, invalidArguments: 0 };
+    let lastRejection;
     const mutatingTools = new Set(['interest_note', 'growth_journal', 'creative_review', 'desk_write', 'desk_edit', 'desk_run', 'blender_run', 'godot_run', 'space_update', 'goal_manage', 'project_manage', 'skill_create', 'zotero_manage', 'make_work', 'study_method']);
     const readOnlyActions = new Set(['status', 'list', 'get', 'search', 'inspect', 'review', 'recall', 'lookback', 'history']);
     const isActualMutation = (name, args) => mutatingTools.has(name) && !readOnlyActions.has(String(args?.action || '').toLowerCase());
@@ -438,7 +441,7 @@ export function createAgentToolbox({
       }
       const progressSummary = [...actions].map(([label, count]) => label + (count > 1 ? ' ×' + count : '')).join('，');
       const latestImg = latestImage();
-      const toolUsage = { ...ctx.reading.counts, limit, used: results.length,
+      const toolUsage = { ...ctx.reading.counts, ...failures, limit, used: results.length,
         stopReason: stopReason || (budgetExhausted ? 'budget' : 'returned') };
       return { results, steps: results.length, budgetExhausted, progressSummary, stalled,
         toolUsage, reading: ctx.autonomous ? deliveredReading : ctx.reading.bookmarks(),
@@ -479,10 +482,28 @@ export function createAgentToolbox({
       for (const { name, args = {} } of calls) {
         signal?.throwIfAborted();
         const tool = ctx.tools.get(name);
+        let rejected = false;
         let row;
         try {
-          if (typeof name !== 'string' || !tool) throw Error('工具未授权或不可用');
-          if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('参数必须是对象');
+          if (typeof name !== 'string' || !name.trim()) {
+            rejected = true;
+            failures.malformedCalls++;
+            throw Error('调用格式有误，请检查 JSON 和 name 字段，单独重发这一项。');
+          }
+          if (!tool) {
+            rejected = true;
+            // Do not reveal the private registry to other callers, even through counters.
+            if (ctx.autonomous && ctx.privateAccess) {
+              if (registry.has(name)) failures.restrictedTools++;
+              else failures.unknownTools++;
+            }
+            throw Error('工具未授权或不可用。请核对本轮工具清单中的名称，或换个方法。');
+          }
+          if (!args || typeof args !== 'object' || Array.isArray(args)) {
+            rejected = true;
+            failures.invalidArguments++;
+            throw Error('参数必须是对象');
+          }
           if (name==='reach_public' && args.channel==='bilibili' && ctx.autonomous && ctx.cfg.autonomous?.autoBiliOnWake===false) throw Error('自主B站浏览已关闭');
           const result = await tool.execute(args, ctx);
           row = name === 'desk_read' ? { name, ok: true, ...result } : { name, ok: result?.ok !== false, result };
@@ -527,12 +548,19 @@ export function createAgentToolbox({
         const failure = row.ok ? null : toolFailure(row, args, selfSkills);
         if (failure) row.error = failure.error;
         results.push(row);
+        if (!rejected) lastRejection = undefined;
         if (row.ok) toolFailStreaks.delete(name);
         else {
+          failures.toolFailures++;
           const sig = String(row.error || row.result?.error || row.result?.stderr || row.result?.stdout || row.result?.exitCode || '').trim().slice(-240);
-          const prev = toolFailStreaks.get(name);
-          const count = prev?.sig === sig ? prev.count + 1 : 1;
-          toolFailStreaks.set(name, { sig, count });
+          // Rejections are adjacent requests only. Actual executions keep the per-tool
+          // guard (e.g. a failed render retried after rewriting the same script).
+          const prev = rejected ? lastRejection : toolFailStreaks.get(name);
+          const repeated = prev?.sig === sig && prev.name === name && isDeepStrictEqual(prev.args, args);
+          const count = repeated ? prev.count + 1 : 1;
+          const attempt = { name, args, sig, count };
+          if (rejected) lastRejection = attempt;
+          else toolFailStreaks.set(name, attempt);
           stalled = count >= 3;
           if (stalled) stopReason = 'tool_error';
         }

@@ -20,6 +20,70 @@ function fixture() {
 }
 
 export async function registerContinuityTests(test) {
+  await test('不可用请求之间已有正常操作，不当成原地报错，连续三次仍会停下', async () => {
+    const { run } = fixture();
+    const bad = tool({}, 'not_enabled');
+    const good = tool({ action: 'list' }, 'goal_manage');
+    const replies = [bad, good, good, bad, good, bad, '本次结束'];
+    const recovered = await run(() => replies.shift());
+    assert.equal(recovered.stalled, false);
+    assert.equal(recovered.toolUsage.stopReason, 'returned');
+    assert.equal(recovered.toolUsage.toolFailures, 3);
+    const same = await run(() => bad);
+    assert.equal(same.toolUsage.stopReason, 'tool_error');
+    assert.equal(same.steps, 3);
+  });
+
+  await test('不同文件发生同一种参数错误，修正参数后仍能继续阅读', async () => {
+    const { desk, run } = fixture();
+    const paths = ['甲.txt', '乙.txt', '丙.txt'];
+    for (const path of paths) desk.writeFile(path, '一行');
+    const replies = [...paths.map(path => tool({ path, startLine: 4 })), tool({ path: paths[2] }), '已核对'];
+    const result = await run(() => replies.shift());
+    assert.equal(result.stalled, false);
+    assert.equal(result.results.at(-1).result, '一行');
+    assert.equal(result.toolUsage.toolFailures, 3);
+  });
+
+  await test('工具请求格式、未知名称、未开放操作和执行失败可区分，诊断不泄露请求', async () => {
+    const { dataDir, box } = fixture();
+    const replies = ['[[TOOL:{"name":"desk_read","args":{"path":"私密文件",}}]]',
+      tool({}, 'private_mistake'), tool({}, 'desk_run'), tool([], 'desk_list'),
+      tool({ path: 'missing.txt' }), '结束'];
+    const trace = [], prompts = [];
+    const result = await box.runToolLoop({ scope: 'autonomous', maxSteps: 10,
+      cfg: { autonomous: { scriptAutoApproved: false } },
+      onToolError: e => trace.push(e), llmChat: ({ messages }) => {
+        prompts.push(messages.at(-1)?.content || '');
+        return replies.shift();
+      } });
+    assert.match(prompts[1], /JSON/);
+    assert.match(prompts[2], /工具清单/);
+    assert.equal(trace.length, 5);
+    assert.equal(result.toolUsage.toolFailures, 5);
+    appendLifeJournal(dataDir, result, 'test', '2026-12-01');
+    const [row] = readLifeJournal(dataDir, 1);
+    const u = row.toolUsage;
+    assert.deepEqual([u.toolFailures, u.malformedCalls, u.unknownTools, u.restrictedTools, u.invalidArguments], [5, 1, 1, 1, 1]);
+    assert.doesNotMatch(JSON.stringify(row), /private_mistake|私密文件|desk_run|missing\.txt/);
+    assert.doesNotMatch(JSON.stringify(trace), /private_mistake|私密文件|desk_run/);
+  });
+
+  await test('群聊与访客无法区分私有工具和拼错的工具', async () => {
+    const { box } = fixture();
+    for (const opts of [{ scope: 'qq_group', isGroup: true }, { scope: 'direct', isOwner: false }]) {
+      const tryName = async name => {
+        const replies = [tool({}, name), '结束'];
+        const out = await box.runToolLoop({ ...opts, llmChat: () => replies.shift() });
+        return { row: out.results[0], usage: out.toolUsage };
+      };
+      const grouped = await tryName('growth_journal');
+      assert.deepEqual(grouped, await tryName('private_mistake'));
+      assert.equal(grouped.row.ok, false);
+      assert.doesNotMatch(JSON.stringify(grouped), /growth_journal/);
+    }
+  });
+
   await test('新任务到点时，自动选择和长期目标提示都排除刚休息的旧任务', async () => {
     const dataDir = makeTempDir();
     testConfig(dataDir, { explore: { enabled: false }, autonomous: {
