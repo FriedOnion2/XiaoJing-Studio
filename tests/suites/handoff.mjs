@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
 import { createLifeGoals } from '../../src/life-goals.mjs';
+import { createPersonaAutonomy } from '../../src/persona-autonomy.mjs';
 import { createXiaoJingApp } from '../../src/server.mjs';
 
 const autoTitle = '继续上次自主活动';
@@ -33,6 +34,61 @@ async function isolated(run, maxSteps = 12) {
 }
 
 export async function registerHandoffTests(test) {
+  await test('先暂停再恢复已有目标或新建空白目标，后面的稿子留在选中的项目里', async () => {
+    for (const mode of ['resume', 'new', 'same']) await isolated(async ({ app, goals, wake, requests }) => {
+      const a = goals.createGoal({ title: '旧稿', checkpoint: { nextAction: '先放一放' } });
+      const b = mode === 'resume' ? goals.createGoal({ title: '新稿', status: 'paused', checkpoint: { nextAction: '再想想' } }) : null;
+      const chosen = mode === 'same' ? a : b;
+      const result = await wake([
+        tool('desk_write', { path: 'a.md', content: '第一稿' }),
+        tool('goal_manage', { action: 'update', id: a.id, status: 'paused' }),
+        tool('goal_manage', chosen ? { action: 'update', id: chosen.id, status: 'active' } : { action: 'create', title: '新稿' }),
+        tool('desk_write', { path: 'b.md', content: '第二稿' }),
+        '[[PENDING]]',
+      ], a.id);
+      const all = goals.listGoals(), dest = all.at(-1);
+      assert.equal(all.length, mode === 'same' ? 1 : 2, mode);
+      assert.equal(result.chosenGoal, dest.title, mode);
+      assert.ok(requests.at(-1).includes(dest.id));
+      const files = mode === 'same' ? ['a.md', 'b.md'] : ['b.md'];
+      assert.deepEqual(dest.checkpoint.artifacts, files);
+      assert.deepEqual(app.taskLedger.getTask(dest.id).artifacts, files);
+      assert.equal(app.taskLedger.getTask(dest.id).stepsDone, mode === 'same' ? 4 : 2);
+    });
+  });
+
+  await test('同一轮换项目时分别核销已经完成的待办，保留暂停、放弃和仍在继续的待办', async () => {
+    for (const [status, finish] of [['paused', true], ['completed', false], ['completed', true], ['abandoned', false]]) {
+      await isolated(async ({ goals, wake, dataDir }) => {
+        const persona = createPersonaAutonomy({ dataDir });
+        const add = title => goals.createGoal({ title, checkpoint: { nextAction: '再看一遍' },
+          intentId: persona.addProspectiveIntent({ action: '校对' + title, triggerValue: title }).id });
+        const a = add('甲稿'), b = add('乙稿');
+        await wake([
+          tool('goal_manage', { action: 'update', id: a.id, status }),
+          tool('goal_manage', { action: 'checkpoint', id: b.id, nextAction: '再看一下' }),
+          ...(finish ? [tool('goal_manage', { action: 'complete', id: b.id }), '读好了'] : ['[[PENDING]]']),
+        ], a.id);
+        const intents = persona.load().prospectiveIntents;
+        assert.equal(intents.find(t => t.id === a.intentId).status, status === 'completed' ? 'done' : 'pending', status);
+        assert.equal(intents.find(t => t.id === b.intentId).status, finish ? 'done' : 'pending', status);
+      });
+    }
+  });
+
+  await test('暂停项目后临时开始的新稿不会接走旧待办', async () =>
+    isolated(async ({ goals, wake, dataDir }) => {
+      const persona = createPersonaAutonomy({ dataDir });
+      const pending = persona.addProspectiveIntent({ action: '回看原稿', triggerValue: '原稿' });
+      const a = goals.createGoal({ title: '甲稿', intentId: pending.id, checkpoint: { nextAction: '核对' } });
+      await wake([tool('goal_manage', { action: 'update', id: a.id, status: 'paused' }),
+        tool('desk_write', { path: 'b.md', content: '无关的内容' }), '[[PENDING]]'], a.id);
+      const [old, next] = goals.listGoals();
+      assert.equal(old.intentId, pending.id);
+      assert.equal(next.intentId, undefined);
+      assert.equal(persona.load().prospectiveIntents.find(t => t.id === pending.id).status, 'pending');
+    }));
+
   await test('短列表可辨认各个目标，很多旧稿也不截断编号。按页取回题名和目标自己的下一步', async () =>
     isolated(async ({ goals, app }) => {
       const list = [];

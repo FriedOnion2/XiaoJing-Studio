@@ -951,7 +951,7 @@ export function createAutonomousLoop({
       && !newOwnerDmKeys.length
       && autonomyDecision?.focus === 'prospective_followup'
       && Boolean(autonomyDecision?.dueIntents?.length);
-    const executedIntentId = chosen?.intentId || (willExecuteProspective ? String(autonomyDecision.dueIntents[0]?.id || '') : '');
+    const prospective = willExecuteProspective ? autonomyDecision.dueIntents[0] : null;
 
     const wakeUserMsg = (sharedBvids.length && biliVideos.length)
       ? '老爹刚在 B 站私信给你发了上面那个视频（见下方已看详情与来往私信）。顺着他发这视频的意思自然回 1～3 句真想法或吐槽，不要报菜名，也不用 ** 或套话。'
@@ -1046,6 +1046,12 @@ export function createAutonomousLoop({
         onToolResult(row, { currentGoal, release, deliveredReading } = {}) {
           signal.throwIfAborted();
           hasResults = true;
+          // An explicit completion is already durable, even if a later segment
+          // pauses, changes project, or loses its model connection.
+          if (row.ok && row.name === 'goal_manage' && ['complete', 'update'].includes(row.action)
+              && row.result?.status === 'completed' && row.result.intentId) {
+            personaAutonomy?.markIntentFired?.([row.result.intentId], +clock());
+          }
           if (currentGoal?.status === 'active' && (detached || currentGoal.id !== focus?.id)) {
             detached = false;
             focus = currentGoal;
@@ -1127,7 +1133,9 @@ export function createAutonomousLoop({
     let checkpointSaved = saved;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
     const pending = /\[\[(?:PENDING|REST)\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
-    const intent = willExecuteProspective ? autonomyDecision.dueIntents[0].action : '';
+    const followup = !target && !llmRes.projectStart ? prospective : null;
+    const intent = followup?.action || '';
+    const executedIntentId = target?.intentId || followup?.id || '';
     const goalText = [target?.title, target?.description, target?.checkpoint?.nextAction, intent].filter(Boolean).join(' ');
     const needsTools = /书桌|blender|godot|zotero|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|文件|调用工具|使用工具|用工具|画画|插画|写程序/i.test(goalText);
     const linked = target && taskLedger?.getTask(target.id);
@@ -1166,7 +1174,7 @@ export function createAutonomousLoop({
         };
         if (!target) {
           if (taskLedger) checkpoint.artifacts = artifacts.filter(file => taskLedger.verify(file).ok);
-          const input = { title: willExecuteProspective ? autonomyDecision.dueIntents[0].action : defaultActivity,
+          const input = { title: intent || defaultActivity,
             intentId: executedIntentId, description: defaultDescription, checkpoint };
           target = lifeGoals.upsertCheckpoint(input, round);
           checkpointSaved = true;
@@ -1191,7 +1199,8 @@ export function createAutonomousLoop({
         artifacts, artifactsCreated: artifacts.length > 0, checkpointSaved, wantsToShare: Boolean(outbound),
         reason: '模型未正常返回', entry: { pushSkipReason: '模型未正常返回' } };
     }
-    if (taskCompleted && executedIntentId) personaAutonomy?.markIntentFired?.([executedIntentId]);
+    if (taskCompleted && executedIntentId && current?.status !== 'completed')
+      personaAutonomy?.markIntentFired?.([executedIntentId], +clock());
 
     const selected = outbound?.attachment;
     const check = selected && taskLedger.verify(selected.artifactPath, { fingerprint: true });
@@ -1454,7 +1463,7 @@ export function createAutonomousLoop({
       noShareChannel: !canSendQq && !canSendBiliDm,
       wantsToShare: planning ? Boolean(outbound) : Boolean(templateDriftBlocked || !wantsSilence),
       shareAllowed, shareSucceeded: artifact ? artifactDelivered : biliDmPushed || qqPushed,
-      chosenGoal: target?.title || (willExecuteProspective ? autonomyDecision.dueIntents[0].action : ''),
+      chosenGoal: target?.title || intent,
       toolsUsed: allRows.map(r => r.name), nextPlan: nextWakePlan?.goal || '',
     };
     const entry = {
