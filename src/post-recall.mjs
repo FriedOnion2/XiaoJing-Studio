@@ -40,7 +40,7 @@ async function newFacts({ memoryEngine, gateContext, viewer, firstRecallIds = []
     if (performance.now() - start > timeoutMs || !result?.items?.length) return [];
     const old = new Set(firstRecallIds);
     // Gate the complete result so even excluded items contribute forbidden topics.
-    const gate = gateChatMemory(result, {}, { ...gateContext, queryText: userText, viewer });
+    const gate = gateChatMemory(result, {}, { ...gateContext, queryText: userText, lookupText: query, viewer });
     const preferred = [];
     const fallback = [];
     for (const [i, d] of gate.decisions.entries()) {

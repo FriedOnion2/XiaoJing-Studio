@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { attachmentDigest } from './creative-studio.mjs';
 import { redactSensitiveText } from './trace.mjs';
 import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
+import { createRecallUsage } from './recall-usage.mjs';
 import { createGroupAmbientStore, localAmbientReply, shouldAmbientJoinGroup } from './group-ambient.mjs';
 import { resolveEffectiveAutonomy } from './config.mjs';
 import { createTurnTrace } from './trace.mjs';
@@ -799,7 +800,7 @@ export function createQqOneBotService({
       // Configured MCP servers may expose writes. Keep the legacy directive owner-only too.
       const allowThisMcp = Boolean(isOwnerPrivate);
       if (eventEpoch !== sessionEpoch) return;
-      recalled.recordUsedHeat?.(gate.usedIds);
+      const recallUsage = createRecallUsage(recalled, gate, budget);
       const messages = [...gate.filterHistory(history), { role: 'user', content: userLine }];
       if (isOwnerPrivate && backgroundWorker && !activeTask && cfg.autonomyLevel === 'free' && wantsBackgroundWork(plainText)) {
         const { prompt } = personaEngine.buildSystemPrompt({ channel: 'qq_private', useAgentTools: true,
@@ -814,13 +815,13 @@ export function createQqOneBotService({
         } catch { /* Use the fallback acknowledgement. */ }
         if (!opening || opening.length > 60 || !await sendOpening(opening)) await sendOpening('好呀老爹，我这就开始弄。');
         if (cancelled()) return;
-        backgroundWorker.submitTask({ convKey, userId: senderId, userText: plainText, messages,
+        backgroundWorker.submitTask({ convKey, userId: senderId, userText: plainText, messages, recallUsage,
           systemPrompt: prompt + '\n开场话已发送，请直接动手，最后自然总结。', memoryGateContext: gate.context });
         return;
       }
       generating = true;
       const { result, promptPack } = await timing.measure('llmMs', () => runChatWithProactiveSearch({
-        llmEngine, signal: turn?.controller?.signal,
+        llmEngine, recallUsage, signal: turn?.controller?.signal,
         personaEngine,
         webExplorer,
         biliExplorer,
@@ -933,7 +934,7 @@ export function createQqOneBotService({
         imgFailNote ? `${parsedQqMood.cleanedText ? `${parsedQqMood.cleanedText}\n` : ''}${imgFailNote}` : parsedQqMood.cleanedText,
       );
       const recallOptions = isOwnerPrivate && {
-        memoryEngine, userText: plainText, viewer, firstRecallIds: recalled.items.map(it => it.id),
+        memoryEngine, userText: plainText, viewer, firstRecallIds: recallUsage.ids(),
         gateContext: { ...gate.context, channel: 'qq_private', isOwnerPrivate: true },
         llmChat: opts => llmEngine.chat({ ...opts, channel: 'qq', correlationId: corrId }),
         isCancelled: cancelled, signal: turn?.controller.signal,

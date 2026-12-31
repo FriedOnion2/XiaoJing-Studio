@@ -1,4 +1,5 @@
-import { assembleContextBlocks, contextBlocks } from './context-budget.mjs';
+import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
+import { createRecallUsage } from './recall-usage.mjs';
 import { createOutboxDrafts, draftAppearsIn, selectArtifact, attachmentOptions, isImageArtifact } from './outbox-drafts.mjs';
 import { createLifeDecisionHistory } from './life-decision.mjs';
 import { createLifeGoals, acceptsArtifact } from './life-goals.mjs';
@@ -901,12 +902,16 @@ export function createAutonomousLoop({
     const skillSeed = [biliVideos[0]?.title, browseResult?.topic, local.wakeCard.slice(0, 200)].filter(Boolean).join(' ');
     const skillCtx = selfSkills?.buildSkillContextForText?.(skillSeed) || { text: '' };
     const aux = gateChatMemory({ forbiddenTopics: recalled.forbiddenTopics }, { autonomyBlock, thoughtsBlock, openLoopsBlock }, gateContext);
+    const memoryBudget = assembleContextBlocks([
+      ...contextBlocks({
+        high: { memory: aux.text },
+        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: [chosen?.title, skillSeed].filter(Boolean).join(' ') }), skill: skillCtx.text },
+      }),
+      ...gatedMemoryBlocks(gate, 'high'),
+    ]);
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'autonomous',
-      memoryBlock: assembleContextBlocks(contextBlocks({
-        high: { memory: aux.text, recall: filteredRecalledText },
-        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: [chosen?.title, skillSeed].filter(Boolean).join(' ') }), skill: skillCtx.text },
-      })).text,
+      memoryBlock: memoryBudget.text,
       extraContext: [
         biliDmBlock,
         biliBlock,
@@ -947,7 +952,7 @@ export function createAutonomousLoop({
 
     // 随口 B 站私信分享/接茬优先走日常 chat 通道（活人感更强、不易过度思考成豆瓣影评腔），深度探索/早报/复盘仍走 thinking
     const isBiliCasual = Boolean(biliVideos.length > 0 || newOwnerDmKeys.length > 0);
-    recalled.recordUsedHeat?.(gate.usedIds);
+    const recallUsage = createRecallUsage(recalled, gate, memoryBudget);
     const chat = opts => llmEngine.chat({
       channel: 'autonomous',
       role: (!isBiliCasual && cfg.thinking?.applyToAutonomous !== false) ? 'thinking' : 'chat',
@@ -999,7 +1004,7 @@ export function createAutonomousLoop({
       ].filter(Boolean).join('\n');
       let hasResults = false;
       llmRes = await agentToolbox.runToolLoop({
-        signal, scope: 'autonomous', maxSteps, creativeProjectId, creativeTitle: chosen?.title, currentGoal: chosen,
+        signal, scope: 'autonomous', recallUsage, maxSteps, creativeProjectId, creativeTitle: chosen?.title, currentGoal: chosen,
         projectContext: [chosen?.description, chosen?.checkpoint?.nextAction].filter(Boolean).join(' '), systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
         messages: [{ role: 'user', content: context }], scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
         async llmChat(request) {
@@ -1046,7 +1051,9 @@ export function createAutonomousLoop({
         innerThoughts.addThought({ topic: previous?.title || '自主活动', thought: llmRes.text.slice(0, 420), motivation: 0.55, source: 'agent' });
       }
     } else {
-      llmRes = await chat({ system: promptPack.prompt, messages: [{ role: 'user', content: [planHint, draftHint, wakeUserMsg].filter(Boolean).join('\n') }] });
+      const request = { system: promptPack.prompt, messages: [{ role: 'user', content: [planHint, draftHint, wakeUserMsg].filter(Boolean).join('\n') }], signal };
+      llmRes = await chat(request);
+      recallUsage.observe(request, llmRes);
     }
 
     if (stopped()) return;

@@ -8,6 +8,7 @@ import { isTransientNetworkError, waitForRetry } from './network-retry.mjs';
  */
 import { wantsAgentTask, wantsAgentFollowup } from './agent-toolbox.mjs';
 import { gateChatMemory, reconsiderContextBlocks } from './companion-cognition.mjs';
+import { assembleContextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
 import { gatherAutoOnlineContext } from './auto-grounding.mjs';
 import { parseBox2d } from './image-crop.mjs';
 import { searchPublicImages } from './outbound-image.mjs';
@@ -173,8 +174,10 @@ export async function executeProactiveLookup({
       const viewer = memoryViewer || { includeGlobal: true, privateKeys: ['direct', 'pet'] };
       const raw = await memoryEngine.recall({ query: directive.query, viewer, maxChars: 2400, limit: 10,
         reconsolidate: false, deferHeatRecord: Boolean(memoryGateContext) });
-      const rec = memoryGateContext ? gateChatMemory(raw, {}, memoryGateContext) : raw;
-      const count = rec?.usedIds?.length ?? rec?.items?.length ?? 0;
+      const gate = memoryGateContext && gateChatMemory(raw, {}, { ...memoryGateContext, lookupText: directive.query });
+      // Leave space for the lookup heading in the cumulative 1200-char block.
+      const rec = gate ? assembleContextBlocks(gatedMemoryBlocks(gate), { maxChars: 980 }) : raw;
+      const count = rec?.recallIds?.length ?? rec?.items?.length ?? 0;
       const body = rec?.text
         ? `【你刚主动翻查长期记忆库「${directive.query}」的结果（命中 ${count} 条）】\n${rec.text}`
         : `【你刚主动翻查长期记忆库「${directive.query}」】未找到直接匹配记录。`;
@@ -473,6 +476,7 @@ function buildCumulativeContext(blocks, maxChars = 14000) {
 
 export async function runChatWithProactiveSearch({
   agentToolbox,
+  recallUsage,
   llmEngine,
   personaEngine,
   webExplorer = null,
@@ -537,7 +541,7 @@ export async function runChatWithProactiveSearch({
     let toolCallRound = 0;
     // Buffer intermediate calls, including on the direct SSE route.
     const result = await agentToolbox.runToolLoop({
-      messages, compactToolPrompt, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext,
+      messages, compactToolPrompt, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext, recallUsage,
       systemPrompt: promptPack.prompt,
       onProgressText, ...(channel === 'qq' ? { turnSignal: signal } : { signal }),
       llmChat: opts => {
@@ -597,12 +601,14 @@ export async function runChatWithProactiveSearch({
         onDelta(delta);
       }) : null;
       try {
-        const reply = await llmEngine.chat({
+        const request = {
           channel, signal, role: (roundsUsed > 0 && proactiveRole) ? proactiveRole : role,
           providerId, system: promptPack.prompt, messages, stream, correlationId,
           onDelta: guard ? delta => { if (active) guard.onDelta(delta); } : null,
-        });
+        };
+        const reply = await llmEngine.chat(request);
         signal?.throwIfAborted();
+        recallUsage?.observe(request, reply);
         return { reply, guard };
       } finally { active = false; }
     };

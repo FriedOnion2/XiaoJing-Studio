@@ -1,4 +1,5 @@
 import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
+import { createRecallUsage } from './recall-usage.mjs';
 import { detectPostRecallTrigger, runPostDraftRecall } from './post-recall.mjs';
 import { stripBubbleMarkers } from './conversation-turn.mjs';
 import { createTurnTrace } from './trace.mjs';
@@ -237,9 +238,9 @@ export function createDirectChatService({
     const chatMessages = [...gate.filterHistory(recent), { role: 'user', content: userText }];
     let streamed = false;
     try {
-      recalled.recordUsedHeat?.(gate.usedIds);
+      const recallUsage = createRecallUsage(recalled, gate, budget);
       const chatOut = await timing.measure('llmMs', () => runChatWithProactiveSearch({
-        signal, agentToolbox,
+        signal, agentToolbox, recallUsage,
         llmEngine,
         personaEngine,
         memoryVault,
@@ -316,7 +317,7 @@ export function createDirectChatService({
       const draftText = stripBubbleMarkers(parsedDirectMood.cleanedText);
       const revisedText = detectPostRecallTrigger(userText, draftText) ? await runPostDraftRecall({
         userText, draftText, memoryEngine,
-        firstRecallIds: recalled.items.map(it => it.id), viewer: gate.context.viewer,
+        firstRecallIds: recallUsage.ids(), viewer: gate.context.viewer,
         gateContext: { ...gate.context, channel: 'direct' }, messages: chatMessages,
         systemPrompt: promptPack.prompt, isCancelled: () => signal?.aborted || directHistoryEpoch !== turnHistoryEpoch,
         llmChat: opts => llmEngine.chat({ ...opts, signal, channel: 'direct', correlationId: corrId,

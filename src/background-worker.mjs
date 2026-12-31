@@ -73,7 +73,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
     return startTask({ convKey: task.convKey || id, userId: task.userId || owner, userText: task.goal,
       messages: [{ role: 'user', content }], onDone, maxSteps: task.stepBudget || 48 }, task);
   }
-  function startTask({ convKey, userId, userText = '', messages, systemPrompt, memoryGateContext, role = 'thinking', onMilestone, onDone, maxSteps = 48 }, prior) {
+  function startTask({ convKey, userId, userText = '', messages, systemPrompt, memoryGateContext, recallUsage, role = 'thinking', onMilestone, onDone, maxSteps = 48 }, prior) {
     const existing = active(convKey);
     if (existing) return { ok: false, taskId: existing.id };
     for (const [id, old] of jobs) {
@@ -106,7 +106,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
       try {
         signal.throwIfAborted();
         const result = await agentToolbox.runToolLoop({
-          scope: 'qq_owner_private', creativeProjectId: prior?.projectId || t.id, creativeTitle: userText, isOwner: true, allowBrowser: true, memoryGateContext, maxSteps, signal,
+          scope: 'qq_owner_private', creativeProjectId: prior?.projectId || t.id, creativeTitle: userText, isOwner: true, allowBrowser: true, memoryGateContext, recallUsage, maxSteps, signal,
           messages: messages || [{ role: 'user', content: userText }],
           systemPrompt: systemPrompt ?? personaEngine?.buildSystemPrompt({ channel: 'qq_private', useAgentTools: true, queryText: userText }).prompt ?? '',
           llmChat: opts => llmEngine.chat({ ...opts, channel: 'qq', role, correlationId: t.id, signal }),

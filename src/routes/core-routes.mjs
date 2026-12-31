@@ -6,6 +6,8 @@ import { probeTcpPort } from '../qq-onebot.mjs';
 import { getOnboardingStatus } from '../onboarding.mjs';
 import { clearStageAsset, importStageAsset, resolveStageState } from '../stage-assets.mjs';
 import { createVersionChecker } from '../version-check.mjs';
+import { gateChatMemory } from '../companion-cognition.mjs';
+import { assembleContextBlocks, gatedMemoryBlocks } from '../context-budget.mjs';
 import { readJsonBody, sendJson } from './http.mjs';
 
 export function createCoreRoutes({
@@ -211,16 +213,21 @@ export function createCoreRoutes({
       const channel = urlObj.searchParams.get('channel') || 'direct';
       const sampleQuery = urlObj.searchParams.get('query') || '';
       const info = personaEngine.inspect(channel);
-      const memPreview = sampleQuery
-        ? await memoryEngine.recall({
-          query: sampleQuery,
-          viewer: channel === 'qq_group'
-            ? { includeGlobal: false, includeAllGroups: true }
-            : { includeGlobal: true, privateKeys: ['direct', 'pet'] },
-          maxChars: channel === 'qq_group' ? 1600 : 2200,
-        })
-        : { text: '', items: [], mode: 'skipped', chars: 0 };
-      const assembled = personaEngine.buildSystemPrompt({ channel, memoryBlock: memPreview.text });
+      const memPreview = { text: '', items: [], mode: 'skipped', chars: 0, candidateCount: 0 };
+      if (sampleQuery) {
+        const { memory = {} } = configStore.load();
+        const viewer = channel === 'qq_group'
+          ? { includeGlobal: false, includeAllGroups: true }
+          : { includeGlobal: true, privateKeys: ['direct', 'pet'] };
+        const raw = await memoryEngine.recall({ query: sampleQuery, viewer, deferHeatRecord: true,
+          reconsolidate: false, maxChars: channel === 'qq_group' ? 1600 : 2200 });
+        const gate = gateChatMemory(raw, {}, { channel, queryText: sampleQuery, viewer,
+          forbiddenTopics: memory.forbiddenTopics, doNotMention: memory.doNotMention });
+        const budget = assembleContextBlocks(gatedMemoryBlocks(gate));
+        Object.assign(memPreview, { text: budget.text, chars: budget.totalChars, mode: raw.mode,
+          candidateCount: raw.items.length, items: raw.items.filter(it => budget.recallIds.includes(it.id)) });
+      }
+      const assembled = personaEngine.buildSystemPrompt({ channel, queryText: sampleQuery, memoryBlock: memPreview.text });
       sendJson(res, 200, { ok: true, inspect: info, assembled, memoryPreview: memPreview });
     }],
     ['GET /api/persona/raw', async (_req, res) => {

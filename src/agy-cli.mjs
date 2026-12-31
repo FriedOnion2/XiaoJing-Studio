@@ -48,7 +48,7 @@ export function resolveAgyBinary(explicitPath = '') {
 
 export const AGY_MAX_PROMPT_CHARS = 28000;
 
-function clipKeepHeadTail(text, maxLen) {
+function clipKeepHeadTail(text, maxLen, protectRecall = false) {
   const s = String(text || '').trim();
   if (s.length <= maxLen) return s;
   if (maxLen < 120) return s.slice(0, Math.max(0, maxLen));
@@ -56,10 +56,21 @@ function clipKeepHeadTail(text, maxLen) {
   const avail = maxLen - sep.length;
   const headLen = Math.floor(avail * 0.45);
   const tailLen = avail - headLen;
-  return `${s.slice(0, headLen)}${sep}${s.slice(-tailLen)}`;
+  function cut(index, head) {
+    if (!protectRecall || s[index - 1] === '\n' || s[index] === '\n') return index;
+    const start = s.lastIndexOf('\n', index - 1) + 1;
+    if (!/^- \[[^\n|]{1,10}\|(?:高信任|低信任只读)\|/.test(s.slice(start, start + 28))) return index;
+    const end = s.indexOf('\n', index);
+    return head ? start : end < 0 ? s.length : end;
+  }
+  return `${s.slice(0, cut(headLen, true))}${sep}${s.slice(cut(s.length - tailLen, false))}`;
 }
 
-export function buildAgyPrompt({ system = '', messages = [], maxChars = AGY_MAX_PROMPT_CHARS } = {}) {
+export function buildAgyPrompt(options) {
+  return formatAgyInput(options).prompt;
+}
+
+export function formatAgyInput({ system = '', messages = [], maxChars = AGY_MAX_PROMPT_CHARS } = {}) {
   const limit = Math.max(2000, Number(maxChars) || AGY_MAX_PROMPT_CHARS);
   const footer = '请直接以小鲸的身份回复 <CURRENT_MESSAGE>。只输出回复正文，不要调用 agy CLI 自身内置工具或直接读写文件，小鲸的 [[TOOL:...]] 文本协议按系统指令使用。不要输出 XML 标签或解释。';
   const clean = (messages || []).filter((m) => m && m.role && m.content != null);
@@ -74,7 +85,7 @@ export function buildAgyPrompt({ system = '', messages = [], maxChars = AGY_MAX_
   // 2) 其次保留 <SYSTEM_INSTRUCTIONS>（为最新历史留出至少 2400 字符余量）
   const reservedForFixed = footer.length + latestBlock.length + 120;
   const sysMax = Math.max(1200, Math.min(14000, limit - reservedForFixed - (history.length ? 2400 : 0)));
-  const sysText = system && system.trim() ? clipKeepHeadTail(system.trim(), sysMax) : '';
+  const sysText = system && system.trim() ? clipKeepHeadTail(system.trim(), sysMax, true) : '';
   const sysBlock = sysText ? `<SYSTEM_INSTRUCTIONS>\n${sysText}\n</SYSTEM_INSTRUCTIONS>` : '';
 
   // 3) 剩余预算从最新往最旧填充 <CONVERSATION_HISTORY>（同时尽量保留第 1 条原始任务目标）
@@ -110,7 +121,7 @@ export function buildAgyPrompt({ system = '', messages = [], maxChars = AGY_MAX_
   }
 
   const parts = [sysBlock, histBlock, latestBlock, footer].filter(Boolean);
-  return `${parts.join('\n\n')}\n`;
+  return { prompt: `${parts.join('\n\n')}\n`, system: sysText, latest: latestText };
 }
 
 function extractUsefulAgyError(stderrText, code) {

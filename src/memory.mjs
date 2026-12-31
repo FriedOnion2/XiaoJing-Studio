@@ -898,7 +898,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         if (seen.has(it.id)) continue;
         const isLow = it.trustLevel !== 'high';
         const p = it.payload || {};
-        const rawTitle = String(p.title || '').trim().slice(0, 80);
+        const rawTitle = String(p.title || '').replace(/\s+/g, ' ').trim().slice(0, 80);
         const rawBody = String(p.text || p.detail || p.claim || '').replace(/\s+/g, ' ').trim().slice(0, 260);
         const rawQuote = String(p.quote || '').replace(/\s+/g, ' ').trim().slice(0, 120);
         const title = isLow ? sanitizeLowTrustText(rawTitle) : rawTitle;

@@ -271,9 +271,10 @@
         <div class="grid-2 mt-12">
           <div class="card">
             <div class="row between">
-              <h3>实际下发 System Prompt 预览</h3>
+              <h3>人格与记忆预览</h3>
               <span class="muted" id="promptBreakdownStat">--</span>
             </div>
+            <p class="muted mt-8" id="memorySelectionStat">模拟预览不计入热度。</p>
             <pre class="code-box mt-8" id="personaPromptPreview"></pre>
           </div>
 
@@ -321,7 +322,7 @@
                 <input id="recallGroupId" type="text" placeholder="留空则查全部群" />
               </label>
             </div>
-            <button class="btn btn-primary mt-8" id="btnRunRecall">执行召回测试</button>
+            <button class="btn btn-primary mt-8" id="btnRunRecall">查看召回候选</button>
             <pre class="code-box mt-8" id="recallResultBox">等待测试…</pre>
           </div>
         </div>

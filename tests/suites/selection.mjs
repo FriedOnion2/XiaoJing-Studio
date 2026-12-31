@@ -1,4 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { buildAgyPrompt } from '../../src/agy-cli.mjs';
+import { assembleContextBlocks, gatedMemoryBlocks } from '../../src/context-budget.mjs';
+import { createAgentToolbox } from '../../src/agent-toolbox.mjs';
+import { createRecallUsage } from '../../src/recall-usage.mjs';
+import { createXiaoJingApp } from '../../src/server.mjs';
 import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
 import { analyzeTurnAffect } from '../../src/emotion-core.mjs';
 import { createMemoryEngine } from '../../src/memory.mjs';
@@ -23,6 +30,168 @@ function memories() {
 }
 
 export async function registerSelectionTests(test) {
+  await test('热度只识别系统中完整保留的条目，失败重试、重复提交与后台任务共用一次计数', async () => {
+    const dataDir = makeTempDir(), heat = [];
+    testConfig(dataDir, { qq: { enabled: false, ownerQQ: '12345' }, autonomous: { enabled: false } });
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+    try {
+      const line = '封面参考了星图';
+      const recalled = { items: [{ id: 'a', body: line }, { id: 'b', body: '封面'.repeat(70) }],
+        recordUsedHeat: ids => heat.push(...ids) };
+      const gate = gateChatMemory(recalled, {}, { queryText: '封面' });
+      const budget = assembleContextBlocks(gatedMemoryBlocks(gate), { maxChars: 80 });
+      const usage = createRecallUsage(recalled, gate, budget);
+      const request = { system: line, messages: [{ role: 'user', content: line }] };
+      usage.observe(request, { ok: false });
+      usage.observe({ ...request, signal: AbortSignal.abort() }, { text: '好' });
+      usage.observe({ ...request, system: '限制' }, { text: '好', protocol: 'agy-cli' });
+      usage.observe({ ...request, system: '封面'.repeat(70) }, { text: '好' });
+      assert.deepEqual(usage.ids(), []);
+      assert.deepEqual(heat, []);
+      app.llmEngine.chat = async () => ({ text: '这次用星图。' });
+      app.qqService.sendOwnerMessage = async () => ({ ok: true });
+      const task = await new Promise(onDone => app.backgroundWorker.submitTask({
+        convKey: 'private:12345', userId: '12345', userText: '继续画封面', systemPrompt: line,
+        recallUsage: usage, onDone,
+      }));
+      assert.equal(task.status, 'completed');
+      assert.deepEqual(heat, ['a']);
+      usage.observe(request, { text: '好' });
+      assert.deepEqual(heat, ['a']);
+      assert.deepEqual(usage.ids(), ['a']);
+      assert.doesNotMatch(JSON.stringify(task), /星图/);
+    } finally { await app.close(); }
+  });
+
+  await test('手动召回和人格模拟不改变热度，预览按当前话题筛选并显示候选数量', async () => {
+    const { dataDir } = memories();
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+    try {
+      const { url, token } = await app.listen(0);
+      const headers = { 'x-xj-token': token, 'content-type': 'application/json' };
+      const heat = () => {
+        const file = path.join(dataDir, 'recall-heat.json');
+        return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+      };
+      const before = heat();
+      const query = '还记得我们上次的封面吗？';
+      const results = await (await fetch(url + '/api/memory/recall', {
+        method: 'POST', headers, body: JSON.stringify({ query }),
+      })).json();
+      assert.equal(results.result.items.length, 4);
+      assert.equal(heat(), before);
+      const inspect = async q => (await fetch(url + '/api/persona/inspect?query=' + encodeURIComponent(q), { headers })).json();
+      const data = await inspect(query);
+      assert.equal(data.memoryPreview.candidateCount, 4);
+      assert.equal(data.memoryPreview.items.length, 1);
+      assert.match(data.assembled.prompt, /蓝绿色/);
+      assert.doesNotMatch(JSON.stringify(data.memoryPreview), /茉莉|素描|木桥/);
+      assert.equal((await inspect('晚安')).memoryPreview.items.length, 0);
+      assert.equal(heat(), before);
+    } finally { await app.close(); }
+  });
+
+  await test('CLI 裁剪系统提示时保留完整的记忆行，不留下半句结论', () => {
+    const line = '- [a123456789|高信任|手记] 画稿要改成蓝色，后来决定不改。';
+    for (let i = 0; i < 65; i++) {
+      const system = '头'.repeat(6240 + i) + '\n' + line + '\n' + '中'.repeat(16000) + '\n' + line.replace('蓝色', '红色') + '\n' + '尾'.repeat(7620 + i);
+      const prompt = buildAgyPrompt({ system });
+      for (const fragment of prompt.split('\n')) {
+        if (/画稿|决定不改|改成[蓝红]/.test(fragment)) {
+          assert.ok(fragment === line || fragment === line.replace('蓝色', '红色'), fragment);
+        }
+      }
+    }
+  });
+
+  await test('预算不够时跳过整条回忆，下一条较短的仍能进入上下文', () => {
+    const long = '海报原先用红色，' + '经过多次校样'.repeat(60) + '最后没有选红色';
+    const gate = gateChatMemory({ items: [
+      { id: 'long', body: long }, { id: 'ok', body: '海报用了蓝色' },
+    ] }, {}, { queryText: '海报呢' });
+    const budget = assembleContextBlocks(gatedMemoryBlocks(gate), { maxChars: 24 });
+    assert.equal(budget.text, '海报用了蓝色');
+    assert.deepEqual(budget.recallIds, ['ok']);
+    assert.deepEqual(budget.clippedIds, []);
+  });
+
+  await test('工具主动回想只带入检索主题，得到模型成功答复才计一次热度', async () => {
+    const call = '[[TOOL:{"name":"memory_recall","args":{"query":"花茶"}}]]';
+    for (const end of ['terminal', 'failed', 'complete', 'quiet', 'forbidden']) {
+      const heat = [], requests = [];
+      const tools = createAgentToolbox({ configStore: testConfig(makeTempDir()), memory: {
+        recall: async () => ({ items: [
+          { id: 'tea', body: '花茶选了“茉莉”\n不要加糖' },
+          { id: 'cake', body: '点心选了蛋糕' },
+        ], recordUsedHeat: ids => heat.push(...ids) }),
+      } });
+      const memoryGateContext = { queryText: end === 'quiet' ? '今天有点累' : '你帮忙找找',
+        forbiddenTopics: end === 'forbidden' ? ['花茶'] : [] };
+      const result = await tools.runToolLoop({
+        scope: 'autonomous', maxSteps: end === 'terminal' ? 1 : 4, memoryGateContext,
+        messages: [{ role: 'user', content: '翻查一下' }],
+        llmChat: async opts => {
+          requests.push(opts.messages.at(-1).content);
+          if (requests.length < 3) assert.deepEqual(heat, [], end);
+          if (requests.length === 2 && end === 'failed') return { ok: false };
+          return { text: requests.length < 3 ? call : '好了' };
+        },
+      });
+      assert.equal(result.steps > 0, true);
+      if (end === 'complete') {
+        assert.match(requests[1], /茉莉/);
+        assert.doesNotMatch(requests[1], /蛋糕/);
+      }
+      if (['quiet', 'forbidden'].includes(end)) assert.doesNotMatch(requests.join(' '), /茉莉|蛋糕/);
+      assert.deepEqual(heat, end === 'complete' ? ['tea'] : [], end);
+    }
+  });
+
+  await test('独立聊天、QQ 和自主工作都在模型接收整条记忆后才记热度，失败或裁掉不计', async () => {
+    for (const mode of ['ok', 'fail', 'clip', 'drop']) {
+      const dataDir = makeTempDir();
+      testConfig(dataDir, { explore: { enabled: false }, qq: { enabled: false, ownerQQ: '12345' },
+        autonomous: { enabled: false, quietHoursStart: 0, quietHoursEnd: 0 } });
+      const app = createXiaoJingApp({ dataDir, fetchImpl: async url => {
+        if (!String(url).includes('send_private_msg')) throw Error('offline');
+        return Response.json({ status: 'ok', retcode: 0, data: { message_id: 9 } });
+      } });
+      const { url, token } = await app.listen(0);
+      try {
+        const line = '这张海报用的是浅紫罗兰色';
+        const heat = [], calls = [];
+        app.memoryEngine.recall = async () => ({ items: [{ id: 'poster', body: line, line }],
+          text: line, recordUsedHeat: ids => heat.push(...ids) });
+        app.personaEngine.buildSystemPrompt = ({ memoryBlock = '' }) => ({
+          prompt: mode === 'drop' ? '' : mode === 'clip' ? '前'.repeat(16000) + memoryBlock + '后'.repeat(16000) : memoryBlock,
+        });
+        app.llmEngine.chat = async ({ system }) => {
+          calls.push({ heat: [...heat], system });
+          if (mode === 'fail') throw Error('offline');
+          return { text: '无须打扰', protocol: 'agy-cli' };
+        };
+        for (const route of ['direct', 'qq', 'autonomous']) {
+          calls.length = heat.length = 0;
+          if (route === 'direct') {
+            const resp = await fetch(url + '/api/chat/send', { method: 'POST',
+              headers: { 'x-xj-token': token, 'content-type': 'application/json' },
+              body: JSON.stringify({ text: '还记得海报吗', remember: false }) });
+            await resp.text();
+          } else if (route === 'qq') {
+            await app.qqService.handleOneBotEvent({ post_type: 'message', message_type: 'private',
+              user_id: 12345, self_id: 11111, message_id: 99, message: '还记得海报吗' });
+          } else {
+            try { await app.autonomousLoop.runWakeOnce({ withLlm: true }); }
+            catch (e) { if (mode !== 'fail' || !/offline/.test(e.message)) throw e; }
+          }
+          assert.ok(calls.length, route + mode);
+          assert.deepEqual(calls[0].heat, [], route + mode);
+          assert.deepEqual(heat, mode === 'ok' ? ['poster'] : [], route + mode);
+        }
+      } finally { await app.close(); }
+    }
+  });
+
   await test('分别说不等于别说，新话题不带入仅因置顶入选的旧事', async () => {
     const { ids, chat } = memories();
     const both = await chat('上次的散步和封面分别说了什么？');

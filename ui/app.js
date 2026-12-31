@@ -819,6 +819,10 @@
 
     const bd = assembled.breakdown || {};
     $('promptBreakdownStat').textContent = `总 ${bd.totalChars || 0} 字 · ≈${bd.estimatedTokens || 0} tok（身份 ${bd.identityChars || 0} / 记忆 ${bd.memoryChars || 0}）`;
+    const preview = data.memoryPreview;
+    $('memorySelectionStat').textContent = query
+      ? `候选 ${preview?.candidateCount || 0} 条，筛选保留 ${preview?.items?.length || 0} 条。模拟不计热度，实际对话还会考虑近期历史和模型限制。`
+      : '输入测试词可以预览筛选结果。模拟预览不计入热度。';
     $('personaPromptPreview').textContent = assembled.prompt || '';
   }
 
@@ -1469,7 +1473,7 @@
         },
       });
       const r = data.result || {};
-      $('recallResultBox').textContent = `模式: ${r.mode || '--'} · 命中 ${r.items?.length || 0} 条 · ${r.chars || 0} 字\n\n${r.text || '(未召回到匹配记忆)'}`;
+      $('recallResultBox').textContent = `${r.mode || '--'} · 候选 ${r.items?.length || 0} 条 · ${r.chars || 0} 字 · 筛选前，不计热度\n\n${r.text || '(未召回到匹配记忆)'}`;
     });
     on('btnAddMemory', 'click', async () => {
       const text = $('memText').value.trim();

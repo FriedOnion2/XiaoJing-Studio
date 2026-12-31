@@ -8,6 +8,8 @@ import { createCapabilityRequests } from './capability-requests.mjs';
 import { loadDeskImage } from './outbound-image.mjs';
 import { createLifeGoals } from './life-goals.mjs';
 import { gateChatMemory } from './companion-cognition.mjs';
+import { assembleContextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
+import { createRecallUsage } from './recall-usage.mjs';
 
 import { redactSensitiveText } from './trace.mjs';
 
@@ -228,11 +230,16 @@ export function createAgentToolbox({
     return { ...response, items, count: items.length };
   }, SAFE);
   register('memory_recall', 'query', async (a, ctx) => {
-    const viewer = { includeGlobal: true, privateKeys: ['direct', 'pet', 'private:' + ctx.cfg.qq?.ownerQQ] };
+    const viewer = ctx.memoryGateContext?.viewer || { includeGlobal: true, privateKeys: ['direct', 'pet', 'private:' + ctx.cfg.qq?.ownerQQ] };
     const recalled = await memory.recall({ query: a.query, viewer, deferHeatRecord: true });
-    const gate = gateChatMemory(recalled, {}, ctx.memoryGateContext || { queryText: a.query });
-    recalled.recordUsedHeat?.(gate.usedIds);
-    return gate.text;
+    const current = configStore?.load?.()?.memory;
+    const restrictions = key => [ctx.cfg.memory?.[key], ctx.memoryGateContext?.[key], current?.[key]].flat().filter(Boolean);
+    const gate = gateChatMemory(recalled, {}, { ...ctx.memoryGateContext, viewer, lookupText: a.query,
+      forbiddenTopics: restrictions('forbiddenTopics'), doNotMention: restrictions('doNotMention') });
+    const limit = ctx.pageLimit - JSON.stringify({ name: 'memory_recall', ok: true, result: '' }).length;
+    const budget = assembleContextBlocks(gatedMemoryBlocks(gate), { maxChars: limit, jsonString: true });
+    ctx.recallUsage.track(recalled, gate.decisions, 'tool', budget.recallIds);
+    return budget.text;
   });
   register('memory_note', 'title,text', a => memory.addMemory({
     title: a.title, text: a.text, visibility: 'private', scopeKey: 'pet', sourceKind: 'agent_note',
@@ -365,6 +372,12 @@ export function createAgentToolbox({
 
   async function runToolLoop({ messages = [], systemPrompt = '', llmChat, maxSteps, mode, onToolResult, onProgressText, ...options }) {
     const ctx = { ...options, reviewRounds: new Map(), skillIds: new Set(), ...available(options), signal: options.signal ?? options.turnSignal };
+    ctx.recallUsage ??= createRecallUsage();
+    async function generate(request) {
+      const reply = await llmChat(request);
+      ctx.recallUsage.observe(request, reply);
+      return reply;
+    }
     const budget = budgets.get(mode) || ctx.cfg.autonomous?.maxSteps || budgets.get(ctx.cfg.autonomous?.mode) || 6;
     const requested = Number.isInteger(maxSteps) ? maxSteps : budget;
     const limit = Number.isInteger(requested) ? Math.min(80, Math.max(1, requested)) : 6;
@@ -474,7 +487,7 @@ export function createAgentToolbox({
     while (results.length < limit) {
       signal?.throwIfAborted();
       const hint = ctx.privateAccess && experienceHint(ctx, currentGoal);
-      reply = await llmChat({ system, messages: requestMessages(hint), stream: false, signal });
+      reply = await generate({ system, messages: requestMessages(hint), stream: false, signal });
       signal?.throwIfAborted();
       if (typeof reply === 'string') reply = { text: reply };
       if (reply?.ok === false || !reply) {
@@ -663,7 +676,7 @@ export function createAgentToolbox({
       try {
         const latestImg = latestImage();
         const origUser = String(messages.at(-1)?.content || '').slice(0, 300);
-        const wrap = await llmChat({
+        const wrap = await generate({
           system: systemPrompt + '\n【绝对禁止】当前只允许输出自然中文对话，严禁输出任何 [[TOOL:...]] 或 JSON 代码块。',
           messages: [
             { role: 'user', content: origUser },

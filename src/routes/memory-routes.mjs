@@ -66,6 +66,7 @@ export function createMemoryRoutes({
       const result = await memoryEngine.recall({
         query: body.query || '',
         viewer,
+        reconsolidate: false,
         maxChars: Number(body.maxChars) || 2200,
         limit: Number(body.limit) || 8,
       });

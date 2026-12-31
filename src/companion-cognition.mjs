@@ -100,12 +100,17 @@ export function gateChatMemory(recalled, blocks, context) {
   const forbiddenTopics = [...asList(context.forbiddenTopics), ...asList(recalled.forbiddenTopics),
     ...items.filter(it => it.doNotMention || it.payload?.doNotMention).flatMap(it => [it.title, it.body, it.text, it.topic, it.payload?.text]).filter(Boolean)];
   const affect = analyzeTurnAffect({ text: context.queryText, recentMessages: context.recentMessages });
-  const pick = selectionFor(context.queryText, items, sharedTopic);
+  const primary = selectionFor(context.queryText, items, sharedTopic);
+  // A tool can refine the topic, never widen consent or impersonate a user
+  // explicitly asking to revisit a sensitive event.
+  const pick = context.lookupText ? selectionFor(context.lookupText, items, sharedTopic) : primary;
   const ctx = { ...context, forbiddenTopics, affect };
   const decisions = reconsiderMemoryItems(items, ctx).map((d, i) =>
-    d.decision === 'reject' || pick.allows(items[i]) ? d : { id: d.id, decision: 'defer', text: '' });
+    d.decision === 'reject' || (pick.allows(items[i]) && (pick === primary || primary.relevant(itemBody(items[i]))))
+      ? d : { id: d.id, decision: 'defer', text: '' });
   const usedIds = decisions.filter(d => d.text && d.decision === 'mention' && d.id).map(d => d.id);
-  const resources = recalled.resources?.filter(pick.relevant).join('\n') || (!items.length && recalled.text && pick.relevant(recalled.text) ? recalled.text : '');
+  const relevant = value => pick.relevant(value) && (pick === primary || primary.relevant(value));
+  const resources = recalled.resources?.filter(relevant).join('\n') || (!items.length && recalled.text && relevant(recalled.text) ? recalled.text : '');
   const gated = reconsiderContextBlocks({ ...blocks, resources }, ctx);
   for (const key of ['semanticObs', 'browseDigest', 'openLoops', 'crossDigest', 'vaultBridge']) {
     if (gated[key] && !pick.relevant(gated[key])) gated[key] = '';
