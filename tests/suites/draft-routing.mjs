@@ -43,6 +43,33 @@ async function isolated(run) {
 }
 
 export async function registerDraftRoutingTests(test) {
+  await test('图片提交后才登记验收失败，当轮、静默后及等候上传期间都重新核对', async () => {
+    for (const timing of ['same', 'later', 'queued']) for (const own of [true, false]) {
+      await isolated(async ({ app, a, b, wake, configure, sent, box }) => {
+        const file = 'same.png';
+        app.xiaojingDesk.writeBinaryFile(file, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+        const version = { projectId: own ? a.id : '未关联', kind: 'illustration', artifactPath: file, verified: false };
+        configure(timing !== 'same');
+        await wake(a.id, tool('send_owner_message', { text: '试着画了一张', imagePath: file }),
+          ...(timing === 'same' ? [tool('creative_review', { action: 'record_version', ...version })] : []));
+        if (timing !== 'same') {
+          assert.equal(box.listDrafts().length, 1);
+          if (timing === 'later') app.creativeReview.recordVersion(version);
+          else app.qqService.sendOwnerMessage = async (text, opts) => {
+            app.creativeReview.recordVersion(version);
+            const still = opts.stillRequested();
+            if (still) sent.push(text);
+            return { ok: still };
+          };
+          configure(false);
+          await wake(b.id, '[[REST]]');
+          assert.equal(box.listDrafts()[0].status, 'pending');
+        }
+        assert.deepEqual(sent, [], timing);
+      });
+    }
+  });
+
   await test('指定附件沿用当前项目编号，同时尊重已经登记的验收失败', async () =>
     isolated(async ({ app }) => {
       const preferred = 'page.md';

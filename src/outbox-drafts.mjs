@@ -34,6 +34,15 @@ export function attachmentOptions(file) {
   return isImageArtifact(file) ? { imagePath: file } : { artifactPath: file };
 }
 
+// An explicit upload may reuse a file without adopting its former project.
+// The review can change while the draft waits, even if its bytes do not.
+export function reviewAllowsAttachment(creativeReview, { projectId, artifactPath, fixedArtifact }, project = creativeReview?.getProject?.(projectId)) {
+  const lastAtPath = p => p?.versions.findLast(v => key(v.artifactPath) === key(artifactPath));
+  const own = lastAtPath(project);
+  if (own) return Boolean(own.verified);
+  return !fixedArtifact || !creativeReview?.listProjects?.().some(p => lastAtPath(p)?.verified === false);
+}
+
 export function selectArtifact({ files, projectId, creativeReview, verify, preferred, bestVersion, fixedArtifact = false }) {
   if (!verify) return null;
   const candidates = [...new Set([preferred, ...files.slice().reverse()].filter(Boolean))];
@@ -44,16 +53,10 @@ export function selectArtifact({ files, projectId, creativeReview, verify, prefe
     ?? versions.find(v => v.version === project?.bestVersion);
   const order = fixedArtifact ? [preferred] : [best?.artifactPath, preferred, ...candidates.filter(isImageArtifact), ...candidates].filter(Boolean);
   for (const file of new Set(order)) {
-    const lastAtPath = p => p?.versions.findLast(v => key(v.artifactPath) === key(file));
-    const own = lastAtPath(project);
-    if (own && !own.verified) continue;
-    // An explicit upload may reuse an existing file without taking over its
-    // old project. Do not bypass a failed review by changing the goal ID.
-    if (fixedArtifact && !own && creativeReview?.listProjects?.().some(p => lastAtPath(p)?.verified === false))
-      continue;
+    if (!reviewAllowsAttachment(creativeReview, { projectId, artifactPath: file, fixedArtifact }, project)) continue;
     const check = verify(file, { fingerprint: fixedArtifact || isImageArtifact(file) });
     if (!check?.ok || (fixedArtifact && !check.digest)) continue;
-    const version = !fixedArtifact && file === best?.artifactPath ? best : own;
+    const version = !fixedArtifact && file === best?.artifactPath ? best : versions.findLast(v => key(v.artifactPath) === key(file));
     return { artifactPath: file, projectId: project?.projectId || projectId, ...(fixedArtifact && { fixedArtifact: true }),
       ...(check.digest && { artifactDigest: check.digest }),
       bestVersion: version?.version || bestVersion || 'v1', artifactSize: check.size, artifactUpdatedAt: check.updatedAt };
@@ -226,6 +229,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
         const best = !d.fixedArtifact && d.projectId && creativeReview?.getBestArtifact?.(d.projectId);
         if (best && key(best.artifactPath) !== key(d.artifactPath)) {
           if (!visible({ ...d, artifactPath: best.artifactPath })) continue;
+          if (!reviewAllowsAttachment(creativeReview, { ...d, artifactPath: best.artifactPath })) continue;
           const check = verifyArtifact?.(best.artifactPath, { fingerprint: isImageArtifact(best.artifactPath) });
           if (!check?.ok) continue;
           const duplicate = candidates.find(other => other !== d && other.projectId === d.projectId && other.taskId === d.taskId &&
@@ -237,6 +241,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
           write(rows);
           return d;
         }
+        if (!reviewAllowsAttachment(creativeReview, d)) continue;
         const result = verifyArtifact?.(d.artifactPath, { fingerprint: Boolean(d.artifactDigest) });
         if ((d.fixedArtifact || d.artifactDigest) && (!d.artifactDigest || result?.digest !== d.artifactDigest)) continue;
         if (result === true || (result?.ok && (!d.artifactSize || result.size === d.artifactSize)

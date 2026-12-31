@@ -1,6 +1,6 @@
 import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
 import { createRecallUsage } from './recall-usage.mjs';
-import { allowedDraft, createOutboxDrafts, selectArtifact, attachmentOptions, isImageArtifact } from './outbox-drafts.mjs';
+import { allowedDraft, createOutboxDrafts, selectArtifact, attachmentOptions, isImageArtifact, reviewAllowsAttachment } from './outbox-drafts.mjs';
 import { createLifeDecisionHistory } from './life-decision.mjs';
 import { createLifeGoals, acceptsGoalWork } from './life-goals.mjs';
 import { explorationGuard } from './interest-policy.mjs';
@@ -469,7 +469,9 @@ export function createAutonomousLoop({
           ...attachmentOptions(ready.artifactPath), expectedDigest: ready.artifactDigest, expectedOwner: ready.expectedOwner,
           attachmentOnly: ready.qqCaptionDelivered === true,
           autonomousShare: true, shareTopic: ready.topic,
-          stillRequested: () => !ownerQuiet() && (!ready.taskId || taskLedger?.getTask(ready.taskId)?.status !== 'cancelled'),
+          stillRequested: () => !ownerQuiet() && (!ready.taskId || taskLedger?.getTask(ready.taskId)?.status !== 'cancelled')
+            && reviewAllowsAttachment(creativeReview, ready)
+            && outboxDrafts.listDrafts().some(d => d.id === ready.id && ['pending', 'mentioned'].includes(d.deliveryState)),
           signal, correlationId: corrId,
         });
       } catch (error) {
@@ -1238,7 +1240,7 @@ export function createAutonomousLoop({
     const submissionTask = outbound?.goalId && taskLedger?.getTask(outbound.goalId);
     const selected = outbound?.attachment;
     const check = selected && taskLedger.verify(selected.artifactPath, { fingerprint: true });
-    const attachmentChanged = selected && (!check.ok || selected.artifactDigest !== check.digest ||
+    const attachmentChanged = selected && (!check.ok || !reviewAllowsAttachment(creativeReview, selected) || selected.artifactDigest !== check.digest ||
       selected.artifactSize !== check.size || selected.artifactUpdatedAt !== check.updatedAt);
     const artifact = attachmentChanged ? null : selected;
     let artifactDelivered = false, uploadReceipt;
@@ -1403,6 +1405,7 @@ export function createAutonomousLoop({
           const sent = await qqService.sendOwnerMessage(replyText, { signal, correlationId: corrId, preferVoice,
             autonomousShare: true, shareTopic: outbound?.topic,
             stillRequested: () => (forcePush || !ownerQuiet()) &&
+              (!artifact || reviewAllowsAttachment(creativeReview, artifact)) &&
               (!submissionTask || taskLedger.getTask(submissionTask.id)?.status !== 'cancelled'),
             ...(artifact ? attachmentOptions(artifact.artifactPath) : { imagePath: outbound?.imagePath }),
             expectedDigest: artifact?.artifactDigest, expectedOwner: cfg.qq?.ownerQQ,
