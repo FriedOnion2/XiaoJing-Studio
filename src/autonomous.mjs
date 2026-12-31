@@ -467,6 +467,7 @@ export function createAutonomousLoop({
       try {
         receipt = await qqService.sendOwnerMessage(ready.content, {
           ...attachmentOptions(ready.artifactPath), expectedDigest: ready.artifactDigest, expectedOwner: ready.expectedOwner,
+          attachmentOnly: ready.qqCaptionDelivered === true,
           autonomousShare: true, shareTopic: ready.topic,
           stillRequested: () => !ownerQuiet() && (!ready.taskId || taskLedger?.getTask(ready.taskId)?.status !== 'cancelled'),
           signal, correlationId: corrId,
@@ -476,17 +477,21 @@ export function createAutonomousLoop({
       }
       wake.interrupted = receipt?.interrupted;
       const delivered = Boolean(receipt?.ok && !receipt.interrupted);
-      if (delivered) {
-        outboxDrafts.markArtifactDelivered(ready.id, 'qq');
+      const qqPushed = delivered || Boolean(receipt?.deliveredText?.trim());
+      if (delivered) outboxDrafts.markArtifactDelivered(ready.id, 'qq');
+      else outboxDrafts.recordUploadFailure(ready.id, receipt, { retry: true });
+      if (qqPushed) {
+        const at = clock();
         updateSeenState(state => {
-          state.pushes.push({ at: lastWakeAt, day, channel: 'qq_private', medium: 'artifact', bvid: '' });
+          state.pushes.push({ at: at.toISOString(), day: at.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' }),
+            channel: 'qq_private', medium: delivered ? 'artifact' : receipt.medium || 'text', bvid: '' });
           if (state.lastOwnerReplyAt === seenSnap.lastOwnerReplyAt) state.unrepliedStreak++;
         });
-      } else if (receipt?.deliveredText) outboxDrafts.markMentioned(ready.id);
+      }
       const retryTask = ready.taskId && taskLedger?.getTask(ready.taskId);
       if (retryTask && (!delivered || retryTask.deliveryStatus !== 'delivered'))
         taskLedger.markDelivery(ready.taskId, delivered ? 'delivered' : 'failed', receipt?.reason || '');
-      return { ok: delivered, mode: 'artifact_retry', at: lastWakeAt, qqPushed: delivered,
+      return { ok: delivered, mode: 'artifact_retry', at: lastWakeAt, qqPushed,
         wantsToShare: true, shareAllowed: true, shareSucceeded: delivered,
         artifacts: [ready.artifactPath], reason: receipt?.reason || '' };
     }
@@ -1226,7 +1231,7 @@ export function createAutonomousLoop({
     const attachmentChanged = selected && (!check.ok || selected.artifactDigest !== check.digest ||
       selected.artifactSize !== check.size || selected.artifactUpdatedAt !== check.updatedAt);
     const artifact = attachmentChanged ? null : selected;
-    let artifactDelivered = false;
+    let artifactDelivered = false, uploadReceipt;
     const parsedIntents = parseIntentDirectives(planning ? '无须打扰' : llmRes.text || '');
     const parsedMood = parseMoodDirectives(parsedIntents.cleanedText || '');
     const parsedWake = parseNextWakeDirective((planning ? llmRes.text : parsedMood.cleanedText) || '');
@@ -1394,6 +1399,7 @@ export function createAutonomousLoop({
             mood, dailyProactiveVoiceCount });
           if (sent?.interrupted && !chosen) wake.interrupted = true;
           artifactDelivered = Boolean(artifact && sent?.ok && !sent.interrupted);
+          if (artifact) uploadReceipt = sent;
           if (stopped()) return;
           replyText = deliveredText(sent, replyText);
           if (!replyText) pushSkipReason = sent?.reason || 'qq_send_failed';
@@ -1429,7 +1435,7 @@ export function createAutonomousLoop({
         topic: outbound.topic || path.basename(artifact.artifactPath), relatedProjectId: artifact.projectId,
         content: outbound.text,
         sourceEvent: corrId, reasonToShare: pushSkipReason || '作品待交付', relevance: 1 });
-      if (qqPushed || biliDmPushed) outboxDrafts.markMentioned(d.id);
+      if (qqPushed) outboxDrafts.recordUploadFailure(d.id, uploadReceipt);
       if (submissionTask && !shareAllowed && d.deliveryState !== 'artifact_delivered')
         taskLedger.markDelivery(submissionTask.id, 'pending');
     } else if (!withdrawn && deferred && (!planning || outbound) && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {

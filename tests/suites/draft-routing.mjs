@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
 import { createXiaoJingApp } from '../../src/server.mjs';
+import { createAutonomousLoop } from '../../src/autonomous.mjs';
 import { createLifeGoals } from '../../src/life-goals.mjs';
 import { createOutboxDrafts } from '../../src/outbox-drafts.mjs';
 
@@ -42,6 +43,69 @@ async function isolated(run) {
 }
 
 export async function registerDraftRoutingTests(test) {
+  await test('文字已发、文件上传失败也计入限额与冷却，跨日恢复仅补附件', async () => {
+    const dataDir = makeTempDir();
+    const configStore = testConfig(dataDir, { qq: { enabled: false, ownerQQ: author, bubbleMode: 'single' },
+      explore: { enabled: false }, autonomous: { enabled: false, pushToOwnerQQ: true, maxDailyQqPush: 1,
+        minPushIntervalMinutes: 120, quietHoursStart: 0, quietHoursEnd: 0, autoBiliOnWake: false, autoReflectDaily: false } });
+    const calls = [];
+    let uploading = false;
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async url => {
+      const method = String(url).split('/').at(-1);
+      if (!['send_private_msg', 'upload_private_file'].includes(method)) throw Error('offline');
+      calls.push(method);
+      return Response.json(method === 'send_private_msg' || uploading
+        ? { status: 'ok', retcode: 0, data: { message_id: 1 } } : { status: 'failed', retcode: 100 });
+    } });
+    const base = Date.UTC(2026, 11, 15, 2), day = 86400000;
+    let now = base;
+    const clock = () => new Date(now);
+    const loop = createAutonomousLoop({ configStore, clock, agentToolbox: app.agentToolbox, qqService: app.qqService,
+      taskLedger: app.taskLedger, traceHub: app.traceHub, personaEngine: app.personaEngine, memoryEngine: app.memoryEngine,
+      llmEngine: { chat: async () => ({ ok: true, text: '[[REST]]' }) } });
+    const box = createOutboxDrafts({ dataDir, clock, isQuietHours: false, getConfig: () => configStore.load() });
+    const wake = () => loop.runWakeOnce({ fromTimer: true, withLlm: true });
+    try {
+      app.xiaojingDesk.writeFile('note.md', '正文');
+      box.saveDraft({ topic: '小船', content: '这是说明。', artifactPath: 'note.md' });
+      const partial = await wake();
+      assert.deepEqual(calls, ['send_private_msg', 'upload_private_file']);
+      assert.equal(partial.qqPushed, true);
+      assert.equal(partial.shareSucceeded, false);
+      assert.equal(box.listDrafts()[0].deliveryState, 'mentioned');
+      now += 3 * 3600000;
+      await wake();
+      assert.equal(calls.length, 2, '当天已达上限');
+      now = base + day;
+      uploading = true;
+      assert.equal((await wake()).shareSucceeded, true);
+      assert.deepEqual(calls, ['send_private_msg', 'upload_private_file', 'upload_private_file']);
+      assert.equal(box.listDrafts()[0].deliveryState, 'artifact_delivered');
+    } finally { loop.stop(); await app.close(); }
+  });
+
+  await test('一份稿件的补发故障会单独退避，其余草稿和学习仍能继续', async () =>
+    isolated(async ({ app, a, b, wake, configure, box }) => {
+      await wake(a.id, write('a.md', '纸船'), send('甲', 'a.md'));
+      await wake(b.id, write('b.md', '纸鸢'), send('乙', 'b.md'));
+      configure(false);
+      const attempts = [];
+      app.qqService.sendOwnerMessage = async text => {
+        attempts.push(text);
+        return { ok: text === '甲' };
+      };
+      assert.equal((await wake(a.id)).qqPushed, false);
+      await wake(a.id);
+      await wake(a.id, write('study.md', '继续学习'));
+      assert.deepEqual(attempts, ['乙', '甲']);
+      assert.equal(app.xiaojingDesk.readFile('study.md'), '继续学习');
+      const [failed] = box.listDrafts().filter(d => d.status === 'pending');
+      assert.ok(Date.parse(failed.nextRetryAt) > Date.now());
+      const pick = t => box.pickReadyForProactive(t, { owner: author, verifyArtifact: app.taskLedger.verify });
+      assert.equal(pick(Date.parse(failed.nextRetryAt) - 1), null);
+      assert.equal(pick(Date.parse(failed.nextRetryAt))?.id, failed.id);
+    }));
+
   await test('静默期间重写同一附件的说明，只补发最后提交的一版', async () =>
     isolated(async ({ a, app, box, wake, configure, sent }) => {
       const submit = text => tool('send_owner_message', { text, imagePath: 'same.png' });

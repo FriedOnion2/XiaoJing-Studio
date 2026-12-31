@@ -149,10 +149,29 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
     const d = rows.find(d => d.id === id && d.artifactPath && d.deliveryState !== 'expired');
     if (!d || !channel || d.deliveredChannels.includes(channel)) return false;
     d.deliveredChannels.push(channel);
+    delete d.nextRetryAt;
+    delete d.retryCount;
     d.deliveryState = 'artifact_delivered';
     d.status = 'sent';
     write(rows);
     onArtifactDelivered?.(d);
+    return true;
+  }
+  function recordUploadFailure(id, receipt, { retry = false } = {}) {
+    const rows = pruneExpired();
+    const d = rows.find(row => row.id === id && row.artifactPath && ['pending', 'mentioned'].includes(row.deliveryState));
+    if (!d) return false;
+    if (receipt?.deliveredText?.trim()) {
+      d.status = d.deliveryState = 'mentioned';
+      if (receipt.captionComplete === true) d.qqCaptionDelivered = true;
+    }
+    if (retry) {
+      // A broken upload must not take every subsequent wake. This cooldown
+      // belongs to this request only, and never extends the draft's lifetime.
+      d.retryCount = Math.min(4, (d.retryCount || 0) + 1);
+      d.nextRetryAt = new Date(+clock() + Math.min(6, 2 ** (d.retryCount - 1)) * hour).toISOString();
+    }
+    write(rows);
     return true;
   }
   function acknowledgeImage(file, root, channel, { bytes, owner, draftId } = {}) {
@@ -193,7 +212,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
     const candidates = rows.filter(visible).sort((a, b) => b.relevance - a.relevance);
     for (const d of candidates) {
       if (!d.artifactPath || !['pending', 'mentioned'].includes(d.deliveryState) ||
-          d.relevance < 0.5 || Date.parse(d.createdAt) > nowMs) continue;
+          d.relevance < 0.5 || Date.parse(d.createdAt) > nowMs || Date.parse(d.nextRetryAt) > nowMs) continue;
       try {
         const best = !d.fixedArtifact && d.projectId && creativeReview?.getBestArtifact?.(d.projectId);
         if (best && key(best.artifactPath) !== key(d.artifactPath)) {
@@ -238,7 +257,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
       if (used.length === 1) mark(used[0].id, 'mentioned', used[0]);
     } };
   }
-  return { saveDraft, markArtifactDelivered, acknowledgeImage, acknowledgeText, recordOwnerFeedback,
+  return { saveDraft, markArtifactDelivered, recordUploadFailure, acknowledgeImage, acknowledgeText, recordOwnerFeedback,
     isQuiet: () => typeof isQuietHours === 'function' ? isQuietHours(+clock()) : isQuietHours,
     pruneExpired, matchForConversation, pickReadyForProactive, conversationHint,
     markMentioned: id => mark(id, 'mentioned'), markSent: id => mark(id, 'sent'),

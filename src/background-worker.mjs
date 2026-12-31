@@ -91,13 +91,13 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
     let reportedPreview = false;
     let finalAttempted = false;
     let previewFailed = false;
-    let finalMentioned = false;
+    let finalReceipt;
     async function deliver(text, file) {
       signal.throwIfAborted();
       const owner = configStore?.load?.()?.qq?.ownerQQ;
       if (owner && String(owner) !== String(userId)) throw Error('主人账号已变更');
       const receipt = await qqService.sendOwnerMessage(text, { ...attachmentOptions(file), signal, expectedOwner: userId });
-      if (finalAttempted && receipt?.deliveredText) finalMentioned = true;
+      if (finalAttempted && receipt?.deliveredText) finalReceipt = receipt;
       if (receipt?.ok === false || receipt?.interrupted || (file && !receipt?.ok)) throw Error(receipt.reason || 'QQ 发送中断');
       if (!receipt?.historyRecorded) memoryLifecycle?.appendConversationTurn('qq:' + convKey,
         { assistantContent: text, keepRecent: 12, ownerChannel: 'qq_private' });
@@ -171,7 +171,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
           const draft = outboxDrafts.saveDraft({ ...artifact, topic: userText.trim().slice(0, 80) || '完成的作品',
             relatedProjectId: artifact.projectId, taskId: t.id, expectedOwner: userId,
             content, relevance: 1, sourceEvent: t.id, reasonToShare: t.deliveryError || '安静时段暂存' });
-          if (finalMentioned) outboxDrafts.markMentioned(draft.id);
+          if (finalReceipt) outboxDrafts.recordUploadFailure(draft.id, finalReceipt);
         }
         if (jobs.get(t.id) === t) taskLedger?.markDelivery(t.id, t.deliveryStatus, t.deliveryError);
       } catch (error) {

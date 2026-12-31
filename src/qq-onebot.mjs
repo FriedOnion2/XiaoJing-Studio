@@ -1356,7 +1356,8 @@ export function createQqOneBotService({
   }
 
   async function sendOwnerMessage(text, { imagePath, artifactPath, expectedDigest, signal, expectedOwner, correlationId = '',
-    autonomousShare = false, shareTopic, stillRequested, preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
+    autonomousShare = false, shareTopic, stillRequested, attachmentOnly = false,
+    preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
     const cfg = configStore.load();
     const target = String(cfg.qq?.ownerQQ || '').trim();
     if (expectedOwner != null && String(expectedOwner) !== target) return { ok: false, reason: 'owner_changed' };
@@ -1424,12 +1425,22 @@ export function createQqOneBotService({
     };
     return enqueue(convKey, async () => {
       const sent = [];
+      let captionComplete = false;
       try {
         const voiceAllowed = () => preferVoice && chooseExpressionMedium({
           mood: mood || personaAutonomy?.load?.()?.mood, text: clean, channel: 'qq_owner_private',
           isProactive: true, hour: shanghaiHour(new Date(now?.() ?? Date.now())), dailyProactiveVoiceCount, config: cfg,
         }) === 'voice';
         if (interrupted()) return { ok: false, interrupted: true, deliveredText: '', reason: 'interrupted' };
+        if (attachmentOnly) {
+          if (attachment) {
+            if (expectedDigest && attachmentDigest(desk.resolveArtifactPath(artifactPath)) !== expectedDigest)
+              return { ok: false, reason: 'attachment_changed' };
+            await callOneBotHttp('upload_private_file', attachment);
+          } else if (image) await callOneBotHttp('send_private_msg', { user_id: Number(target), message: [image] });
+          else return { ok: false, reason: 'attachment_missing' };
+          return { ok: true, deliveredText: '', medium: 'artifact', segments: 1, chars: 0 };
+        }
         const audio = voiceAllowed() && await proactiveAudio(clean, cfg);
         if (interrupted()) return { ok: false, interrupted: true, deliveredText: '', reason: 'interrupted' };
         if (audio && voiceAllowed()) {
@@ -1438,8 +1449,9 @@ export function createQqOneBotService({
             message: [{ type: 'record', data: { file: 'base64://' + audio.toString('base64') } }],
           });
           sent.push(clean);
+          captionComplete = true;
           if (image) {
-            if (interrupted()) return { ok: true, interrupted: true, deliveredText: clean, medium: 'voice' };
+            if (interrupted()) return { ok: true, interrupted: true, deliveredText: clean, captionComplete, medium: 'voice' };
             await callOneBotHttp('send_private_msg', { user_id: Number(target), message: [image] });
           }
           return { ok: true, deliveredText: clean, historyRecorded: Boolean(memoryLifecycle), medium: 'voice', segments: image ? 2 : 1, chars: clean.length };
@@ -1457,15 +1469,16 @@ export function createQqOneBotService({
           sent.push(message);
         }
         if (attachment && sent.length === segments.length) {
+          captionComplete = true;
           if (interrupted())
-            return { ok: false, interrupted: true, deliveredText: sent.join('\n') };
+            return { ok: false, interrupted: true, deliveredText: sent.join('\n'), captionComplete };
           if (expectedDigest && attachmentDigest(desk.resolveArtifactPath(artifactPath)) !== expectedDigest)
-            return { ok: false, interrupted: true, deliveredText: sent.join('\n'), reason: 'attachment_changed' };
+            return { ok: false, interrupted: true, deliveredText: sent.join('\n'), captionComplete, reason: 'attachment_changed' };
           await callOneBotHttp('upload_private_file', attachment);
         }
       } catch (error) {
-        if (!sent.length || (!attachment && !image)) throw error;
-        return { ok: false, interrupted: true, deliveredText: sent.join('\n'),
+        if (!sent.length || (!autonomousShare && !attachment && !image)) throw error;
+        return { ok: false, interrupted: true, deliveredText: sent.join('\n'), captionComplete,
           historyRecorded: Boolean(memoryLifecycle), reason: error.message };
       } finally {
         if (sent.length) {
