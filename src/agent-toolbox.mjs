@@ -296,6 +296,10 @@ export function createAgentToolbox({
   register('goal_manage', 'action:list(offset?用最后一项的nextOffset翻页)|inspect(指定id，offset?用next翻页查看文件)|create|update|checkpoint|complete|abandon,id?,title?,description?,kind:one_shot|recurring|ongoing,status?,priority:1-5,schedule?:{nextRunAt,intervalMinutes,weekday:0-6,hour},checkpoint?:{stepSummary,obstacle?,tried?,nextAction,artifacts},progressNote?', (a, ctx) => {
     const store = ctx.lifeGoals || lifeGoals;
     const { action, id, intentId, ...fields } = a;
+    // An unscheduled goal chosen during free time needs a ledger before the
+    // first write, even if it finishes without ever saving a checkpoint.
+    const asProject = ctx.autonomous && ctx.currentGoal?.status !== 'active' && !fields.schedule &&
+      (action === 'create' ? !fields.status || fields.status === 'active' : fields.status === 'active');
     switch (action) {
       case 'list': {
         const goals = store.listGoals().sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active')
@@ -336,8 +340,8 @@ export function createAgentToolbox({
         return { id: goal.id, status: goal.status, title: goal.title.slice(0, 90), artifacts,
           total: paths.length, next: next < paths.length ? next : null };
       }
-      case 'create': return store.createGoal(fields);
-      case 'update': return store.updateGoal(id, fields);
+      case 'create': return store.createGoal(fields, { asProject });
+      case 'update': return store.updateGoal(id, fields, { asProject });
       case 'checkpoint': return store.saveCheckpoint(id, a.checkpoint || a);
       case 'complete': return store.updateGoal(id, { status: 'completed', checkpoint: null });
       case 'abandon': return store.updateGoal(id, { status: 'abandoned' });
@@ -681,15 +685,15 @@ export function createAgentToolbox({
               (['create', 'update'].includes(args.action) && args.checkpoint))) row.savedCheckpoint = true;
           // Once the prior goal is released, creating or explicitly resuming a
           // goal is enough to select it. A side note cannot steal an active goal.
-          const selectsGoal = row.savedCheckpoint || (releasedAt &&
+          const selectsGoal = row.savedCheckpoint || (!args.schedule &&
             (args.action === 'create' || (args.action === 'update' && args.status === 'active')));
           if (row.ok && ctx.autonomous && name === 'goal_manage' && !readOnlyActions.has(args.action) && result?.id &&
               (result.id === currentGoal?.id || (currentGoal?.status !== 'active' && selectsGoal && result.status === 'active'))) {
-            if (currentGoal && currentGoal.status !== 'active' && result.status === 'active') {
+            if (currentGoal?.status !== 'active' && result.status === 'active') {
               ctx.creativeProjectId = taskLedger?.getTask(result.id)?.creativeProjectId || result.id;
               ctx.reading.restore(result.checkpoint?.reading);
             }
-            currentGoal = result;
+            ctx.currentGoal = currentGoal = result;
             ctx.creativeTitle = result.status === 'active' ? result.title : '';
             ctx.projectContext = [result.description, result.checkpoint?.nextAction].filter(Boolean).join(' ');
           }

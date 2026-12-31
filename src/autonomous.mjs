@@ -998,6 +998,7 @@ export function createAutonomousLoop({
     }
     const written = new Set();
     let focus = chosen, countedSteps = false, detached = false;
+    const segment = [];
     let llmRes;
     if (planning) {
       if (chosen) {
@@ -1007,7 +1008,6 @@ export function createAutonomousLoop({
       const previous = chosen;
       let project = chosen && taskLedger?.getTask(chosen.id);
       const creativeProjectId = project?.creativeProjectId || chosen?.id;
-      const segment = [];
       function startProject() {
         activeProject = wake.project = project.id;
         taskLedger.updateTask(project.id, { status: 'running', stage: '自主创作',
@@ -1145,7 +1145,7 @@ export function createAutonomousLoop({
     // Keep the same focus as runToolLoop. A later note on another goal must
     // not redirect this round's reading positions, work or progress summary.
     let target = focus || saves.find(r => r.result?.status === 'active')?.result;
-    if (llmRes.projectStart && detached && rows.some(r => r.ok && (r.page || outputFiles(r).length))) target = null;
+    if (detached && segment.some(r => r.ok && (r.page || outputFiles(r).length))) target = null;
     const saved = saves.some(r => r.result?.id === target?.id);
     let checkpointSaved = saved;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);

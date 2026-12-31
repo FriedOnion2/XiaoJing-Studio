@@ -75,7 +75,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
   function linkProject(goal, round) {
     if (!taskLedger) return;
     const task = taskLedger.getTask(goal.id);
-    if (!task && !isProject(goal)) return;
+    if (!task && !isProject(goal) && !round?.asProject) return;
     const status = { paused: 'checkpointed', completed: 'completed', abandoned: 'cancelled' }[goal.status]
       || (task?.status === 'running' ? 'running' : goal.checkpoint || task?.projectPaused ? 'checkpointed' : 'queued');
     const stage = { paused: '手动暂停', completed: '已完成', abandoned: '已取消' }[goal.status]

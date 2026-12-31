@@ -25,7 +25,8 @@ async function isolated(run, maxSteps = 12) {
     requests.length = 0;
     app.llmEngine.chat = async req => {
       requests.push(req.messages.map(m => m.content).join('\n'));
-      return { ok: true, text: replies.shift() || '[[PENDING]]' };
+      const value = replies.shift();
+      return { ok: true, text: typeof value === 'function' ? value() : value || '[[PENDING]]' };
     };
     return app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
   };
@@ -34,6 +35,45 @@ async function isolated(run, maxSteps = 12) {
 }
 
 export async function registerHandoffTests(test) {
+  await test('没有预先写断点的新目标，当前完成、主动结项和留待下次都能查到成果和草稿', async () => {
+    for (const change of [false, true]) for (const state of ['pending', 'done', 'explicit']) {
+      await isolated(async ({ goals, app, wake }) => {
+        const a = change && goals.createGoal({ title: '第一份', checkpoint: { nextAction: '改天再看' } });
+        const calls = [
+          ...(a ? [tool('goal_manage', { action: 'update', id: a.id, status: 'paused' })] : []),
+          tool('goal_manage', { action: 'create', title: '乙稿' }),
+          tool('desk_write', { path: 'b.md', content: '暂留一稿' }),
+          tool('send_owner_message', { text: '第一小节', artifactPath: 'b.md' }),
+        ];
+        if (state === 'explicit') calls.push(() => tool('goal_manage', { action: 'complete', id: goals.listGoals().at(-1).id }));
+        calls.push(state === 'pending' ? '[[PENDING]]' : '写好了');
+        const result = await wake(calls, a?.id);
+        const list = goals.listGoals(), last = list.at(-1);
+        assert.equal(list.length, change ? 2 : 1, state);
+        assert.equal(result.chosenGoal, '乙稿', change + ' ' + state);
+        assert.equal(result.taskCompleted, state !== 'pending');
+        assert.equal(last.status, state === 'pending' ? 'active' : 'completed');
+        const task = app.taskLedger.getTask(last.id);
+        assert.ok(task, state);
+        assert.equal(task.stepsDone, state === 'explicit' ? 4 : 3, state);
+        assert.deepEqual(task.artifacts, ['b.md']);
+        assert.equal(task.deliveryStatus, 'pending');
+        const [draft] = app.outboxDrafts.listDrafts();
+        assert.equal(draft.topic, last.title);
+        assert.equal(draft.taskId, last.id);
+        assert.equal(draft.projectId, last.id);
+      });
+    }
+  });
+
+  await test('只登记一项未来日程，不会被当作这一轮已完成的工作', async () =>
+    isolated(async ({ goals, wake }) => {
+      const future = new Date(Date.now() + 2 * 3600000).toISOString();
+      await wake([tool('goal_manage', { action: 'create', title: '傍晚看云', schedule: { nextRunAt: future } }), '记住了']);
+      assert.equal(goals.listGoals()[0].status, 'active');
+      assert.equal(goals.listGoals()[0].schedule.nextRunAt, future);
+    }));
+
   await test('切换项目前已交出的分享，附件、文字、送达和失败都属于提交时的目标', async () => {
     for (const mode of ['draft', 'text', 'sent', 'failed']) await isolated(async ({ goals, app, configStore, wake }) => {
       const a = goals.createGoal({ title: '旧稿', checkpoint: { nextAction: '核对' } });
