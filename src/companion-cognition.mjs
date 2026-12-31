@@ -80,7 +80,10 @@ export function reconsiderMemoryItems(items = [], context = {}) {
       return decide('background', '尊重当下意愿，保留改变主意的空间。');
     if (it.topic?.length >= 2 && /上次|记得|回忆|之前/.test(queryText) &&
         context.focusedTopics?.length && !context.focusedTopics.includes(it.topic)) return decide('defer');
-    const negative = NEGATIVE_MEM_RE.test(body) || topicGroups.some(re => re.test(body)) || it.negative || it.valence === 'negative';
+    // A method that failed is relevant to the same task. Keep the full text for
+    // forbidden-topic checks above and retain the ordinary gate for personal distress.
+    const affectText = context.proceduralRecall ? body.replace(/失败|报错|故障/g, '') : body;
+    const negative = NEGATIVE_MEM_RE.test(affectText) || topicGroups.some(re => re.test(affectText)) || it.negative || it.valence === 'negative';
     const requested = sharedTopic(queryText, body) || [it.title, it.topic, it.body, it.text].some(t => t?.length >= 2 && queryText.includes(t));
     if (affect.disturbLevel === 'quiet' || context.disturbLevel === 'quiet') return decide('defer');
     if (!requested && negative && (light || affect.disturbLevel === 'low')) return decide('defer');
