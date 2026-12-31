@@ -736,10 +736,10 @@
           </div>
 
           <div class="card">
-            <h3>✨ 「吃点好的」兴趣图谱与自主探索闭环</h3>
-            <p class="muted">挑 1 题 → 搜 3 条并过滤低质营销号 → 精读 1 篇落盘 → 生成 ≤200 字带出处卡片写入共享记忆。</p>
+            <h3>公开资料候选</h3>
+            <p class="muted">加入候选的关键词可能用于公开检索。复盘建议只在本地保留，点击单次查询才会搜索。浏览不改变小鲸的喜好或搁置决定。</p>
             <div class="row wrap gap-8 mt-8">
-              <input id="interestTopicInput" class="flex-1" type="text" placeholder="给小鲸加一个好奇主题…" />
+              <input id="interestTopicInput" class="flex-1" type="text" placeholder="输入适合公开搜索的关键词…" />
               <select id="interestSourceSelect">
                 <option value="auto">自动</option>
                 <option value="wikipedia">Wikipedia</option>
@@ -753,10 +753,10 @@
             </div>
             <div id="interestTopicList" class="mem-list mt-8"></div>
             <div class="row wrap gap-8 mt-8">
-              <button class="btn btn-primary btn-sm" id="btnRunCuriosityFree">跑一轮探索闭环（免费提炼）</button>
-              <button class="btn btn-ghost btn-sm" id="btnRunCuriosityLlm">跑一轮探索闭环（模型精炼）</button>
+              <button class="btn btn-primary btn-sm" id="btnRunCuriosityFree">查一项并在本地提炼</button>
+              <button class="btn btn-ghost btn-sm" id="btnRunCuriosityLlm">查一项并用模型提炼</button>
             </div>
-            <pre class="code-box mt-8" id="curiosityOutput">等待运行探索闭环…</pre>
+            <pre class="code-box mt-8" id="curiosityOutput">查询结果和出处将显示在这里。</pre>
           </div>
         </div>
 

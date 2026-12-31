@@ -1,4 +1,5 @@
 import { registerSelectionTests } from './suites/selection.mjs';
+import { registerInterestTests } from './suites/interests.mjs';
 import { registerAgencyTests } from './suites/agency.mjs';
 import { registerGrowthTests } from './suites/growth.mjs';
 import { registerContinuityTests } from './suites/continuity.mjs';
@@ -75,6 +76,7 @@ try {
   await registerGrowthTests(test);
   await registerAgencyTests(test);
   await registerSelectionTests(test);
+  await registerInterestTests(test);
   await registerContinuityTests(test);
 } finally {
   cleanupTempDirs();

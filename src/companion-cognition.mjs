@@ -36,7 +36,7 @@ export const sharedTopic = (a, b) => topicGroups.some(re => re.test(a) && re.tes
   || (a.match(NEGATIVE_MEM_RE) || []).some(word => b.includes(word));
 const asList = value => Array.isArray(value) ? value : value ? [value] : [];
 const itemBody = it => [it.title, it.body, it.text, it.quote, it.topic, it.payload?.text, it.line, ...asList(it.tags)].filter(Boolean).join(' ');
-function banned(body, context) {
+export function isTopicForbidden(body, context = {}) {
   return [...asList(context.forbiddenTopics), ...asList(context.doNotMention)].some(topic =>
     topic === true || (typeof topic === 'string' && topic.trim() && (body.includes(topic.trim()) || sharedTopic(topic, body))));
 }
@@ -61,7 +61,7 @@ export function reconsiderMemoryItems(items = [], context = {}) {
   return items.map(it => {
     const body = itemBody(it);
     const decide = (decision, text = '') => ({ id: it.id, decision, text });
-    if (it.doNotMention || it.payload?.doNotMention || banned(body, context)
+    if (it.doNotMention || it.payload?.doNotMention || isTopicForbidden(body, context)
         || asList(context.doNotMention).includes(it.id) || outsideScope(it, context)
         || it.forgotten || it.payload?.tombstone || ['forgotten','deleted','superseded'].includes(it.status)
         || it.trusted === false || ['low','untrusted'].includes(it.trustLevel)) return decide('reject');
@@ -120,7 +120,7 @@ export function gateChatMemory(recalled, blocks, context) {
   const guidance = affect.disturbLevel === 'quiet' ? '老爹想静静，简短回应后留空间，不追问。'
     : affect.disturbLevel === 'low' ? '可能在苦笑或隐忍，温和接住情绪，不庆祝、不追问。' : '';
   const text = [...new Set([guidance, ...Object.values(gated), ...decisions.map(d => d.text)].filter(Boolean))].join('\n\n');
-  return { text, guidance, gated, usedIds, decisions, context: ctx, filterHistory: messages => messages.filter(m => !banned(String(m.content), ctx)) };
+  return { text, guidance, gated, usedIds, decisions, context: ctx, filterHistory: messages => messages.filter(m => !isTopicForbidden(String(m.content), ctx)) };
 }
 
 /** 兼容旧版纯文本召回及待办过滤。 */

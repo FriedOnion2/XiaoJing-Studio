@@ -1125,19 +1125,19 @@
     if (!box) return;
     const topics = graph?.topics || [];
     if (!topics.length) {
-      box.innerHTML = '<div class="muted">兴趣队列为空，给小鲸加一个主题吧。</div>';
+      box.innerHTML = '<div class="muted">暂时没有候选主题。可以留空。</div>';
       return;
     }
     box.innerHTML = topics.slice(0, 8).map((t) => `
       <div class="mem-item">
         <div class="row between wrap gap-8">
           <div class="row gap-8">
-            <span class="pill ${t.status === 'done' ? 'pill-ok' : 'pill-warn'}">${t.status === 'done' ? '已探索' : '待探索'}</span>
+            <span class="pill ${t.status === 'done' ? 'pill-ok' : 'pill-warn'}">${t.localOnly ? '复盘建议 · 只在本地' : t.status === 'done' ? '已浏览' : '候选'}</span>
             <code>${esc(t.sourceHint || 'auto')}</code>
             <strong>${esc(t.topic)}</strong>
           </div>
           <div class="row gap-8">
-            <button class="btn btn-ghost btn-sm" data-int-run="${esc(t.topic)}" data-int-src="${esc(t.sourceHint || 'auto')}">立即探索</button>
+            <button class="btn btn-ghost btn-sm" data-int-run="${esc(t.topic)}" data-int-src="${esc(t.sourceHint || 'auto')}">单次查询</button>
             <button class="btn btn-danger-ghost btn-sm" data-int-del="${esc(t.id)}">删</button>
           </div>
         </div>
@@ -1807,11 +1807,20 @@
       } catch (err) { showToast(err.message, true); }
     });
     const runCuriosity = async ({ topic = '', sourceHint = '', useLlm = false } = {}) => {
-      $('curiosityOutput').textContent = '正在执行「搜 3 条过滤 → 精读落盘 → 生成卡片 → 记入共享记忆」闭环…';
-      const res = await api('/api/interest/run', { method: 'POST', body: { topic, sourceHint, useLlm, saveToMemory: true } });
-      renderInterestGraph(res.graph);
-      $('curiosityOutput').textContent = `✅ 主题：${res.topic}\n通道：${res.channel} · 可信度：${res.confidence} · 落盘省 Token：${res.digest?.savedPct || 0}%\n\n【知识卡片】\n${res.cardText}\n\n来源：${res.digest?.url || '--'}\n原文缓存：${res.digest?.cacheFile || '--'}\n共享记忆 ID：${res.memorySaved?.id || '--'}`;
-      showToast('自主探索闭环完成并已写入共享记忆');
+      $('curiosityOutput').textContent = '正在查找和核对资料…';
+      try {
+        const res = await api('/api/interest/run', { method: 'POST', body: { topic, sourceHint, useLlm, saveToMemory: true } });
+        renderInterestGraph(res.graph);
+        if (res.skipped) {
+          const reasons = { no_choice: '这次没有选题。', disabled: '已关闭探索。', no_candidates: '暂时没有可选主题。', topic_unavailable: '本次查询已停止，主题可能已搁置或移除。' };
+          $('curiosityOutput').textContent = reasons[res.reason] || '这次没有探索。';
+          return;
+        }
+        $('curiosityOutput').textContent = `主题 ${res.topic}\n渠道 ${res.channel} · 来源参考分 ${res.confidence}\n\n${res.cardText}\n\n来源 ${res.picked?.url || '--'}\n原文缓存 ${res.digest?.cacheFile || '--'}\n记忆编号 ${res.memorySaved?.id || '未写入'}`;
+        showToast(res.memorySaved?.id ? '已保存知识卡和浏览记忆' : '已保存知识卡');
+      } catch (error) {
+        $('curiosityOutput').textContent = '未能完成查询。' + error.message;
+      }
     };
     on('btnAddInterest', 'click', async () => {
       const topic = $('interestTopicInput').value.trim();
@@ -1819,7 +1828,7 @@
       const res = await api('/api/interest/topic', { method: 'POST', body: { topic, sourceHint: $('interestSourceSelect').value } });
       $('interestTopicInput').value = '';
       renderInterestGraph(res.graph);
-      showToast('已加入小鲸兴趣探索队列');
+      showToast('已加入公开搜索候选');
     });
     on('btnRunCuriosityFree', 'click', () => runCuriosity({ useLlm: false }));
     on('btnRunCuriosityLlm', 'click', () => runCuriosity({ useLlm: true }));

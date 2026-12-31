@@ -212,7 +212,7 @@ export function createSelfEvolutionEngine({
         '  "supersededFacts": [0~2个对象，更新事实、工具、偏好或记录短期状态时，保留原话中的时间和情境限定，不将暂时状态改写为长期变化：{ "oldQuery": "旧事实检索词", "title": "新事实标题", "newFact": "最新准确事实" }],',
         '  "resolvedLoops": ["已完成的未完待续关键词或id（0~3个）"],',
         '  "newLoops": ["需要继续记着跟进的新事项（0~2个）"],',
-        '  "interestAddTopics": ["值得关注的新兴趣主题（0~2个）"],',
+        '  "interestAddTopics": ["仅供本地参考的公开选题（可空，勿含对话原文、隐私或个人偏好）"],',
         '  "interestAddDenylist": ["应屏蔽的低质域名（0~2个）"],',
         '  "personaProposal": null 或 { "title": "提案名", "reason": "为何微调", "originalSnippet": "IDENTITY.md中精确原句", "proposedSnippet": "修改后句子" },',
         '  "skillIdeas": [0~2个对象，{ "name": "技能名", "description": "简述", "triggerKeywords": ["词1","词2"], "instructions": "具体执行规范(30~400字)", "searchTemplate": "可选检索词模板" }]',
@@ -224,7 +224,7 @@ export function createSelfEvolutionEngine({
         `当前未完待续(${openLoops.length}条)：${openLoops.map((l) => `${l.id}:${l.text}`).join('；') || '无'}`,
         `近期告警与报错(${diag.errorLines.length}条)：\n${diag.errorLines.join('\n') || '无'}`,
         `近期对话与主动浏览摘要(${diag.recentChats.length}条)：\n${diag.recentChats.join('\n') || '无'}`,
-        `当前兴趣主题：${(graph.topics || []).map((t) => t.topic).slice(0, 10).join('、') || '无'}`,
+        `浏览候选不代表喜好。${interestLoop?.getInterestSummaryText?.() || ''}`,
         `已有自建技能：${existingSkills.map((s) => `${s.name}(${s.status})`).slice(0, 16).join('、') || '暂无'}`,
       ].filter(Boolean).join('\n\n');
 
@@ -342,10 +342,10 @@ export function createSelfEvolutionEngine({
       const existingTopics = new Set((graph.topics || []).map((x) => String(x?.topic || '').trim()));
       for (const t of (parsed.interestAddTopics || []).slice(0, 2)) {
         const clean = String(t || '').trim();
-        if (!clean || existingTopics.has(clean)) continue;
+        if (!clean || existingTopics.has(clean) || interestLoop.canExploreAutomatically?.(clean) === false) continue;
         existingTopics.add(clean);
         if (typeof interestLoop.addTopic === 'function') {
-          interestLoop.addTopic({ topic: clean, sourceHint: 'auto', priority: 75 });
+          interestLoop.addTopic({ topic: clean, sourceHint: 'auto', priority: 75, localOnly: true });
           interestUpdated = true;
         }
       }

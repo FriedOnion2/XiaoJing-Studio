@@ -547,7 +547,21 @@ export function createAgentToolbox({
             throw Error('参数必须是对象');
           }
           if (name==='reach_public' && args.channel==='bilibili' && ctx.autonomous && ctx.cfg.autonomous?.autoBiliOnWake===false) throw Error('自主B站浏览已关闭');
-          const result = await tool.execute(args, ctx);
+          const publicSearch = ctx.autonomous && interestLoop?.automaticTopics &&
+            ['web_search', 'bili_explore', 'reach_public'].includes(name);
+          const query = name === 'bili_explore' ? args.keyword || args.category : args.query;
+          if (publicSearch && query && !interestLoop.automaticTopics()(query))
+            throw Error('这个主题暂不用于自主检索。可以换方向或休息，想重新关注曾搁置的话题可用 interest_note 的 revisit。');
+          let result = await tool.execute(args, ctx);
+          if (publicSearch && result) {
+            const allowed = interestLoop.automaticTopics();
+            if (query && !allowed(query)) throw Error('该主题已暂缓，停止本次检索。');
+            const key = name === 'web_search' ? 'results' : 'items';
+            if (Array.isArray(result[key])) {
+              const items = result[key].filter(item => allowed([item.title, item.snippet].filter(Boolean).join(' ')));
+              result = { ...result, [key]: items, ...('count' in result && { count: items.length }) };
+            }
+          }
           row = name === 'desk_read' ? { name, ok: true, ...result } : { name, ok: result?.ok !== false, result };
           if (row.ok && name === 'skill_run') {
             row.skillId = args.id || args.name;

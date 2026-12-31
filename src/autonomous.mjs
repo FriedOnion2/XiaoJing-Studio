@@ -229,8 +229,10 @@ export function createAutonomousLoop({
     return Math.min(6 * 3_600_000, Math.round(baseMinGapMs * factor));
   }
 
-  async function browseBiliCandidates(corrId) {
-    if (!biliExplorer) return [];
+  async function browseBiliCandidates(corrId, signal) {
+    const disabled = () => signal.aborted || configStore.load().explore?.enabled === false;
+    if (!biliExplorer || disabled()) return [];
+    const allowedNow = () => interestLoop?.automaticTopics?.() || (() => true);
     const seenSet = new Set(readBiliSeen().seenBvids);
     const pool = [];
     try {
@@ -240,28 +242,38 @@ export function createAutonomousLoop({
       }
     } catch {}
     try {
-      const topics = interestLoop?.loadGraph?.()?.topics || [];
+      if (disabled()) return [];
+      const allowed = allowedNow();
+      const topics = (interestLoop?.loadGraph?.()?.topics || []).filter(t => allowed(t.topic));
       const kw = topics[Math.floor(Math.random() * Math.max(1, Math.min(4, topics.length)))]?.topic || '';
       if (kw) {
-        const sr = await biliExplorer.searchVideos({ keyword: kw.slice(0, 24) });
+        const keyword = kw.slice(0, 24);
+        const sr = allowed(keyword) ? await biliExplorer.searchVideos({ keyword }) : {};
         for (const v of (sr.items || []).slice(0, 4)) {
-          if (v?.bvid && !seenSet.has(v.bvid) && !pool.some((x) => x.bvid === v.bvid)) pool.unshift(v);
+          if (v?.bvid && !seenSet.has(v.bvid) && !pool.some((x) => x.bvid === v.bvid)) pool.unshift({ ...v, interestKeyword: kw });
         }
       }
     } catch {}
 
     const cfg = configStore.load();
     const useVideoVision = cfg.vision?.enabled !== false && cfg.vision?.enableInBili !== false ? visionEngine : null;
+    if (disabled()) return [];
     const detailed = [];
-    for (const item of pool.slice(0, 1)) {
+    const allowed = allowedNow();
+    const candidate = pool.find(v => (!v.interestKeyword || allowed(v.interestKeyword)) && allowed(v.title));
+    if (candidate) {
+      const { interestKeyword, ...item } = candidate;
+      let video;
       try {
         const d = biliExplorer.fetchVideoRichContext
           ? await biliExplorer.fetchVideoRichContext(item.bvid, { visionEngine: useVideoVision, channel: 'autonomous', correlationId: corrId })
           : await biliExplorer.fetchVideoDetail(item.bvid);
-        if (d?.video) detailed.push(d.video);
-      } catch {
-        detailed.push(item);
-      }
+        video = d?.video;
+      } catch { video = item; }
+      if (disabled()) return [];
+      const stillAllowed = allowedNow();
+      if (video && stillAllowed(item.title) && stillAllowed(video.title) && (!interestKeyword || stillAllowed(interestKeyword)))
+        detailed.push(video);
     }
     if (detailed.length) {
       traceHub.record({
@@ -528,10 +540,10 @@ export function createAutonomousLoop({
     const autoBrowseAllowed = cfg.autonomous?.autoBrowseOnWake !== false && cfg.explore?.enabled !== false;
     const autoBiliAllowed = cfg.autonomous?.autoBiliOnWake !== false && cfg.explore?.enabled !== false;
     const isWebSpotlight = !quietNow && !planning && !legacyLightweight && withBili === null && withBrowse === null && useLlm && autoBrowseAllowed && autoBiliAllowed && seenSnap.lastShareKind === 'bili';
-    const shouldBrowse = withBrowse !== null
+    const shouldBrowse = cfg.explore?.enabled !== false && (withBrowse !== null
       ? Boolean(withBrowse)
-      : Boolean(!planning && (fromTimer || isWebSpotlight) && autoBrowseAllowed);
-    let shouldBili = (quietNow || planning || legacyLightweight)
+      : Boolean(!planning && (fromTimer || isWebSpotlight) && autoBrowseAllowed));
+    let shouldBili = (cfg.explore?.enabled === false || quietNow || planning || legacyLightweight)
       ? false
       : (withBili !== null
         ? Boolean(withBili)
@@ -544,20 +556,18 @@ export function createAutonomousLoop({
       } catch {}
     }
 
-    let browseResult = null;
+    let browseResult = null, declinedExploration = false;
     const extraBrowseResults = [];
     if (shouldBrowse && interestLoop?.runCuriosityCycle) {
       const useBrowseLlm = Boolean(useLlm && !quietNow);
       const topicsBudget = (fromTimer && !quietNow) ? Math.max(1, Math.min(4, Number(cfg.explore?.autoBrowseTopicsPerWake) || 2)) : 1;
-      const deepDiveQuestion = (autonomyDecision?.browseMode === 'question_deep_dive' && openQuestionLoops[0]?.text)
-        ? String(openQuestionLoops[0].text).replace(/^(?:复核|跟进|排查|核查|查询|老爹待办\/交代：|我承诺跟进：)\s*/, '').slice(0, 44)
-        : '';
+      // A private to-do may influence local focus. Never send the text itself to a search engine.
       for (let bi = 0; bi < topicsBudget; bi += 1) {
         if (stopped()) return;
         try {
-          const modeLabel = (bi === 0 && deepDiveQuestion) ? '带着疑问深挖' : '自由逛营养内容';
+          const modeLabel = '候选主题';
           const cycleRes = await interestLoop.runCuriosityCycle({
-            ...(bi === 0 && deepDiveQuestion ? { topic: deepDiveQuestion } : {}),
+            automatic: true, signal,
             useLlm: useBrowseLlm,
             saveToMemory: true,
           });
@@ -573,6 +583,7 @@ export function createAutonomousLoop({
               meta: { topic: cycleRes.topic, url: cycleRes.picked?.url || '', round: bi + 1, browseMode: modeLabel },
             });
           } else {
+            declinedExploration = ['no_choice', 'topic_unavailable', 'disabled'].includes(cycleRes?.reason);
             break;
           }
         } catch (err) {
@@ -591,7 +602,8 @@ export function createAutonomousLoop({
     }
 
     if (stopped()) return;
-    if (isWebSpotlight && !browseResult?.ok && autoBiliAllowed) {
+    if (declinedExploration && withBili === null) shouldBili = false;
+    else if (isWebSpotlight && !browseResult?.ok && autoBiliAllowed) {
       shouldBili = true;
     }
     if (browseResult?.ok) {
@@ -602,15 +614,9 @@ export function createAutonomousLoop({
         source: 'browse',
       });
     }
-    if (browseResult?.ok && memoryLifecycle?.listOpenLoops) {
-      const hitText = `${browseResult.topic || ''} ${browseResult.picked?.title || ''}`;
-      for (const lp of memoryLifecycle.listOpenLoops({ status: 'open' })) {
-        const key = String(lp.text || lp.topic || '').replace(/^老爹待办\/交代：|^我承诺跟进：/, '').trim().slice(0, 6);
-        if (key && hitText.includes(key)) memoryLifecycle.resolveOpenLoop(lp.id);
-      }
-    }
+    // A similar title is not evidence that a promise was fulfilled.
     if (stopped()) return;
-    let biliVideos = shouldBili ? await browseBiliCandidates(corrId) : [];
+    let biliVideos = shouldBili ? await browseBiliCandidates(corrId, signal) : [];
     if (stopped()) return;
 
     // 跨时间语义联想桥（Semantic Echo）：仅对高信任且距今 >= 3 天的老记忆做高阈值 (>=0.74) 只读比对，

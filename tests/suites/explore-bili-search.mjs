@@ -616,6 +616,8 @@ await test('proactive-search: 模型答不上来主动 [[SEARCH:]] 与盲区兜�
         traceHub: trace,
       });
 
+      // This exercise needs two wakes with up to two articles each, independent of starter data.
+      for (const topic of ['热液管虫', '海洋生物', '深海生态', '化能自养']) il.addTopic({ topic, sourceHint: 'web' });
       const qqSent = [];
       let biliCalls = 0;
       const loop = createAutonomousLoop({

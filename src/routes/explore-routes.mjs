@@ -56,7 +56,7 @@ export function createExploreRoutes({
     ['POST /api/interest/run', async (req, res) => {
       const body = await readJsonBody(req);
       const result = await interestLoop.runCuriosityCycle(body);
-      sendJson(res, 200, { ...result, graph: interestLoop.loadGraph() });
+      sendJson(res, 200, { ...result, ok: result.ok || Boolean(result.skipped), graph: interestLoop.loadGraph() });
     }],
     ['GET /api/bili/popular', async (_req, res, urlObj) => {
       const pn = Number(urlObj.searchParams.get('pn') || 1);
