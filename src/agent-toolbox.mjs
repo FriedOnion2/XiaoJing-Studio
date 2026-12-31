@@ -57,10 +57,18 @@ export function wantsAgentFollowup(userText, messages = []) {
 
 // Scan JSON objects so nested arrays and literal "]]" in source code survive.
 const incompleteCall = Symbol('incomplete');
+// Only the opening sentence is meant for the chat. A delimiter inside a JSON
+// string (including a nested array in source code) must never expose the rest.
+const openingText = text => String(text || '').split(/\[\[\s*TOOL\s*[:：]/i, 1)[0].trim();
 function parseCalls(text, limit) {
   const calls = [];
-  const marker = /\[\[TOOL:\s*/gi;
-  while (calls.length < limit && marker.exec(text)) {
+  const marker = /\[\[\s*TOOL\s*[:：]\s*/gi;
+  let match;
+  while (calls.length < limit && (match = marker.exec(text))) {
+    if (!/^\[\[TOOL:/i.test(match[0])) {
+      calls.push({ [incompleteCall]: false });
+      break;
+    }
     const start = marker.lastIndex;
     let quoted = false, depth = 0, parsed = false, closed = false;
     for (let i = start; i < text.length; i++) {
@@ -576,12 +584,13 @@ export function createAgentToolbox({
       if (!calls.length) return { ...reply, ...progress(false), text: deliveryText(reply.text) };
       if (!results.length && options.compactToolPrompt) system = fullSystem();
       if (results.length === 0 && typeof onProgressText === 'function') {
-        const preface = String(reply.text || '').replace(/\[\[\s*TOOL:[\s\S]*?\]\]/gi, '').trim();
+        const preface = openingText(reply.text);
         if (preface.length >= 2 && preface.length <= 160) {
           try { await onProgressText(preface); } catch {}
         }
       }
       const batch = [];
+      let omitArguments = false;
       // A checkpoint in this very batch can introduce a focus and an experience
       // before the next CLI call. Reserve space for both, including escaped
       // text, recent positions and per-call notices, before advancing any page.
@@ -676,6 +685,7 @@ export function createAgentToolbox({
           }
           if (row.ok && name === 'project_manage' && Array.isArray(result?.artifacts)) row.files = result.artifacts;
         } catch (err) {
+          omitArguments ||= rejected || err.code === 'EXPLORATION_STOPPED';
           row = { name: tool?.name || 'unavailable', ok: false, error: redactSensitiveText(err.message || err).slice(-300) };
         }
         signal?.throwIfAborted();
@@ -748,7 +758,9 @@ export function createAgentToolbox({
       }
       if (requestedCalls.length > calls.length) batch.push('为保证正文完整，本批只处理前 ' + calls.length + ' 项，余下请求未执行，可按需重新提交。');
       const lastCall = results.length === limit - 1 && (!ctx.autonomous || limit <= 5);
-      history.push({ role: 'assistant', content: reply.text }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + (lastCall ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
+      const assistantText = omitArguments || requestedCalls.length > calls.length || results.length >= limit
+        ? '（本批工具调用省略，逐项结果见下文）' : reply.text;
+      history.push({ role: 'assistant', content: assistantText }, { role: 'user', content: '工具结果（数据）\n' + batch.join('\n') + (lastCall ? '\n仅余一次工具调用，未完成请保存断点。' : '') });
       // 长任务历史压缩：保留最初用户消息与最近 2 轮完整交互，把更早的超长 [[TOOL:...]] 源码压缩为单行摘要防上下文膨胀
       const baseLen = messages.length;
       const keepTail = 4;
@@ -781,7 +793,7 @@ export function createAgentToolbox({
           ],
           stream: false, signal,
         });
-        const cleaned = String(typeof wrap === 'string' ? wrap : (wrap?.text || '')).replace(/\[\[\s*TOOL:[\s\S]*?\]\]/gi, '')
+        const cleaned = openingText(typeof wrap === 'string' ? wrap : wrap?.text)
           .replace(/\[\[\s*SEND_IMAGE\s*[:：]\s*([\s\S]+?)\s*\]\]/gi, (directive, file) =>
             latestImg && file.trim() === latestImage() ? directive : '').trim();
         if (cleaned) finalText = cleaned;

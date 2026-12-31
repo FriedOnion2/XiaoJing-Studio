@@ -298,4 +298,35 @@ export async function registerHandoffTests(test) {
     now = ended + 36 * min;
     scheduled(now);
   });
+
+  await test('格式错误的参数不会进入下一轮完整提示，包含右括号的源码也不会混进对话开场', async () =>
+    isolated(async ({ app, desk }) => {
+      const { buildAgyPrompt } = await import('../../src/agy-cli.mjs');
+      const bad = '{"name":"desk_write","args":{"path":"secret.txt","content":"不应写入"}';
+      for (const input of ['[[TOOL:' + bad, '[[ TOOL: ' + bad + ',}]]', '[[TOOL:' + bad + ',}]]',
+        tool('desk_list', {}) + '[[TOOL:' + bad]) {
+        const prompts = [], prefaces = [];
+        await app.agentToolbox.runToolLoop({ scope: 'owner', maxSteps: 4, llmChat: request => {
+          prompts.push(buildAgyPrompt(request));
+          return prompts.length === 1 ? input : '结束';
+        }, onProgressText: t => prefaces.push(t) });
+        assert.ok(prompts[1]);
+        assert.doesNotMatch(prompts[1], /secret\.txt|不应写入/);
+        assert.deepEqual(prefaces, []);
+      }
+      const content = 'const matrix = [[1,2]]; // 私密草稿';
+      const replies = ['我试试看。' + tool('desk_write', { path: 'board.js', content }), '结束'];
+      const prefaces = [];
+      await app.agentToolbox.runToolLoop({ scope: 'owner', maxSteps: 4, llmChat: () => replies.shift(),
+        onProgressText: t => prefaces.push(t) });
+      assert.deepEqual(prefaces, ['我试试看。']);
+      assert.ok(JSON.stringify(desk.readFile('board.js')).includes('私密草稿'));
+    }));
+
+  await test('达到步数上限后的收尾也只保留工具标记前面的文字', async () =>
+    isolated(async ({ app }) => {
+      const replies = [tool('desk_list', {}), '这次先到这里。' + tool('desk_write', { path: 'a.txt', content: ']] 旧稿信息' })];
+      const result = await app.agentToolbox.runToolLoop({ scope: 'owner', maxSteps: 1, llmChat: () => replies.shift() });
+      assert.equal(result.text, '这次先到这里。');
+    }));
 }
