@@ -372,7 +372,7 @@ export function createDirectChatService({
         });
         writeDirectHistory(latestHistory);
         for (const img of imgOut.images) outboxDrafts?.acknowledgeImage?.(img.path,
-          cfg.desk?.rootDir || path.join(dataDir, 'xiaojing-desk'), 'desktop');
+          cfg.desk?.rootDir || path.join(dataDir, 'xiaojing-desk'), 'desktop', { owner: cfg.qq?.ownerQQ, bytes: img.buffer });
         if (body.remember !== false) relationship.observeOwnerMessage(userText, userId);
         memoryLifecycle.appendConversationTurn('direct', { userContent: userText, assistantContent: cleanReply, keepRecent, ownerChannel: 'direct' });
       }

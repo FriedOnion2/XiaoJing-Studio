@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
+import { createXiaoJingApp } from '../../src/server.mjs';
+import { createLifeGoals } from '../../src/life-goals.mjs';
+import { createOutboxDrafts } from '../../src/outbox-drafts.mjs';
+
+const tool = (name, args) => '[[TOOL:' + JSON.stringify({ name, args }) + ']]';
+const send = (text, artifactPath) => tool('send_owner_message', { text, artifactPath });
+const write = (file, content) => tool('desk_write', { path: file, content });
+const pause = id => tool('goal_manage', { action: 'update', id, status: 'paused' });
+const next = id => tool('goal_manage', { action: 'checkpoint', id, nextAction: '核对' });
+const author = '12345', other = '67890';
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+async function isolated(run) {
+  const dataDir = makeTempDir();
+  const config = testConfig(dataDir, { qq: { enabled: false, ownerQQ: author }, explore: { enabled: false },
+    autonomous: { enabled: false, pushToOwnerQQ: true, autoBiliOnWake: false, autoReflectDaily: false, maxSteps: 12 } });
+  const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+  const goals = createLifeGoals({ dataDir, taskLedger: app.taskLedger });
+  const add = title => goals.createGoal({ title, checkpoint: { nextAction: '核对' } });
+  const a = add('第一稿'), b = add('第二稿');
+  const sent = [];
+  app.qqService.sendOwnerMessage = async (text, info) => {
+    sent.push({ text, owner: info?.expectedOwner });
+    return { ok: true, deliveredText: text };
+  };
+  const wake = (id, ...replies) => {
+    app.autonomousLoop.decisions.decide = () => ({ activity: 'continue_project', targetTaskId: id, reason: '接着做' });
+    app.llmEngine.chat = async () => ({ ok: true, text: replies.shift() || '[[PENDING]]' });
+    return app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
+  };
+  function configure(quiet, ownerQQ = author) {
+    const hour = (new Date().getUTCHours() + 8) % 24;
+    config.save({ qq: { ownerQQ }, autonomous: { quietHoursStart: hour, quietHoursEnd: quiet ? (hour + 2) % 24 : hour } });
+  }
+  configure(true);
+  try { await run({ app, sent, config, configure, a, b, wake, box: app.outboxDrafts }); }
+  finally { await app.close(); }
+}
+
+export async function registerDraftRoutingTests(test) {
+  await test('同一句分享在另一项目发出，不能勾掉第一份草稿', async () =>
+    isolated(async ({ a, b, wake, sent, box, configure, app }) => {
+      const note = '今天做完了。';
+      await wake(a.id, send(note));
+      configure(false);
+      await wake(a.id, pause(a.id), next(b.id), send(note));
+      assert.deepEqual(sent, [{ text: note, owner: author }]);
+      const [draft] = box.listDrafts();
+      assert.equal(draft.status, 'pending');
+      assert.equal(draft.expectedOwner, author);
+      assert.equal(app.taskLedger.getTask(b.id).deliveryStatus, 'delivered');
+    }));
+
+  await test('换收件人时，旧说明或附件不进入新账号的提示、自动补发或合并', async () =>
+    isolated(async ({ a, b, wake, sent, box, configure }) => {
+      await wake(a.id, send('甲的纸鸢'));
+      await wake(a.id, write('a.md', '第一页'), send('甲的灯影', 'a.md'));
+      const viewer = { privateKeys: ['private:' + other, 'direct', 'pet'] };
+      assert.equal(box.conversationHint('最近做了什么？', { viewer }).hint, '');
+      configure(false, other);
+      assert.equal(box.conversationHint('最近做了什么？', { viewer }).hint, '');
+      assert.equal(box.pickReadyForProactive(Date.now(), { owner: other, verifyArtifact: () => true }), null);
+      await wake(b.id, '[[REST]]');
+      assert.equal(sent.length, 0);
+      const more = box.saveDraft({ topic: a.title, relatedProjectId: a.id, taskId: a.id, content: '乙的新话题' });
+      assert.equal(more.expectedOwner, other);
+      assert.equal(box.listDrafts().length, 3);
+      const hint = box.conversationHint('最近做了什么？', { viewer }).hint;
+      assert.match(hint, /乙的新话题/);
+      assert.doesNotMatch(hint, /甲的/);
+    }));
+
+  await test('空账号留下的草稿不能自动改投第一次绑定的账号', async () =>
+    isolated(async ({ a, b, wake, sent, configure, box }) => {
+      configure(true, '');
+      await wake(a.id, write('a.md', '旧文'), send('未指定收件人', 'a.md'));
+      configure(false, other);
+      await wake(b.id, '[[REST]]');
+      assert.equal(sent.length, 0);
+      assert.equal(box.listDrafts()[0].status, 'pending');
+    }));
+
+  await test('静默期过后重查禁提内容，题目、说明和附件名都要符合新设置', async () => {
+    for (const field of ['forbiddenTopics', 'doNotMention']) await isolated(async ({ a, b, config, wake, sent, configure, box }) => {
+      await wake(a.id, write('a.md', '手记'), send('里面有蓝灯', 'a.md'));
+      await wake(b.id, write('蓝灯.md', '手记'), send('里面有草图', '蓝灯.md'));
+      box.saveDraft({ topic: '蓝灯', content: '第三份手记' });
+      config.save({ memory: { [field]: ['蓝灯'] } });
+      configure(false);
+      await wake(b.id, '[[REST]]');
+      assert.equal(sent.length, 0, field);
+      assert.equal(box.pickReadyForProactive(), null);
+      assert.equal(box.conversationHint('最近做了什么？', {}).hint, '');
+    });
+  });
+
+  await test('图片回执只认本次发送的字节与收件人，不以当前路径代替作品版本', () => {
+    const dataDir = makeTempDir(), delivered = [];
+    const box = createOutboxDrafts({ dataDir, onArtifactDelivered: draft => delivered.push(draft.taskId) });
+    const save = (taskId, content, expectedOwner) => box.saveDraft({ topic: '草稿', content, taskId, expectedOwner,
+      projectId: taskId, artifactPath: 'same.png', fixedArtifact: true, artifactDigest: digest(content) });
+    save('A', '第一稿', author);
+    save('B', '第二稿', author);
+    save('C', '第二稿', other);
+    const ack = opts => box.acknowledgeImage(path.join(dataDir, 'same.png'), dataDir, 'qq', opts);
+    ack();
+    assert.deepEqual(delivered, []);
+    ack({ owner: author, bytes: Buffer.from('第二稿') });
+    assert.deepEqual(delivered, ['B']);
+    assert.deepEqual(box.listDrafts().filter(d => d.status === 'pending').map(d => d.taskId), ['C', 'A']);
+  });
+
+  await test('同一图片供不同项目使用时分别留稿，回执有歧义就等到能判定具体一份', () => {
+    const dataDir = makeTempDir(), delivered = [];
+    const box = createOutboxDrafts({ dataDir, onArtifactDelivered: d => delivered.push(d.taskId) });
+    const bytes = Buffer.from('相同图稿');
+    const save = taskId => box.saveDraft({ topic: taskId, taskId, content: '说明' + taskId, projectId: taskId,
+      artifactPath: 'same.png', fixedArtifact: true, artifactDigest: digest(bytes), expectedOwner: author });
+    const first = save('A'), second = save('B');
+    assert.notEqual(first.id, second.id);
+    const ack = draftId => box.acknowledgeImage(path.join(dataDir, 'same.png'), dataDir, 'qq', { bytes, owner: author, draftId });
+    ack();
+    assert.deepEqual(delivered, []);
+    ack(second.id);
+    assert.deepEqual(delivered, ['B']);
+  });
+
+  await test('发出文字后换号、撤回授权或新增禁提时，随后上传的附件留在本机', async () => {
+    for (const change of ['owner', 'restriction', 'switch']) {
+      const dataDir = makeTempDir();
+      const config = testConfig(dataDir, { qq: { enabled: false, ownerQQ: author }, explore: { enabled: false },
+        autonomous: { enabled: false, pushToOwnerQQ: true } });
+      const calls = [];
+      const app = createXiaoJingApp({ dataDir, fetchImpl: async url => {
+        calls.push(String(url).split('/').at(-1));
+        config.save(change === 'owner' ? { qq: { ownerQQ: other } } : change === 'switch'
+          ? { autonomous: { pushToOwnerQQ: false } } : { memory: { doNotMention: ['蓝灯'] } });
+        return Response.json({ status: 'ok', retcode: 0, data: { message_id: 1 } });
+      } });
+      try {
+        app.xiaojingDesk.writeFile('蓝灯.md', '第一份');
+        const result = await app.qqService.sendOwnerMessage('分享一段文字', {
+          artifactPath: '蓝灯.md', expectedOwner: author, autonomousShare: true });
+        assert.deepEqual(calls, ['send_private_msg'], change);
+        assert.ok(result.interrupted && !result.ok, change);
+        assert.equal(result.deliveredText, '分享一段文字');
+      } finally { await app.close(); }
+    }
+  });
+
+  await test('已明确放弃的项目停止自动补发，单纯暂停的项目保留原分享选择', async () => {
+    for (const abandon of [true, false]) await isolated(async ({ a, b, app, wake, configure, sent, box }) => {
+      await wake(a.id, write('a.md', '纸鸢'), send('风来了', 'a.md'));
+      await wake(a.id, abandon ? tool('goal_manage', { action: 'abandon', id: a.id }) : pause(a.id), next(b.id));
+      configure(false);
+      await wake(b.id, '[[REST]]');
+      assert.equal(sent.length, Number(!abandon));
+      assert.equal(app.taskLedger.getTask(a.id).status, abandon ? 'cancelled' : 'checkpointed');
+      assert.equal(box.pickReadyForProactive(Date.now(), { verifyArtifact: app.taskLedger.verify }), null);
+    });
+  });
+}

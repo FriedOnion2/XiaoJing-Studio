@@ -1,6 +1,6 @@
 import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
 import { createRecallUsage } from './recall-usage.mjs';
-import { createOutboxDrafts, draftAppearsIn, selectArtifact, attachmentOptions, isImageArtifact } from './outbox-drafts.mjs';
+import { allowedDraft, createOutboxDrafts, selectArtifact, attachmentOptions, isImageArtifact } from './outbox-drafts.mjs';
 import { createLifeDecisionHistory } from './life-decision.mjs';
 import { createLifeGoals, acceptsGoalWork } from './life-goals.mjs';
 import { explorationGuard } from './interest-policy.mjs';
@@ -88,8 +88,10 @@ function quietAt(ms, cfg) {
   return isWithinQuietHours(shanghaiHour(new Date(ms)), cfg.autonomous?.quietHoursStart ?? 1, cfg.autonomous?.quietHoursEnd ?? 7);
 }
 
-export function createWakeDrafts(configStore, clock = Date.now, onArtifactDelivered) {
-  return createOutboxDrafts({ dataDir: configStore.dataDir, clock, onArtifactDelivered, isQuietHours: ms => quietAt(ms, configStore.load()) });
+export function createWakeDrafts(configStore, clock = Date.now, onArtifactDelivered, taskLedger) {
+  return createOutboxDrafts({ dataDir: configStore.dataDir, clock, onArtifactDelivered,
+    getConfig: () => configStore.load(), isCancelled: id => taskLedger?.getTask(id)?.status === 'cancelled',
+    isQuietHours: ms => quietAt(ms, configStore.load()) });
 }
 
 export function createAutonomousLoop({
@@ -113,7 +115,7 @@ export function createAutonomousLoop({
   traceHub,
 }) {
   const decisions = createLifeDecisionHistory(configStore.dataDir);
-  const outboxDrafts = sharedDrafts || createWakeDrafts(configStore, clock);
+  const outboxDrafts = sharedDrafts || createWakeDrafts(configStore, clock, undefined, taskLedger);
   const morningBriefInFlight = new Map();
   let timer = null;
   let dmTimer = null;
@@ -464,7 +466,9 @@ export function createAutonomousLoop({
       let receipt;
       try {
         receipt = await qqService.sendOwnerMessage(ready.content, {
-          ...attachmentOptions(ready.artifactPath), expectedDigest: ready.artifactDigest, expectedOwner: ready.expectedOwner || cfg.qq.ownerQQ,
+          ...attachmentOptions(ready.artifactPath), expectedDigest: ready.artifactDigest, expectedOwner: ready.expectedOwner,
+          autonomousShare: true, shareTopic: ready.topic,
+          stillRequested: () => !ownerQuiet() && (!ready.taskId || taskLedger?.getTask(ready.taskId)?.status !== 'cancelled'),
           signal, correlationId: corrId,
         });
       } catch (error) {
@@ -747,7 +751,7 @@ export function createAutonomousLoop({
 
     if (stopped()) return;
     if (!planning && (silent || pushBlockedByQuota) && (quietNow || legacyLightweight || !useLlm) && browseResult?.ok && browseResult.picked?.title) {
-      outboxDrafts.saveDraft({ topic: browseResult.topic || browseResult.picked.title,
+      outboxDrafts.saveDraft({ topic: browseResult.topic || browseResult.picked.title, expectedOwner: cfg.qq?.ownerQQ || '',
         content: '刚读到《' + browseResult.picked.title + '》', reasonToShare: '刚发现的新资料', sourceEvent: corrId });
     }
     if (quietNow) {
@@ -1293,9 +1297,13 @@ export function createAutonomousLoop({
       || /(?:bilibili\.com|b23\.tv|bili2233\.cn|BV[0-9A-Za-z]{10})/i.test(`${browseResult?.picked?.url || ''}\n${replyText}`);
     const canSendBiliDm = !planning && isBiliShare && cfg.autonomous?.pushBiliToBiliDm !== false && Boolean(biliExplorer?.sendOwnerDm);
     const deliveryCfg = planning ? configStore.load() : cfg;
-    const canSendQq = !canSendBiliDm && deliveryCfg.autonomous?.pushToOwnerQQ !== false && Boolean(deliveryCfg.qq?.ownerQQ) && Boolean(qqService?.sendOwnerMessage);
+    const canSendQq = !canSendBiliDm && deliveryCfg.autonomous?.pushToOwnerQQ !== false && Boolean(deliveryCfg.qq?.ownerQQ)
+      && String(deliveryCfg.qq.ownerQQ) === String(cfg.qq?.ownerQQ || '') && Boolean(qqService?.sendOwnerMessage);
+    const withdrawn = submissionTask?.status === 'cancelled' ||
+      (outbound && !allowedDraft({ topic: outbound.topic, content: replyText, artifactPath: artifact?.artifactPath }, deliveryCfg.memory));
 
-    if (!wantsSilence && (canSendBiliDm || canSendQq)) {
+    if (withdrawn) pushSkipReason = '相关项目已放弃或内容已设为禁提';
+    if (!withdrawn && !wantsSilence && (canSendBiliDm || canSendQq)) {
       const sendTime = clock();
       const todayKey = sendTime.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
       const maxDaily = Math.max(1, Math.min(30, Number(deliveryCfg.autonomous?.maxDailyQqPush) || 5));
@@ -1378,6 +1386,9 @@ export function createAutonomousLoop({
             mood, text: replyText, channel: 'qq_owner_private', isProactive: true, hour: shanghaiHour(sendTime), dailyProactiveVoiceCount, config: cfg,
           }) === 'voice';
           const sent = await qqService.sendOwnerMessage(replyText, { signal, correlationId: corrId, preferVoice,
+            autonomousShare: true, shareTopic: outbound?.topic,
+            stillRequested: () => (forcePush || !ownerQuiet()) &&
+              (!submissionTask || taskLedger.getTask(submissionTask.id)?.status !== 'cancelled'),
             ...(artifact ? attachmentOptions(artifact.artifactPath) : { imagePath: outbound?.imagePath }),
             expectedDigest: artifact?.artifactDigest, expectedOwner: cfg.qq?.ownerQQ,
             mood, dailyProactiveVoiceCount });
@@ -1410,26 +1421,23 @@ export function createAutonomousLoop({
       }
     }
     if (stopped()) return;
-    if (qqPushed || biliDmPushed) {
-      // A later activity may independently send the exact text after an earlier transport failure.
-      const delivered = outboxDrafts.listDrafts().find(d => d.status === 'pending' && d.content === replyText)
-        || (draftHint && draftAppearsIn(replyText, proposed) ? proposed : null);
-      if (delivered) outboxDrafts.markSent(delivered.id);
-    }
+    if (qqPushed && !selected) outboxDrafts.acknowledgeText?.(replyText, { owner: cfg.qq?.ownerQQ,
+      taskId: submissionTask?.id, goalId: outbound?.goalId, proposed: draftHint ? proposed : null });
     const deferred = silent || pushBlockedByQuota || ownerQuiet() || /静默|保护窗|上限|间隔|退避/.test(pushSkipReason);
-    if (outbound && artifact && !artifactDelivered && (deferred || shareAllowed || !canSendQq)) {
-      const d = outboxDrafts.saveDraft({ ...artifact, taskId: submissionTask?.id, expectedOwner: cfg.qq?.ownerQQ,
+    if (!withdrawn && outbound && artifact && !artifactDelivered && (deferred || shareAllowed || !canSendQq)) {
+      const d = outboxDrafts.saveDraft({ ...artifact, taskId: submissionTask?.id, expectedOwner: cfg.qq?.ownerQQ || '',
         topic: outbound.topic || path.basename(artifact.artifactPath), relatedProjectId: artifact.projectId,
         content: outbound.text,
         sourceEvent: corrId, reasonToShare: pushSkipReason || '作品待交付', relevance: 1 });
       if (qqPushed || biliDmPushed) outboxDrafts.markMentioned(d.id);
       if (submissionTask && !shareAllowed) taskLedger.markDelivery(submissionTask.id, 'pending');
-    } else if (deferred && (!planning || outbound) && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
+    } else if (!withdrawn && deferred && (!planning || outbound) && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
       const content = !wantsSilence ? replyText : '';
       if (content && !/\[\[|^完成了$/.test(content)) {
         outboxDrafts.saveDraft({
           topic: outbound?.topic || browseResult?.topic || biliVideos[0]?.title || content.split(/[，。！？\n]/)[0].slice(0, 28) || '灵感',
-          relatedProjectId: outbound?.goalId, taskId: submissionTask?.id, content: content.slice(0, 600), sourceEvent: corrId,
+          relatedProjectId: outbound?.goalId, taskId: submissionTask?.id, expectedOwner: cfg.qq?.ownerQQ || '',
+          content: content.slice(0, 600), sourceEvent: corrId,
           reasonToShare: (outbound?.hadWork ?? artifacts.length) ? '刚做了新作品' : '自主活动中的新发现',
           relevance: outbound || artifacts.length ? 0.85 : 0.6,
         });

@@ -1,6 +1,7 @@
 import { registerSelectionTests } from './suites/selection.mjs';
 import { registerScheduleTests } from './suites/wake-schedule.mjs';
 import { registerHandoffTests } from './suites/handoff.mjs';
+import { registerDraftRoutingTests } from './suites/draft-routing.mjs';
 import { registerExplorationControls } from './suites/exploration-controls.mjs';
 import { registerInterestTests } from './suites/interests.mjs';
 import { registerAgencyTests } from './suites/agency.mjs';
@@ -82,6 +83,7 @@ try {
   await registerInterestTests(test);
   await registerExplorationControls(test);
   await registerHandoffTests(test);
+  await registerDraftRoutingTests(test);
   await registerScheduleTests(test);
   await registerContinuityTests(test);
 } finally {

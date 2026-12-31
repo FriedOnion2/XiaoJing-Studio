@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { atomicWriteFile } from './config.mjs';
-import { reconsiderContextBlocks } from './companion-cognition.mjs';
+import { isTopicForbidden, reconsiderContextBlocks } from './companion-cognition.mjs';
 
 const hour = 3600000;
 const normalized = text => String(text || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
@@ -19,7 +19,15 @@ export function draftAppearsIn(reply, draft) {
   return relevant(reply, draft) || normalized(reply).includes(normalized(draft.content));
 }
 
-const key = file => path.normalize(file).replaceAll('\\', '/').toLowerCase();
+const key = file => {
+  const value = path.normalize(file).replaceAll('\\', '/');
+  return process.platform === 'win32' ? value.toLowerCase() : value;
+};
+const account = value => String(value ?? '').trim();
+const sameOwner = (d, owner) => account(d.expectedOwner) === account(owner);
+export function allowedDraft(d, memory) {
+  return !isTopicForbidden([d.topic, d.content, d.artifactPath].filter(Boolean).join('\n'), memory);
+}
 export const isImageArtifact = file => /\.(png|jpe?g|webp|gif)$/i.test(file);
 export function attachmentOptions(file) {
   if (!file) return {};
@@ -29,8 +37,8 @@ export function attachmentOptions(file) {
 export function selectArtifact({ files, projectId, creativeReview, verify, preferred, bestVersion, fixedArtifact = false }) {
   if (!verify) return null;
   const candidates = [...new Set([preferred, ...files.slice().reverse()].filter(Boolean))];
-  const project = creativeReview?.getProject?.(projectId) || creativeReview?.listProjects?.()
-    .find(p => p.versions.some(v => candidates.some(f => key(f) === key(v.artifactPath))));
+  const project = creativeReview?.getProject?.(projectId) || (fixedArtifact ? null : creativeReview?.listProjects?.()
+    .find(p => p.versions.some(v => candidates.some(f => key(f) === key(v.artifactPath)))));
   const versions = project?.versions.filter(v => v.verified) || [];
   const best = creativeReview?.getBestArtifact?.(project?.projectId || projectId)
     ?? versions.find(v => v.version === project?.bestVersion);
@@ -38,16 +46,17 @@ export function selectArtifact({ files, projectId, creativeReview, verify, prefe
   for (const file of new Set(order)) {
     if (project?.versions.some(v => key(v.artifactPath) === key(file)) &&
         !versions.some(v => key(v.artifactPath) === key(file))) continue;
-    const check = verify(file, { fingerprint: fixedArtifact });
+    const check = verify(file, { fingerprint: fixedArtifact || isImageArtifact(file) });
     if (!check?.ok || (fixedArtifact && !check.digest)) continue;
     const version = file === best?.artifactPath ? best : versions.findLast(v => key(v.artifactPath) === key(file));
-    return { artifactPath: file, projectId: project?.projectId || projectId, ...(fixedArtifact && { fixedArtifact: true, artifactDigest: check.digest }),
+    return { artifactPath: file, projectId: project?.projectId || projectId, ...(fixedArtifact && { fixedArtifact: true }),
+      ...(check.digest && { artifactDigest: check.digest }),
       bestVersion: version?.version || bestVersion || 'v1', artifactSize: check.size, artifactUpdatedAt: check.updatedAt };
   }
   return null;
 }
 
-export function createOutboxDrafts({ dataDir, clock = Date.now,
+export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCancelled,
   isQuietHours = ms => {
     const localHour = (new Date(ms).getUTCHours() + 8) % 24;
     return localHour >= 1 && localHour < 7;
@@ -55,6 +64,16 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
   canPushOwner = () => true, onArtifactDelivered }) {
   const file = path.join(dataDir, 'outbox-drafts.json');
   const write = rows => atomicWriteFile(file, JSON.stringify(rows));
+  // Resolve the audience before limiting or ranking the candidates. A blank
+  // recipient stays local even after the first owner is configured.
+  function audience(owner) {
+    const cfg = getConfig?.();
+    const current = cfg?.qq?.ownerQQ;
+    const recipient = owner ?? current;
+    const consistent = !cfg || account(recipient) === account(current);
+    return d => consistent && sameOwner(d, recipient) && allowedDraft(d, cfg?.memory)
+      && !(d.taskId && isCancelled?.(d.taskId));
+  }
   function pruneExpired(nowMs = +clock()) {
     let rows;
     try { rows = JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -75,30 +94,31 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
   }
   function saveDraft({ topic, content, reasonToShare = '', relatedProjectId = null,
     artifactPath = null, projectId = relatedProjectId, bestVersion = null, ownerFeedback = null,
-    expectedOwner, taskId, artifactSize, artifactUpdatedAt, fixedArtifact = false, artifactDigest,
+    expectedOwner = getConfig?.()?.qq?.ownerQQ, taskId, artifactSize, artifactUpdatedAt, fixedArtifact = false, artifactDigest,
     ttlHours = 36, relevance = 0.65, sourceEvent = null }) {
     const now = +clock();
     topic = String(topic || '').trim();
     content = String(content || '').trim();
     if (!topic || !content) throw new Error('草稿需有主题和内容');
     const rows = pruneExpired(now);
+    const sameOrigin = d => sameOwner(d, expectedOwner) && (d.taskId || null) === (taskId || null)
+      && (d.projectId || null) === (projectId || null);
     if (artifactPath) {
       const existing = rows.find(d => d.artifactPath && d.deliveryState !== 'expired'
-        && String(d.expectedOwner || '') === String(expectedOwner || '')
-        && Boolean(d.fixedArtifact) === fixedArtifact && (!fixedArtifact || d.artifactDigest === artifactDigest)
+        && sameOrigin(d) && Boolean(d.fixedArtifact) === fixedArtifact && d.artifactDigest === artifactDigest
         && (key(d.artifactPath) === key(artifactPath) || (!fixedArtifact && projectId && bestVersion && d.projectId === projectId && d.bestVersion === bestVersion))
         && (!artifactUpdatedAt || !d.artifactUpdatedAt || artifactUpdatedAt === d.artifactUpdatedAt));
       if (existing) return existing;
     }
     const sameTopic = rows.filter(d => !artifactPath && !d.artifactPath && now - Date.parse(d.createdAt) < 24 * hour
-      && normalized(d.topic) === normalized(topic) && d.relatedProjectId === relatedProjectId);
+      && sameOrigin(d) && normalized(d.topic) === normalized(topic) && d.relatedProjectId === relatedProjectId);
     const shared = sameTopic.find(d => ['sent', 'mentioned'].includes(d.status)
       && normalized(d.content) === normalized(content));
     if (shared) return shared;
     const old = sameTopic.find(d => d.status === 'pending');
     const draft = { id: old?.id || randomUUID(), topic, reasonToShare, content, relatedProjectId,
       artifactPath, projectId, bestVersion, ownerFeedback, deliveredChannels: [], deliveryState: 'pending',
-      expectedOwner, taskId, artifactSize, artifactUpdatedAt, ...(fixedArtifact && { fixedArtifact: true, artifactDigest }),
+      expectedOwner, taskId, artifactSize, artifactUpdatedAt, artifactDigest, ...(fixedArtifact && { fixedArtifact: true }),
       relevance: Math.max(0, Math.min(1, Number(relevance) || 0)),
       createdAt: old?.createdAt || new Date(now).toISOString(),
       expiresAt: new Date(now + ttlHours * hour).toISOString(), status: 'pending', sourceEvent };
@@ -125,12 +145,14 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
     onArtifactDelivered?.(d);
     return true;
   }
-  function acknowledgeImage(file, root, channel) {
-    if (!file) return;
-    for (const d of pruneExpired()) {
-      if (d.artifactPath && key(path.resolve(root, d.artifactPath)) === key(file))
-        markArtifactDelivered(d.id, channel);
-    }
+  function acknowledgeImage(file, root, channel, { bytes, owner, draftId } = {}) {
+    if (!file || !bytes?.length || (channel === 'qq' && !account(owner))) return false;
+    // Hash the bytes in the response, never the possibly replaced file on disk.
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const matches = pruneExpired().filter(d => d.artifactPath && (!draftId || draftId === d.id)
+      && sameOwner(d, owner) && d.artifactDigest === digest && key(path.resolve(root, d.artifactPath)) === key(file)
+      && ['pending', 'mentioned'].includes(d.deliveryState));
+    return matches.length === 1 && markArtifactDelivered(matches[0].id, channel);
   }
   function recordOwnerFeedback(id, feedback) {
     const rows = pruneExpired();
@@ -142,9 +164,9 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
   }
   const pending = ms => pruneExpired(ms).filter(d => d.status === 'pending' && Date.parse(d.createdAt) <= ms)
     .sort((a, b) => b.relevance - a.relevance);
-  function matchForConversation(userText, nowMs = +clock()) {
+  function matchForConversation(userText, nowMs = +clock(), owner) {
     const catchUp = /(?:昨晚|昨天|昨夜|今天|今早|刚才|最近).{0,10}(?:干嘛|干啥|做啥|干了?什么|做了?什么|忙啥|忙什么|做了?些?啥|在忙)/.test(userText);
-    const rows = pending(nowMs);
+    const rows = pending(nowMs).filter(audience(owner));
     const direct = rows.filter(d => relevant(userText, d));
     if (!catchUp) return direct.slice(0, 2);
     const byRecency = rows.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
@@ -153,45 +175,57 @@ export function createOutboxDrafts({ dataDir, clock = Date.now,
   function pickReadyForProactive(nowMs = +clock(), { verifyArtifact, owner, creativeReview } = {}) {
     const check = fn => typeof fn === 'function' ? fn(nowMs) : fn;
     if (check(isQuietHours) || !check(canPushOwner)) return null;
-    const rows = pruneExpired(nowMs).sort((a, b) => b.relevance - a.relevance);
-    for (const d of rows) {
+    const rows = pruneExpired(nowMs);
+    const visible = audience(owner);
+    const candidates = rows.filter(visible).sort((a, b) => b.relevance - a.relevance);
+    for (const d of candidates) {
       if (!d.artifactPath || !['pending', 'mentioned'].includes(d.deliveryState) ||
-          d.relevance < 0.5 || Date.parse(d.createdAt) > nowMs ||
-          (owner && d.expectedOwner && String(owner) !== String(d.expectedOwner))) continue;
+          d.relevance < 0.5 || Date.parse(d.createdAt) > nowMs) continue;
       try {
         const best = !d.fixedArtifact && d.projectId && creativeReview?.getBestArtifact?.(d.projectId);
         if (best && key(best.artifactPath) !== key(d.artifactPath)) {
-          const check = verifyArtifact?.(best.artifactPath);
+          if (!visible({ ...d, artifactPath: best.artifactPath })) continue;
+          const check = verifyArtifact?.(best.artifactPath, { fingerprint: isImageArtifact(best.artifactPath) });
           if (!check?.ok) continue;
-          const duplicate = rows.find(other => other !== d && other.projectId === d.projectId &&
+          const duplicate = candidates.find(other => other !== d && other.projectId === d.projectId && other.taskId === d.taskId &&
             other.expectedOwner === d.expectedOwner && other.deliveryState !== 'expired' &&
             other.artifactPath && key(other.artifactPath) === key(best.artifactPath));
           if (duplicate) continue;
           Object.assign(d, { artifactPath: best.artifactPath, bestVersion: best.version,
-            artifactSize: check.size, artifactUpdatedAt: check.updatedAt });
+            artifactSize: check.size, artifactUpdatedAt: check.updatedAt, artifactDigest: check.digest });
           write(rows);
           return d;
         }
-        const result = verifyArtifact?.(d.artifactPath, { fingerprint: Boolean(d.fixedArtifact) });
-        if (d.fixedArtifact && (!d.artifactDigest || result?.digest !== d.artifactDigest)) continue;
+        const result = verifyArtifact?.(d.artifactPath, { fingerprint: Boolean(d.artifactDigest) });
+        if ((d.fixedArtifact || d.artifactDigest) && (!d.artifactDigest || result?.digest !== d.artifactDigest)) continue;
         if (result === true || (result?.ok && (!d.artifactSize || result.size === d.artifactSize)
           && (!d.artifactUpdatedAt || result.updatedAt === d.artifactUpdatedAt))) return d;
       } catch { /* Try the next draft if the file became inaccessible. */ }
     }
-    return rows.find(d => !d.artifactPath && d.status === 'pending' && Date.parse(d.createdAt) <= nowMs && d.relevance >= 0.5) || null;
+    return candidates.find(d => !d.artifactPath && d.status === 'pending' && Date.parse(d.createdAt) <= nowMs && d.relevance >= 0.5) || null;
+  }
+  function acknowledgeText(content, { owner, taskId, goalId, proposed } = {}) {
+    const candidates = pending(+clock()).filter(audience(owner)).filter(d => !d.artifactPath);
+    const matches = candidates.filter(d => d.content === content && (d.taskId || null) === (taskId || null)
+      && (d.relatedProjectId || null) === (goalId || null));
+    if (matches.length === 1) return mark(matches[0].id, 'sent');
+    if (goalId || !proposed) return false;
+    const candidate = candidates.find(d => d.id === proposed.id && d.content === proposed.content);
+    return Boolean(candidate && draftAppearsIn(content, candidate) && mark(candidate.id, 'sent'));
   }
   function conversationHint(text, context) {
-    const matches = matchForConversation(text).filter(d =>
+    const keys = context?.viewer?.privateKeys;
+    const owner = keys && (keys.find(k => /^private:\d+$/.test(k))?.slice(8) || '');
+    const matches = matchForConversation(text, +clock(), owner).filter(d =>
       reconsiderContextBlocks({ draft: d.topic + ' ' + d.content }, context).draft);
     const hint = matches.map(d => '【可顺口聊起，不必提及，只作参考】' +
       (d.topic + '：' + d.content).replace(/\s+/g, ' ').slice(0, 180)).join('\n');
     return { hint, acknowledge(reply) {
-      for (const d of matches) {
-        if (draftAppearsIn(reply, d)) mark(d.id, 'mentioned');
-      }
+      const used = matches.filter(d => draftAppearsIn(reply, d));
+      if (used.length === 1) mark(used[0].id, 'mentioned');
     } };
   }
-  return { saveDraft, markArtifactDelivered, acknowledgeImage, recordOwnerFeedback,
+  return { saveDraft, markArtifactDelivered, acknowledgeImage, acknowledgeText, recordOwnerFeedback,
     isQuiet: () => typeof isQuietHours === 'function' ? isQuietHours(+clock()) : isQuietHours,
     pruneExpired, matchForConversation, pickReadyForProactive, conversationHint,
     markMentioned: id => mark(id, 'mentioned'), markSent: id => mark(id, 'sent'),

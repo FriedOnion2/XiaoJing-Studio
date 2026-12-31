@@ -273,7 +273,7 @@ export function createXiaoJingApp({
   });
   const outboxDrafts = createWakeDrafts(configStore, Date.now, draft => {
     if (draft.taskId && taskLedger.getTask(draft.taskId)) taskLedger.markDelivery(draft.taskId, 'delivered');
-  });
+  }, taskLedger);
   const backgroundWorker = createBackgroundTaskManager({ taskLedger, outboxDrafts, creativeReview,
     agentToolbox, llmEngine, personaEngine, memoryLifecycle, desk: xiaojingDesk, traceHub, configStore,
     qqService: { sendOwnerMessage: (...args) => qqService.sendOwnerMessage(...args) },

@@ -1,6 +1,7 @@
 import { isTransientNetworkError } from './network-retry.mjs';
 import { createHash } from 'node:crypto';
 import { attachmentDigest } from './creative-studio.mjs';
+import { allowedDraft } from './outbox-drafts.mjs';
 import { redactSensitiveText } from './trace.mjs';
 import { assembleContextBlocks, contextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
 import { createRecallUsage } from './recall-usage.mjs';
@@ -406,10 +407,12 @@ export function createQqOneBotService({
     return { cfg, qq, isGroup, mentioned, senderId, selfId, groupId, convKey, corrId, plainText, imageRefs, hasAnyImage, recordRefs, hasAnyRecord };
   }
   async function processOneBotMessageEvent(batch, eventEpoch, turn) {
-    const cancelled = () => eventEpoch !== sessionEpoch || turn?.controller.signal.aborted;
     if (eventEpoch !== sessionEpoch) return;
     const { event, inbound } = batch[0];
     const { cfg, qq, isGroup, senderId, selfId, groupId, convKey, corrId } = inbound;
+    const cancelled = () => eventEpoch !== sessionEpoch || turn?.controller.signal.aborted ||
+      (!isGroup && String(qq?.ownerQQ) === senderId && String(configStore.load().qq?.ownerQQ) !== senderId);
+    if (cancelled()) return;
     const hasAnyImage = batch.some(({ inbound }) => inbound.hasAnyImage);
     const hasAnyRecord = batch.some(({ inbound }) => inbound.hasAnyRecord);
     const replyKind = isGroup ? (batch.some(item => item.inbound.mentioned) ? 'group_mention' : '')
@@ -1050,7 +1053,7 @@ export function createQqOneBotService({
             await callOneBotHttp('send_private_msg', { user_id: Number(senderId), message: imgSeg });
           }
           if (isOwnerPrivate) outboxDrafts?.acknowledgeImage?.(img.path,
-            cfg.desk?.rootDir || path.join(configStore.dataDir, 'xiaojing-desk'), 'qq');
+            cfg.desk?.rootDir || path.join(configStore.dataDir, 'xiaojing-desk'), 'qq', { owner: senderId, bytes: img.buffer });
           sentImagesCount += 1;
         }
       } finally {
@@ -1352,10 +1355,11 @@ export function createQqOneBotService({
     finally { clearTimeout(timer); }
   }
 
-  async function sendOwnerMessage(text, { imagePath, artifactPath, expectedDigest, signal, expectedOwner, correlationId = '', preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
+  async function sendOwnerMessage(text, { imagePath, artifactPath, expectedDigest, signal, expectedOwner, correlationId = '',
+    autonomousShare = false, shareTopic, stillRequested, preferVoice = false, mood, dailyProactiveVoiceCount = 0 } = {}) {
     const cfg = configStore.load();
     const target = String(cfg.qq?.ownerQQ || '').trim();
-    if (expectedOwner && String(expectedOwner) !== target) return { ok: false, reason: 'owner_changed' };
+    if (expectedOwner != null && String(expectedOwner) !== target) return { ok: false, reason: 'owner_changed' };
     signal?.throwIfAborted();
     if (!/^\d{5,15}$/.test(target)) throw new Error('未配置有效的老爹 QQ 号');
     const clean = normalizeHumanReply(stripBubbleMarkers(text));
@@ -1408,6 +1412,16 @@ export function createQqOneBotService({
     });
     const sendEpoch = sessionEpoch;
     const turn = turns.token(convKey);
+    // A response may span multiple HTTP requests. Re-check before each new
+    // request, including the gap between a caption and its file upload.
+    const interrupted = () => {
+      if (signal?.aborted || sendEpoch !== sessionEpoch || turn.controller.signal.aborted) return true;
+      const live = configStore.load();
+      if (String(live.qq?.ownerQQ || '').trim() !== target) return true;
+      if (stillRequested && !stillRequested()) return true;
+      return autonomousShare && (live.autonomous?.pushToOwnerQQ === false ||
+        !allowedDraft({ topic: shareTopic, content: clean, artifactPath: artifactPath || imagePath }, live.memory));
+    };
     return enqueue(convKey, async () => {
       const sent = [];
       try {
@@ -1415,8 +1429,9 @@ export function createQqOneBotService({
           mood: mood || personaAutonomy?.load?.()?.mood, text: clean, channel: 'qq_owner_private',
           isProactive: true, hour: shanghaiHour(new Date(now?.() ?? Date.now())), dailyProactiveVoiceCount, config: cfg,
         }) === 'voice';
+        if (interrupted()) return { ok: false, interrupted: true, deliveredText: '', reason: 'interrupted' };
         const audio = voiceAllowed() && await proactiveAudio(clean, cfg);
-        if (signal?.aborted || sendEpoch !== sessionEpoch || turn.controller.signal.aborted) return { ok: false, interrupted: true, deliveredText: '', reason: 'interrupted' };
+        if (interrupted()) return { ok: false, interrupted: true, deliveredText: '', reason: 'interrupted' };
         if (audio && voiceAllowed()) {
           await callOneBotHttp('send_private_msg', {
             user_id: Number(target),
@@ -1424,15 +1439,14 @@ export function createQqOneBotService({
           });
           sent.push(clean);
           if (image) {
-            if (signal?.aborted || sendEpoch !== sessionEpoch || turn.controller.signal.aborted) return { ok: true, interrupted: true, deliveredText: clean, medium: 'voice' };
+            if (interrupted()) return { ok: true, interrupted: true, deliveredText: clean, medium: 'voice' };
             await callOneBotHttp('send_private_msg', { user_id: Number(target), message: [image] });
           }
           return { ok: true, deliveredText: clean, historyRecorded: Boolean(memoryLifecycle), medium: 'voice', segments: image ? 2 : 1, chars: clean.length };
         }
         for (const { text: message, delayMs } of segments) {
           if (delayMs) await waitForBubble(delayMs, turn);
-          if (sendEpoch !== sessionEpoch) break;
-          if (signal?.aborted || turn.controller.signal.aborted) break;
+          if (interrupted()) break;
           if (guardOutboundReply(message, { isPublicOrGroup: false }).length) {
             stats.blockedByGuard++;
             return { ok: false, interrupted: true, deliveredText: sent.join('\n'), reason: 'guard_blocked' };
@@ -1443,7 +1457,7 @@ export function createQqOneBotService({
           sent.push(message);
         }
         if (attachment && sent.length === segments.length) {
-          if (signal?.aborted || sendEpoch !== sessionEpoch || turn.controller.signal.aborted)
+          if (interrupted())
             return { ok: false, interrupted: true, deliveredText: sent.join('\n') };
           if (expectedDigest && attachmentDigest(desk.resolveArtifactPath(artifactPath)) !== expectedDigest)
             return { ok: false, interrupted: true, deliveredText: sent.join('\n'), reason: 'attachment_changed' };
