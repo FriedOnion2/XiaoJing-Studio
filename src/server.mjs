@@ -494,48 +494,63 @@ export function createXiaoJingApp({
     });
   });
 
-  function listen(port = null, host = '127.0.0.1') {
-    const normalizedHost = String(host || '127.0.0.1').trim().toLowerCase();
-    if (normalizedHost !== '127.0.0.1' && normalizedHost !== 'localhost' && normalizedHost !== '::1') {
-      return Promise.reject(new Error(`仅允许绑定本机回环地址，拒绝监听：${host}`));
-    }
+  async function listen(port = null, host = '127.0.0.1') {
+    host = String(host || '127.0.0.1').trim().toLowerCase();
+    if (!['127.0.0.1', 'localhost', '::1'].includes(host)) throw Error('仅允许绑定本机回环地址，拒绝监听：' + host);
     const targetPort = port == null ? (configStore.load().server?.port || 3210) : port;
-    return new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(targetPort, host, () => {
-        const addr = server.address();
-        traceHub.record({
-          channel: 'system',
-          stage: 'info',
-          summary: `小鲸独立客户端服务已启动：http://${host}:${addr.port}（无 DSH 依赖）`,
+    let addr, url;
+    // Some Windows configurations allocate ephemeral ports that Fetch disallows.
+    // Retry only OS-assigned ports, before starting any service or publishing the URL.
+    for (let attempt = 0; ; attempt++) {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(targetPort, host, () => {
+          server.off('error', reject);
+          resolve();
         });
-        if (configStore.isFirstBootConfig?.()) {
-          void probeLocalEmbeddingOnFirstBoot(configStore, { fetchImpl }).catch(() => {});
-        }
-        if (configStore.load().qq?.enabled) {
-          void (async () => {
-            try {
-              const has3000 = await probeTcpPort(3000);
-              const has3001 = await probeTcpPort(3001);
-              if (!has3000 && !has3001) {
-                await qqService.launchSnowLuma().catch((e) => {
-                  traceHub.record({ channel: 'qq', stage: 'filtered', level: 'warn', summary: `自动拉起 SnowLuma 跳过：${e?.message || e}` });
-                });
-              }
-              await qqService.start({ force: false });
-            } catch (err) {
-              traceHub.record({ channel: 'qq', stage: 'filtered', level: 'warn', summary: `QQ 自动启动跳过：${err?.message || err}` });
-            }
-          })();
-        }
-        if (configStore.load().autonomous?.enabled) {
-          autonomousLoop.start();
-        }
-        reminderService.start();
-        if (addr.port !== 0) agentWatcher.start();
-        resolve({ host, port: addr.port, url: `http://${host}:${addr.port}`, token: configStore.consoleToken });
       });
+      addr = server.address();
+      url = 'http://' + (host === '::1' ? '[::1]' : host) + ':' + addr.port;
+      if (targetPort !== 0) break;
+      try {
+        const response = await fetch(url + '/api/health', { signal: AbortSignal.timeout(5000), redirect: 'error' });
+        if (!response.ok || (await response.json()).port !== addr.port) throw Error('本机临时端口自检失败');
+        break;
+      } catch (error) {
+        await new Promise(done => server.close(done));
+        if (error.cause?.message !== 'bad port' || attempt >= 4) throw error;
+      }
+    }
+    traceHub.record({
+      channel: 'system',
+      stage: 'info',
+      summary: `小鲸独立客户端服务已启动：${url}（无 DSH 依赖）`,
     });
+    if (configStore.isFirstBootConfig?.()) {
+      void probeLocalEmbeddingOnFirstBoot(configStore, { fetchImpl }).catch(() => {});
+    }
+    if (configStore.load().qq?.enabled) {
+      void (async () => {
+        try {
+          const has3000 = await probeTcpPort(3000);
+          const has3001 = await probeTcpPort(3001);
+          if (!has3000 && !has3001) {
+            await qqService.launchSnowLuma().catch((e) => {
+              traceHub.record({ channel: 'qq', stage: 'filtered', level: 'warn', summary: `自动拉起 SnowLuma 跳过：${e?.message || e}` });
+            });
+          }
+          await qqService.start({ force: false });
+        } catch (err) {
+          traceHub.record({ channel: 'qq', stage: 'filtered', level: 'warn', summary: `QQ 自动启动跳过：${err?.message || err}` });
+        }
+      })();
+    }
+    if (configStore.load().autonomous?.enabled) {
+      autonomousLoop.start();
+    }
+    reminderService.start();
+    if (addr.port !== 0) agentWatcher.start();
+    return { host, port: addr.port, url, token: configStore.consoleToken };
   }
 
   function close() {

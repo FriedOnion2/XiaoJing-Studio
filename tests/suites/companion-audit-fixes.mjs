@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { testConfig } from '../helpers/isolated-env.mjs';
 import { createConfigStore } from '../../src/config.mjs';
 import { createMemoryEngine } from '../../src/memory.mjs';
 import { isAllowedOutboundLocalImage } from '../../src/outbound-image.mjs';
@@ -22,6 +23,26 @@ function makeTmp(prefix) {
 }
 
 export async function registerCompanionAuditTests(test) {
+  await test('自动分配的本地端口不被客户端接受时重新申请，启动服务只做一次', async () => {
+    const tmp = makeTmp('xj-listen-');
+    testConfig(tmp);
+    const app = createXiaoJingApp({ dataDir: tmp, fetchImpl: async () => { throw Error('offline'); } });
+    const bound = app.server.address.bind(app.server);
+    let starts = 0;
+    app.server.on('listening', () => { starts++; });
+    app.server.address = () => starts === 1 ? { ...bound(), port: 6000 } : bound();
+    try {
+      const info = await app.listen(0);
+      assert.ok(starts > 1);
+      assert.equal(info.port, bound().port);
+      assert.equal((await fetch(info.url + '/api/health')).status, 200);
+      assert.equal(app.traceHub.list({ limit: 50 }).filter(r => r.summary.includes('服务已启动')).length, 1);
+    } finally {
+      await app.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   await test('audit-p0: 截屏私有目录隔离销毁与 Host 回环校验', async () => {
     const tmp = makeTmp('xj-p0-');
     try {
