@@ -203,7 +203,7 @@ export function createXiaoJingApp({
     ...(lookupImpl ? { lookupImpl } : {}),
   });
   const interestLoop = createInterestLoop({
-    configStore,
+    configStore, desk: xiaojingDesk,
     webExplorer,
     authorityExplorer,
     egoExplorer,

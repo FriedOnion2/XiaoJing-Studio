@@ -100,10 +100,15 @@ export function createCompanionRoutes({
       try { sendJson(res, 200, { ok: true, space: space.update(patch) }); }
       catch (error) { sendJson(res, 400, { ok: false, error: error.message }); }
     }],
-    ['GET /api/life/growth', async (_req, res) => sendJson(res, 200, {
-      ok: true, interests: interestLoop.recentInterests(),
-      reflections: createGrowthJournal(configStore.dataDir)({ action: 'lookback' }),
-    })],
+    ['GET /api/life/growth', async (_req, res) => {
+      const page = interestLoop.interestPage();
+      sendJson(res, 200, { ok: true, interests: page.items, nextInterest: page.next,
+        reflections: createGrowthJournal(configStore.dataDir)({ action: 'lookback' }) });
+    }],
+    ['GET /api/life/interests', async (_req, res, url) => {
+      const page = interestLoop.interestPage({ topic: url.searchParams.get('topic'), offset: url.searchParams.get('offset') });
+      sendJson(res, 200, { ok: true, ...(page || { events: [], next: null }) });
+    }],
     ['GET /api/life-goals', async (_req, res) => sendJson(res, 200, { ok: true, goals: goals.listGoals() })],
     ['GET /api/life-journal', async (_req, res, url) => {
       sendJson(res, 200, { ok: true, entries: readLifeJournal(configStore.dataDir, url.searchParams.get('limit')) });

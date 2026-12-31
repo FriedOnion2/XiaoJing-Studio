@@ -6,7 +6,8 @@ export const topicKey = value => typeof value === 'string'
 
 export function interestVisible(value, memory = {}) {
   const text = topicKey(value);
-  if (!text || redactSensitiveText(value) !== value || /\[\[|<\/?(?:system|tool|think)\b/i.test(text)) return false;
+  if (!text || redactSensitiveText(text) !== text || /\[\[|<\/?(?:system|tool|think)\b/i.test(text)
+      || /(?:^|[^a-z0-9])[a-z]:[\\/]|(?:^|\s)\/(?:home|users)\/|(?:手机号|电话|qq号|微信号|密码|密钥)\s*[:=]/i.test(text)) return false;
   const terms = [memory.forbiddenTopics, memory.doNotMention].flat().map(x => x === true ? true : topicKey(x));
   return !isTopicForbidden(text, { forbiddenTopics: terms });
 }

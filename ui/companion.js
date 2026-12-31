@@ -227,19 +227,89 @@
       return button;
     });
   }
-  function renderGrowth({ interests, reflections }) {
+  function renderGrowth({ interests, nextInterest, reflections }) {
     const root = $('growthReview');
     const states = { exploring: '关注中', liked: '曾表示喜欢', paused: '暂时搁置' };
-    const changes = { question: '提问', connect: '联想', pause: '搁置', revisit: '重访', like: '喜欢' };
+    const changes = { question: '提问', connect: '联想', pause: '搁置', revisit: '重访', like: '喜欢', change: '改变想法', create: '关联作品' };
+    const origins = { timer: '定时唤醒', manual: '手动唤醒', unknown: '来源未记录' };
+    const checks = { unchanged: '与记录时一致', changed: '同名文件已改动', unavailable: '原稿无法核验' };
     const topics = node('div'), notes = node('div');
     topics.append(node('h4', '兴趣变化'));
     notes.append(node('h4', '最近判断'));
     if (!interests.length) topics.append(node('p', '还没有自选兴趣记录'));
     if (!reflections.length) notes.append(node('p', '还没有成长手记'));
-    for (const { topic, state, activeDays, latest } of interests) {
-      topics.append(card(topic, [states[state], activeDays > 0 && '关注过 ' + activeDays + ' 天'].filter(Boolean).join(' · '),
-        [latest?.at && stamp(latest.at), changes[latest?.action], latest?.detail, latest?.related].filter(Boolean).join(' · ')));
+
+    function pageButton(title, load) {
+      const button = node('button', title);
+      button.type = 'button';
+      button.className = 'btn btn-ghost btn-sm';
+      button.onclick = async () => {
+        button.disabled = true;
+        button.textContent = '正在读取…';
+        try {
+          const next = await load();
+          if (next) next.focus();
+          button.remove();
+        } catch (error) {
+          button.textContent = '重试';
+          button.disabled = false;
+          toast(error.message, true);
+        }
+      };
+      return button;
     }
+
+    function topicCard({ topic, state, activeDays, latest, timerDays }) {
+      const meta = [states[state], activeDays > 0 && '记过 ' + activeDays + ' 天',
+        timerDays > 0 && '其中 ' + timerDays + ' 天有定时唤醒记录'].filter(Boolean);
+      const item = card(topic, meta.join(' · '),
+        [latest?.at && stamp(latest.at), changes[latest?.action], latest?.detail, latest?.related].filter(Boolean).join(' · '));
+      const fold = node('details');
+      fold.className = 'interest-history';
+      fold.append(node('summary', '回看变化与联系'));
+      let opened = false;
+      const readPage = async (offset = 0) => {
+        const page = await api('/api/life/interests?' + new URLSearchParams({ topic, offset }));
+        if (!offset && page.links?.length) fold.append(node('p', '提到的联系 · ' + page.links.join('、')));
+        const rows = node('ol');
+        rows.tabIndex = -1;
+        for (const e of page.events) {
+          const row = node('li');
+          row.append(node('small', postDate.format(new Date(e.at)) + ' · ' + origins[e.origin]),
+            node('p', [changes[e.action], e.detail, e.related].filter(Boolean).join(' · ')));
+          if (e.artifact) row.append(node('p', e.artifact.path + ' · ' + (checks[e.artifact.status] || '未核验')));
+          rows.append(row);
+        }
+        if (!page.events.length) rows.append(node('li', '暂时没有可显示的记录'));
+        fold.append(rows);
+        if (page.next != null) fold.append(pageButton('更早的记录', () => readPage(page.next)));
+        return rows;
+      };
+      fold.ontoggle = async () => {
+        if (!fold.open || opened) return;
+        opened = true;
+        try { await readPage(); }
+        catch (error) {
+          opened = false;
+          fold.open = false;
+          toast(error.message, true);
+        }
+      };
+      item.append(fold);
+      return item;
+    }
+
+    function addTopics(items, next) {
+      const cards = items.map(topicCard);
+      topics.append(...cards);
+      if (next != null) topics.append(pageButton('更早的主题', async () => {
+        const page = await api('/api/life/interests?offset=' + next);
+        return addTopics(page.items, page.next);
+      }));
+      if (cards.length) cards[0].tabIndex = -1;
+      return cards[0];
+    }
+    addTopics(interests, nextInterest);
     for (const r of reflections) {
       const result = r.state === 'withdraw' ? '判断已撤回' : r.judgment || '仍在思考';
       notes.append(card(r.question, [stamp(r.updated), r.revisions && '修订 ' + r.revisions + ' 次'].filter(Boolean).join(' · '),
@@ -349,6 +419,7 @@
       toolIssues(e.toolUsage),
       countsLine('成长手记', e.toolUsage?.growth, { hints: '提示', reads: '查阅', questions: '提问', reflections: '反思',
         attempts: '尝试', rechecks: '复核', withdrawals: '撤回', duplicates: '重复未计', rejected: '操作未成功' }),
+      countsLine('兴趣记录', e.toolUsage?.interests, { hints: '提示', reads: '查阅', written: '记录', duplicates: '重复未计', rejected: '操作未成功' }),
       e.artifacts?.join(' · '), e.nextPlan && e.nextPlan !== e.chosenGoal && '计划中 · ' + e.nextPlan, e.shareReason));
   }
   function renderRequests({ requests }) {

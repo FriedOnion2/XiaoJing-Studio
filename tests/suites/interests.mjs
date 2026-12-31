@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
+import { createXiaojingDesk } from '../../src/xiaojing-desk.mjs';
+import { createXiaoJingApp } from '../../src/server.mjs';
 import { createAgentToolbox } from '../../src/agent-toolbox.mjs';
 import { createSelfEvolutionEngine } from '../../src/self-evolution.mjs';
 import { createInterestLoop, scoreAndFilterCandidates } from '../../src/interest-loop.mjs';
@@ -32,7 +34,297 @@ function setup(options = {}) {
   return { loop, seed, pause, calls, saved, dataDir, configStore, article };
 }
 
+const invoke = (name, args) => '[[TOOL:' + JSON.stringify({ name, args }) + ']]';
+async function toolRun(box, rows, options = {}) {
+  let turn = 0;
+  const prompts = [];
+  const reply = await box.runToolLoop({ scope: 'autonomous', maxSteps: rows.length + 1, ...options,
+    llmChat: ({ messages, system }) => {
+      prompts.push({ messages, system });
+      const row = rows[turn++];
+      return row ? invoke(...row) : '结束';
+    } });
+  return { ...reply, prompts };
+}
+
 export async function registerInterestTests(test) {
+  await test('跨实例同长改写、文件删除和权限变更后不能沿用上次的兴趣提示', () => {
+    const { loop, dataDir, configStore } = setup();
+    const other = createInterestLoop({ configStore });
+    const p = path.join(dataDir, 'interest-history.json');
+    other.reflectInterest({ topic: '夜灯', action: 'question', detail: '如何用暖光' });
+    assert.equal(loop.recentInterests()[0].latest.detail, '如何用暖光');
+    const prior = fs.statSync(p);
+    const updated = fs.readFileSync(p, 'utf8').replace('暖光', '冷光');
+    fs.writeFileSync(p, updated);
+    fs.utimesSync(p, prior.atime, prior.mtime);
+    assert.equal(loop.recentInterests()[0].latest.detail, '如何用冷光');
+    const visible = loop.interestPage({ topic: '夜灯' });
+    visible.events[0].detail = '不应回写';
+    assert.equal(loop.interestPage({ topic: '夜灯' }).events[0].detail, '如何用冷光');
+    assert.equal(loop.interestPage({ topic: '夜灯' }, { doNotMention: ['冷光'] }), null);
+    other.reflectInterest({ topic: '夜灯', action: 'pause', detail: '到这里' });
+    assert.equal(loop.canExploreAutomatically('夜灯'), false);
+    fs.unlinkSync(p);
+    assert.deepEqual(loop.recentInterests(), []);
+    assert.equal(loop.interestHint({ query: '夜灯' }), null);
+  });
+
+  await test('旧题搁置后不通过另一条联系反复提示，禁提的改变不让更早判断复活', async () => {
+    const { loop, pause, configStore } = setup();
+    const note = { topic: '图画书', action: 'question', detail: '要不要考虑红色封面' };
+    loop.reflectInterest(note);
+    loop.reflectInterest({ ...note, action: 'connect', related: '色彩练习', detail: '换一种渐变' });
+    pause('色彩练习');
+    assert.equal(loop.interestHint({ query: '色彩练习' }), null);
+    loop.reflectInterest({ ...note, action: 'change', detail: '现在要先问家人的意见' });
+    configStore.save({ memory: { forbiddenTopics: ['家人的意见'] } });
+    assert.equal(loop.interestHint({ query: '图画书' }), null);
+    configStore.save({ memory: { forbiddenTopics: [] } });
+    const hint = loop.interestHint({ query: '图画书' });
+    assert.match(hint.text, /家人的意见/);
+    hint.delivered();
+    assert.equal(loop.interestHint({ query: '图画书' }), null);
+    assert.equal(loop.interestHistory('图画书').events.length, 3);
+  });
+
+  await test('兴趣档案异常时普通聊天仍可进行，自动查询停止，不覆盖原有文件', async () => {
+    const { loop, seed, dataDir, calls } = setup();
+    seed(['公开候选']);
+    const file = path.join(dataDir, 'interest-history.json');
+    fs.writeFileSync(file, 'broken');
+    assert.equal(loop.getInterestSummaryText(), '');
+    await assert.rejects(loop.runCuriosityCycle());
+    assert.deepEqual(calls, []);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'broken');
+  });
+
+  await test('停用联网不抹掉原有兴趣，恢复时仍搁置，误发的伪标记和敏感文字不保存', () => {
+    const { loop, configStore } = setup();
+    loop.reflectInterest({ topic: '手工', action: 'like', detail: '做手工让我专注' });
+    configStore.save({ explore: { enabled: false } });
+    assert.match(loop.getInterestSummaryText(), /喜欢 手工/);
+    assert.throws(() => loop.reflectInterest({ topic: '文字', action: 'like', detail: '本地 C:\\Users\\tester\\private.txt' }), /隐私|禁提/);
+    assert.throws(() => loop.reflectInterest({ topic: '文字', action: 'like', detail: '［［TOOL:' }), /隐私|禁提/);
+  });
+
+  await test('真实唤醒路径只给可选的相关提示；手动与定时分开，读过、搁置、关闭和休息都不催促', async () => {
+    const { loop, dataDir, configStore } = setup();
+    configStore.save({ explore: { enabled: false }, autonomous: { autoReflectDaily: false, autoBiliOnWake: false } });
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+    const note = { action: 'question', topic: '铅笔', detail: '角度怎么改变灰度' };
+    const prompts = [];
+    let sequence = [];
+    app.autonomousLoop.decisions.decide = () => ({ activity: 'explore_interest', reason: '可自由选择' });
+    app.llmEngine.chat = async ({ messages }) => {
+      prompts.push(messages.map(m => m.content).join('\n'));
+      return { ok: true, text: sequence.shift() || '结束' };
+    };
+    const wake = (replies, timer = true) => {
+      sequence = replies;
+      prompts.length = 0;
+      return app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: timer });
+    };
+    try {
+      loop.addTopic({ topic: '排队没看过' });
+      await wake([invoke('interest_note', { ...note, origin: 'manual' }), '结束']);
+      assert.equal(loop.interestHistory(note.topic).events[0].origin, 'timer');
+      assert.equal(loop.interestPage({ topic: note.topic }).timerDays, 1);
+      const rest = await wake(['[[REST]]']);
+      assert.match(prompts[0], /角度怎么改变灰度/);
+      assert.doesNotMatch(prompts[0], /排队没看过/);
+      assert.equal(rest.mode, 'idle_rest_skip');
+      assert.equal(rest.toolUsage.interests.hints, 1);
+      assert.equal(loop.interestHistory(note.topic).events.length, 1);
+      await wake([invoke('interest_note', { ...note, action: 'pause', detail: '先做别的', origin: 'timer' }), '结束'], false);
+      assert.equal(loop.interestHistory(note.topic).events.at(-1).origin, 'manual');
+      assert.doesNotMatch(prompts.at(-1), /角度怎么改变灰度/);
+      await wake(['[[REST]]']);
+      assert.doesNotMatch(prompts[0], /角度怎么改变灰度/);
+      loop.reflectInterest({ ...note, action: 'revisit', detail: '又想看看' });
+      configStore.save({ autonomous: { growthRecall: false } });
+      await wake(['[[REST]]']);
+      assert.doesNotMatch(prompts[0], /角度怎么改变灰度|又想看看/);
+      const journal = fs.readFileSync(path.join(dataDir, 'life-journal.jsonl'), 'utf8');
+      assert.match(journal, /"interests":/);
+      assert.doesNotMatch(journal, /角度怎么改变灰度|先做别的|又想看看/);
+    } finally { await app.close(); }
+  });
+
+  await test('提示仅来自当前话题和明确联系，不泄漏无关问题、禁提内容、已搁置话题或错误历史', async () => {
+    const { loop, configStore, dataDir } = setup();
+    const note = { topic: '折纸', action: 'question', detail: '怎样把纸压得更薄' };
+    loop.reflectInterest(note);
+    loop.reflectInterest({ ...note, action: 'connect', related: '透光', detail: '纸灯的光会更柔和吗' });
+    loop.reflectInterest({ topic: '新书', action: 'question', detail: '这是谁写的' });
+    const box = createAgentToolbox({ configStore, interestLoop: loop });
+    async function ask(title, extra = {}) {
+      const out = await toolRun(box, [], { creativeTitle: title, ...extra });
+      return JSON.stringify(out.prompts);
+    }
+    assert.match(await ask('折纸教程'), /怎样把纸压得更薄/);
+    assert.match(await ask('透光效果'), /纸灯的光会更柔和吗/);
+    assert.doesNotMatch(await ask('折纸教程'), /这是谁写的/);
+    assert.doesNotMatch(await ask('植物画'), /压得更薄|透光|这是谁写的/);
+    assert.doesNotMatch(await ask('折纸教程', { memoryGateContext: { forbiddenTopics: ['折纸'] } }), /压得更薄/);
+    assert.doesNotMatch(await ask('折纸教程', { scope: 'direct' }), /压得更薄/);
+    const p = path.join(dataDir, 'interest-history.json');
+    fs.writeFileSync(p, 'broken');
+    assert.doesNotMatch(await ask('折纸教程'), /压得更薄/);
+    assert.equal(fs.readFileSync(p, 'utf8'), 'broken');
+  });
+
+  await test('成长回顾按页展开并保护原文，未授权者、禁提内容均不可见', async () => {
+    const { loop, dataDir, configStore } = setup();
+    for (let i = 0; i < 8; i++) {
+      loop.reflectInterest({ action: 'question', topic: '主题' + i, detail: '以前的问题' + i });
+      for (let j = 0; j < 6; j++) loop.reflectInterest({ action: 'change', topic: '主题' + i, detail: '后来想法' + j });
+    }
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+    try {
+      const { url, token } = await app.listen(0);
+      const base = url + '/api/life/interests';
+      assert.equal((await fetch(base)).status, 401);
+      const request = async (topic = '', offset = 0) => (await fetch(base + '?' + new URLSearchParams({ topic, offset }),
+        { headers: { 'x-xj-token': token } })).json();
+      const first = await request();
+      assert.equal(first.items.length, 5);
+      assert.equal(first.next, 5);
+      assert.equal((await request('', first.next)).items.length, 3);
+      const events = await request('主题1');
+      assert.equal(events.events.length, 5);
+      assert.equal(events.events[0].detail, '后来想法5');
+      assert.equal((await request('主题1', events.next)).events.at(-1).detail, '以前的问题1');
+      configStore.save({ memory: { doNotMention: ['主题1'] } });
+      assert.doesNotMatch(JSON.stringify(await request('主题1')), /主题1|以前的问题/);
+    } finally { await app.close(); }
+  });
+
+  await test('兴趣关联只接受本轮实际产物且引用指定版本，覆盖、删除和再创作分开', async () => {
+    const dataDir = makeTempDir(), configStore = testConfig(dataDir);
+    const desk = createXiaojingDesk({ dataDir });
+    const loop = createInterestLoop({ configStore, desk });
+    const box = createAgentToolbox({ configStore, interestLoop: loop, desk });
+    const rel = 'sketch.txt';
+    desk.writeFile(rel, '以前的草图');
+    const note = ['interest_note', { topic: '纸上光影', action: 'create', detail: '留了一幅速写', artifactPath: rel, origin: 'timer' }];
+    const fake = await toolRun(box, [note]);
+    assert.ok(!fake.results[0].ok);
+    assert.equal(loop.interestHistory('纸上光影'), null);
+    const first = await toolRun(box, [['desk_write', { path: rel, content: '阳光下的纸' }], note]);
+    assert.ok(first.results[1].ok);
+    const events = () => loop.interestPage({ topic: '纸上光影' }).events;
+    assert.equal(events()[0].artifact.path, rel);
+    assert.equal(events()[0].artifact.status, 'unchanged');
+    assert.notEqual(events()[0].origin, 'timer');
+    assert.doesNotMatch(JSON.stringify(events()), /digest|阳光下的纸/);
+    desk.writeFile(rel, '相同路径新内容');
+    assert.equal(events()[0].artifact.status, 'changed');
+    await toolRun(box, [['desk_write', { path: rel, content: '又画了一次' }], note]);
+    assert.deepEqual(events().map(e => e.artifact.status), ['unchanged', 'changed']);
+    assert.equal((await toolRun(box, [note])).results[0].ok, false);
+    fs.unlinkSync(desk.resolveArtifactPath(rel));
+    assert.deepEqual(events().map(e => e.artifact.status), ['unavailable', 'unavailable']);
+    assert.equal(loop.interestHistory('纸上光影').state, 'exploring');
+    assert.throws(() => loop.reflectInterest({ ...note[1], artifactPath: '../bad.txt' }), /作品/);
+  });
+
+  await test('自主工具按需列出兴趣和旧问题，允许反悔；中途关掉写入权限后立即生效', async () => {
+    const { loop, configStore } = setup();
+    const box = createAgentToolbox({ configStore, interestLoop: loop });
+    const note = { action: 'question', topic: '纸张的纹理', detail: '不同方向为何手感不同' };
+    loop.reflectInterest(note);
+    const read = ['interest_note', { action: 'history' }];
+    const call = await toolRun(box, [read, ['interest_note', { action: 'history', topic: note.topic }]]);
+    assert.ok(call.results[0].result?.items.some(x => x.topic === note.topic));
+    assert.ok(call.results[1].result?.events.some(e => e.detail === note.detail));
+    assert.equal(call.toolUsage.interests.reads, 2);
+    assert.equal(loop.interestHistory(note.topic).events.length, 1);
+    for (const opts of [{ scope: 'direct' }, { scope: 'qq_group' }, { scope: 'autonomous', isGroup: true }]) {
+      const result = await toolRun(box, [read], opts);
+      assert.equal(result.results[0].ok, false);
+      assert.doesNotMatch(JSON.stringify(result), /不同方向为何/);
+    }
+    const blocked = await box.runToolLoop({ scope: 'autonomous', llmChat: ({ messages }) => {
+      if (messages.length) return '结束';
+      configStore.save({ autonomous: { deskCreationAutoApproved: false } });
+      return invoke('interest_note', { ...note, action: 'like' });
+    } });
+    assert.equal(blocked.results[0].ok, false);
+    assert.equal(loop.interestHistory(note.topic).state, 'exploring');
+    assert.doesNotMatch(JSON.stringify((await toolRun(box, [read])).prompts), /纸张的纹理/);
+  });
+
+  await test('同日重传去重，搁置需明确重访，跨日本地记录和观点变化不被新条目挤掉', () => {
+    let time = new Date('2026-03-01T15:57:00Z');
+    const { loop, dataDir, configStore } = setup({ clock: () => time });
+    const note = (action, detail, extra) => loop.reflectInterest({ topic: '折纸', action, detail, ...extra });
+    note('question', '纸面如何弯曲');
+    note('like', '喜欢折痕');
+    assert.equal(note('question', '纸面如何弯曲').duplicate, true);
+    assert.equal(note('change', '这次反而想试试平滑的线').state, 'exploring');
+    note('pause', '暂时搁置');
+    note('connect', '能联想到纸的质感', { related: '纹理' });
+    assert.equal(loop.interestHistory('折纸').state, 'paused');
+    assert.throws(() => note('like', '尝试绕过搁置'), /重访/);
+    time = new Date('2026-03-01T16:01:00Z');
+    note('revisit', '想起了一个问题');
+    note('question', '纸面如何弯曲');
+    for (let i = 0; i < 57; i++) note('question', '第' + i + '个问题');
+    const before = loop.interestHistory('折纸');
+    assert.equal(before.events.length, 64);
+    assert.equal(before.activeDays, 2);
+    assert.equal(before.events[0].detail, '纸面如何弯曲');
+    assert.equal(note('pause', '暂时搁置').state, 'paused');
+    const file = path.join(dataDir, 'interest-history.json');
+    const old = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const others = Array.from({ length: 202 }, (_, i) => ({ topic: '主题' + i, state: 'exploring',
+      events: [{ at: time.toISOString(), action: 'question', detail: '为什么呢', related: '' }] }));
+    fs.writeFileSync(file, JSON.stringify([...others, ...old]));
+    const again = createInterestLoop({ configStore, clock: () => time });
+    again.reflectInterest({ topic: '新主题', action: 'question', detail: '保留之前的选择' });
+    assert.equal(again.interestHistory('折纸').state, 'paused');
+    assert.equal(again.canExploreAutomatically('折纸'), false);
+    assert.equal(again.interestHistory('折纸').events.length, 65);
+    assert.ok(!again.recentInterests().some(x => x.topic === '折纸'));
+  });
+
+  await test('旧记录同主题不同写法合并展示，禁止修改原文，找回相关问题也不暗示对方喜欢', () => {
+    const { loop, configStore, dataDir } = setup();
+    const file = path.join(dataDir, 'interest-history.json');
+    const raw = JSON.stringify([
+      { topic: 'Ｐaper  Art', state: 'exploring', events: [
+        { at: '2026-03-01T16:02Z', action: 'connect', detail: '光怎么穿过纸张', related: '透光' }] },
+      { topic: '纸灯', state: 'exploring', events: [
+        { at: '2026-03-01T16:00Z', action: 'connect', detail: '同样有折痕', related: 'paper art' }] },
+      { topic: 'Paper Art', state: 'exploring', events: [
+        { at: '2026-03-01T15:59Z', action: 'question', detail: '薄纸为什么透明' }] },
+    ]);
+    fs.writeFileSync(file, raw);
+    const index = loop.interestPage({ limit: 1 });
+    assert.equal(index.items.length, 1);
+    assert.equal(index.next, 1);
+    assert.equal(loop.interestPage({ offset: index.next }).items.length, 1);
+    const p = loop.interestPage({ topic: 'paper Art', limit: 1 });
+    assert.equal(p.activeDays, 2);
+    assert.equal(p.events[0].action, 'connect');
+    assert.equal(p.events[0].origin, 'unknown');
+    assert.deepEqual(p.links.sort(), ['纸灯', '透光'].sort());
+    assert.equal(p.next, 1);
+    const prior = loop.interestPage({ topic: 'paper Art', offset: 1 });
+    assert.equal(prior.events[0].action, 'question');
+    assert.equal(prior.next, null);
+    assert.equal(fs.readFileSync(file, 'utf8'), raw);
+    loop.reflectInterest({ topic: 'Paper Art', action: 'change', detail: '更喜欢粗纸的声音' });
+    assert.equal(loop.interestHistory('paper art').events.length, 3);
+    configStore.save({ memory: { forbiddenTopics: ['透光', '纸灯'] } });
+    assert.doesNotMatch(JSON.stringify(loop.interestPage({ topic: 'paper art' })), /透光|纸灯/);
+    assert.equal(loop.interestHistory('纸灯'), null);
+    assert.throws(() => loop.reflectInterest({ topic: '透光', action: 'question', detail: '测试' }), /隐私|禁提/);
+    assert.throws(() => loop.reflectInterest({ topic: '纸', action: 'connect', related: '纸灯', detail: '测试' }), /隐私|禁提/);
+    assert.throws(() => loop.reflectInterest({ topic: '纸', action: 'like', detail: '[[TOOL:xxx]]' }), /隐私|禁提/);
+  });
+
   await test('私域复盘产生的建议只留在本地，不进入检索、候选摘要和再补充', async () => {
     const { loop, configStore, dataDir, calls, pause } = setup();
     pause('水彩');

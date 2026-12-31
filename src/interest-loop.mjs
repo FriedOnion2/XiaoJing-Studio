@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 
+import { createInterestHistory } from './interest-history.mjs';
 import { topicKey, automaticFilter } from './interest-policy.mjs';
 
 const DEFAULT_GRAPH = {
@@ -47,6 +48,7 @@ export function scoreAndFilterCandidates(items, { allowlist = [], denylist = [] 
 
 export function createInterestLoop({
   configStore,
+  desk,
   webExplorer,
   authorityExplorer,
   egoExplorer,
@@ -61,43 +63,8 @@ export function createInterestLoop({
   const graphFile = path.join(configStore.dataDir, 'interest-graph.json');
   const cardsFile = path.join(configStore.dataDir, 'knowledge-cards.md');
   const curiosityInFlight = new Set();
-  const historyFile = path.join(configStore.dataDir, 'interest-history.json');
-  const localDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' });
+  const { histories, interestPage, interestHint, visibleRows, interestHistory, reflectInterest } = createInterestHistory({ configStore, desk, clock });
 
-  function histories() {
-    if (!fs.existsSync(historyFile)) return [];
-    const items = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
-    if (!Array.isArray(items)) throw Error('兴趣记录格式异常');
-    return items;
-  }
-  function interestHistory(topic) {
-    return describeInterest(histories().find(i => topicKey(i.topic) === topicKey(topic)));
-  }
-  function describeInterest(item) {
-    if (!item) return null;
-    return { ...item, activeDays: new Set(item.events.filter(e => e.action !== 'pause')
-      .map(e => localDay.format(new Date(e.at)))).size };
-  }
-  function reflectInterest({ topic, action, detail, related }) {
-    const clean = value => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ').slice(0, 120) : '';
-    topic = clean(topic);
-    detail = clean(detail);
-    if (!topic || !detail || !['question', 'like', 'pause', 'revisit', 'connect'].includes(action))
-      throw Error('请注明主题、变化和具体原因');
-    related = action === 'connect' ? clean(related) : '';
-    if (action === 'connect' && (!related || topicKey(related) === topicKey(topic))) throw Error('请注明关联话题');
-    const list = histories();
-    const current = list.find(i => topicKey(i.topic) === topicKey(topic)) || { topic, state: 'exploring', events: [] };
-    const now = new Date(clock()), prev = current.events.at(-1);
-    if (prev && prev.action === action && prev.detail === detail && prev.related === related &&
-        localDay.format(now) === localDay.format(new Date(prev.at))) return { topic, state: current.state, duplicate: true };
-    if (action === 'pause') current.state = 'paused';
-    else if (action === 'like') current.state = 'liked';
-    else if (current.state === 'paused' && action === 'revisit') current.state = 'exploring';
-    current.events = [...current.events, { at: now.toISOString(), action, detail, related }].slice(-50);
-    atomicWriteFile(historyFile, JSON.stringify([current, ...list.filter(i => topicKey(i.topic) !== topicKey(topic))].slice(0, 200)), { mode: 0o600 });
-    return { topic, state: current.state, count: current.events.length };
-  }
   function automaticTopics(graph = loadGraph()) {
     return automaticFilter({ config: configStore.load(), records: histories(), topics: graph.topics, now: +clock() });
   }
@@ -668,12 +635,19 @@ export function createInterestLoop({
     };
   }
 
-  function getInterestSummaryText({ maxChars = 360 } = {}) {
+  function getInterestSummaryText(options) {
+    try { return buildSummary(options); } catch {
+      traceHub?.record({ channel: 'system', stage: 'info', level: 'warn', summary: '兴趣记录暂不可用，已跳过相关提示' });
+      return '';
+    }
+  }
+
+  function buildSummary({ maxChars = 360 } = {}) {
     const g = loadGraph();
-    const records = histories();
+    const records = visibleRows();
     const known = new Set(records.map(t => topicKey(t.topic)));
     const allowed = automaticTopics(g);
-    const active = records.filter(t => allowed(t.topic));
+    const active = records.filter(t => t.state !== 'paused');
     const candidates = g.topics.filter(t => allowed(t.topic) && !known.has(topicKey(t.topic)) && !['t-ocean', 't-ai-mem', 't-anime'].includes(t.id));
     const summary = [
       ...active.slice(0, 5).map(t => (t.state === 'liked' ? '曾表示喜欢 ' : '曾主动关注 ') + t.topic),
@@ -685,8 +659,7 @@ export function createInterestLoop({
   }
 
   function recentInterests() {
-    return histories().slice(0, 5).map(describeInterest).map(({ topic, state, activeDays, events }) =>
-      ({ topic, state, activeDays, latest: events.at(-1) }));
+    return interestPage().items;
   }
-  return { automaticTopics, canExploreAutomatically, recentInterests, reflectInterest, interestHistory, loadGraph, addTopic, removeTopic, updateFilters, replenishCuriosityQueue, runCuriosityCycle, getInterestSummaryText, cardsFile };
+  return { automaticTopics, canExploreAutomatically, interestHint, interestPage, recentInterests, reflectInterest, interestHistory, loadGraph, addTopic, removeTopic, updateFilters, replenishCuriosityQueue, runCuriosityCycle, getInterestSummaryText, cardsFile };
 }

@@ -757,6 +757,12 @@ body.studio {
 .growth-section article h4, .growth-section article p { margin: 6px 0; }
 #growthReview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: 18px; }
 #growthReview > div { min-width: 0; }
+.interest-history { margin-top: 8px; }
+.interest-history summary { width: fit-content; padding: 5px 0; color: var(--ocean); cursor: pointer; font-size: 13px; }
+.interest-history ol { list-style: none; border-left: 1px solid var(--edge); margin: 0 0 0 5px; padding: 2px 0 2px 16px; }
+.interest-history li { position: relative; padding-block: 6px; }
+.interest-history li::before { content: ''; position: absolute; width: 7px; height: 7px; left: -20px; top: 13px; border-radius: 50%; background: var(--ocean); }
+.interest-history p { line-height: 1.6; }
 #growthReview > div > h4 { color: var(--ocean); margin: 8px 0; }
 #growthReview article { padding: 12px 0; border-top: 1px solid var(--edge); }
 #growthReview article, #creativeProjects, #lifeTimeline, #lifeGoals { overflow-wrap: anywhere; }

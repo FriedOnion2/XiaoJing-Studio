@@ -1012,7 +1012,9 @@ export function createAutonomousLoop({
       ].filter(Boolean).join('\n');
       let hasResults = false;
       llmRes = await agentToolbox.runToolLoop({
-        signal, scope: 'autonomous', recallUsage, maxSteps, creativeProjectId, creativeTitle: chosen?.title, currentGoal: chosen,
+        signal, scope: 'autonomous', recallUsage, maxSteps,
+        exploring: !chosen && decision.activity === 'explore_interest',
+        wakeOrigin: fromTimer && !projectId && !forcePush && !forceReflect ? 'timer' : 'manual', creativeProjectId, creativeTitle: chosen?.title, currentGoal: chosen,
         projectContext: [chosen?.description, chosen?.checkpoint?.nextAction].filter(Boolean).join(' '), systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
         messages: [{ role: 'user', content: context }], scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
         async llmChat(request) {
