@@ -42,6 +42,21 @@ async function isolated(run) {
 }
 
 export async function registerDraftRoutingTests(test) {
+  await test('静默期间重写同一附件的说明，只补发最后提交的一版', async () =>
+    isolated(async ({ a, app, box, wake, configure, sent }) => {
+      const submit = text => tool('send_owner_message', { text, imagePath: 'same.png' });
+      app.xiaojingDesk.writeBinaryFile('same.png', Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+      await wake(a.id, submit('先写一句'));
+      const [before] = box.listDrafts();
+      await wake(a.id, submit('用这句就好'));
+      assert.deepEqual(box.listDrafts().map(d => d.content), ['用这句就好']);
+      assert.equal(box.markArtifactDelivered(before.id, 'qq'), false);
+      configure(false);
+      await wake(a.id, '[[REST]]');
+      assert.deepEqual(sent, [{ text: '用这句就好', owner: author }]);
+      assert.equal(box.listDrafts()[0].deliveryState, 'artifact_delivered');
+    }));
+
   await test('话题不变但生成回复期间已经改稿，旧回复不消耗新稿', () => {
     const box = createOutboxDrafts({ dataDir: makeTempDir(), isQuietHours: false });
     const save = content => box.saveDraft({ topic: '月色', content, taskId: 'a', expectedOwner: author });

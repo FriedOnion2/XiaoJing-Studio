@@ -103,12 +103,18 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
     const rows = pruneExpired(now);
     const sameOrigin = d => sameOwner(d, expectedOwner) && (d.taskId || null) === (taskId || null)
       && (d.projectId || null) === (projectId || null);
+    let replaced;
     if (artifactPath) {
-      const existing = rows.find(d => d.artifactPath && d.deliveryState !== 'expired'
-        && sameOrigin(d) && d.content === content && Boolean(d.fixedArtifact) === fixedArtifact && d.artifactDigest === artifactDigest
+      const sameFile = rows.filter(d => d.artifactPath && d.deliveryState !== 'expired'
+        && sameOrigin(d) && Boolean(d.fixedArtifact) === fixedArtifact && d.artifactDigest === artifactDigest
         && (key(d.artifactPath) === key(artifactPath) || (!fixedArtifact && projectId && bestVersion && d.projectId === projectId && d.bestVersion === bestVersion))
         && (!artifactUpdatedAt || !d.artifactUpdatedAt || artifactUpdatedAt === d.artifactUpdatedAt));
-      if (existing) return existing;
+      replaced = sameFile.find(d => ['pending', 'mentioned'].includes(d.deliveryState));
+      const existing = sameFile.find(d => d.content === content);
+      if (existing) {
+        if (replaced && replaced !== existing) write(rows.filter(d => d !== replaced));
+        return existing;
+      }
     }
     const sameTopic = rows.filter(d => !artifactPath && !d.artifactPath && now - Date.parse(d.createdAt) < 24 * hour
       && sameOrigin(d) && normalized(d.topic) === normalized(topic) && d.relatedProjectId === relatedProjectId);
@@ -122,7 +128,8 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
       relevance: Math.max(0, Math.min(1, Number(relevance) || 0)),
       createdAt: old?.createdAt || new Date(now).toISOString(),
       expiresAt: new Date(now + ttlHours * hour).toISOString(), status: 'pending', sourceEvent };
-    write([draft, ...rows.filter(d => d !== old)].slice(0, 15));
+    // Give a revised caption its own receipt ID and retire the unsent copy.
+    write([draft, ...rows.filter(d => d !== old && d !== replaced)].slice(0, 15));
     return draft;
   }
   function mark(id, status, shown) {
