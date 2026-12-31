@@ -502,7 +502,11 @@ export function createAgentToolbox({
         }
       }
       const batch = [];
-      const room = ctx.autonomous && (currentGoal || ctx.creativeTitle) ? 8000 : 10500;
+      // A checkpoint in this very batch can introduce a focus and an experience
+      // before the next CLI call. Reserve space for both, including escaped
+      // text, recent positions and per-call notices, before advancing any page.
+      const mayHaveFocus = currentGoal || ctx.creativeTitle || calls.some(c => c.name === 'goal_manage');
+      const room = ctx.autonomous && mayHaveFocus ? 7500 : 10500;
       ctx.pageLimit = Math.max(1500, Math.min(6000, Math.floor(room / Math.max(1, calls.length))));
       for (const { name, args = {} } of calls) {
         signal?.throwIfAborted();
@@ -560,8 +564,10 @@ export function createAgentToolbox({
             row.version = args.version;
           }
           if (name === 'goal_manage' || name === 'project_manage') row.action = args.action;
+          if (row.ok && name === 'goal_manage' && result?.checkpoint && (args.action === 'checkpoint' ||
+              (['create', 'update'].includes(args.action) && args.checkpoint))) row.savedCheckpoint = true;
           if (row.ok && ctx.autonomous && name === 'goal_manage' && result?.id &&
-              (result.id === currentGoal?.id || (!currentGoal && args.action === 'checkpoint' && result.status === 'active'))) {
+              (result.id === currentGoal?.id || (!currentGoal && row.savedCheckpoint && result.status === 'active'))) {
             currentGoal = result;
             ctx.creativeTitle = result.status === 'active' ? result.title : '';
             ctx.projectContext = [result.description, result.checkpoint?.nextAction].filter(Boolean).join(' ');

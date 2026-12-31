@@ -22,6 +22,34 @@ function reflection() {
 }
 
 export async function registerGrowthTests(test) {
+  await test('同一批里新选定项目并读长稿，书签只跨过真正传给 CLI 的正文', async () => {
+    const { store, j, note } = reflection();
+    j({ ...note, judgment: '先量字宽'.repeat(60), counterexample: '竖排另测'.repeat(60),
+      source: '中文横屏视频'.repeat(60), uncertainty: '字体待定'.repeat(60) });
+    const desk = createXiaojingDesk({ dataDir: store.dataDir });
+    const box = createAgentToolbox({ configStore: store, desk });
+    const path = '分镜.txt';
+    desk.writeFile(path, '海\n风\\\t"潮"🌊'.repeat(2500));
+    const goal = createLifeGoals({ dataDir: store.dataDir }).createGoal({ title: '字幕排版' + '"'.repeat(95) });
+    const tool = (name, args) => '[[TOOL:' + JSON.stringify({ name, args }) + ']]';
+    const checkpoint = { nextAction: '"'.repeat(140), obstacle: '"'.repeat(90), tried: '"'.repeat(90),
+      stepSummary: '初稿'.repeat(560) };
+    const calls = [tool('goal_manage', { action: 'checkpoint', id: goal.id, checkpoint }),
+      ...Array(4).fill(tool('desk_read', { path }))];
+    let turn = 0;
+    const out = await box.runToolLoop({ scope: 'autonomous', maxSteps: 10,
+      systemPrompt: '系统说明'.repeat(4500), messages: [{ role: 'user', content: '校对' }],
+      llmChat({ system, messages }) {
+        if (!turn++) return calls.join('\n');
+        const latest = messages.at(-1).content;
+        const prompt = buildAgyPrompt({ system, messages });
+        assert.ok(latest.includes('竖排另测'.repeat(60)));
+        assert.ok(prompt.includes(latest), '当前消息超出窗口，实际长度 ' + latest.length);
+        return '结束';
+      } });
+    assert.equal(out.toolUsage.deskReads, 4);
+    assert.equal(out.reading[0].next.startLine, out.results.at(-1).page.next.startLine);
+  });
   await test('失败模型响应里的残缺指令不能写手记，也不能推进阅读位置', async () => {
     const { store, j } = reflection();
     const desk = createXiaojingDesk({ dataDir: store.dataDir });

@@ -99,10 +99,15 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
       id: old.id || randomUUID(), title: clip(title), description: clip(description, 1500),
       kind, status, priority, schedule, ...(intentId ? { intentId: clip(intentId) } : {}),
       checkpoint: checkpoint ? {
-        stepSummary: String(checkpoint.stepSummary ?? '').trim().slice(-1200), nextAction: clip(checkpoint.nextAction),
-        obstacle: clip(checkpoint.obstacle, 180), tried: clip(checkpoint.tried, 180),
+        // Partial saves only change fields that were supplied. An empty string
+        // or array still clears a field, and checkpoint:null clears the whole plan.
+        stepSummary: String(checkpoint.stepSummary ?? old.checkpoint?.stepSummary ?? '').trim().slice(-1200),
+        nextAction: clip(checkpoint.nextAction ?? old.checkpoint?.nextAction),
+        obstacle: clip(checkpoint.obstacle ?? old.checkpoint?.obstacle, 180),
+        tried: clip(checkpoint.tried ?? old.checkpoint?.tried, 180),
         reading: mergeBookmarks(old.checkpoint?.reading, checkpoint.reading),
-        artifacts: strings(checkpoint.artifacts), updatedAt: checkpoint === old.checkpoint ? checkpoint.updatedAt : stamp,
+        artifacts: strings(checkpoint.artifacts ?? old.checkpoint?.artifacts),
+        updatedAt: checkpoint === old.checkpoint ? checkpoint.updatedAt : stamp,
       } : null,
       progressNotes: notes.slice(-50), createdAt: old.createdAt || stamp, updatedAt: stamp,
     };
@@ -139,21 +144,22 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
   function upsertCheckpoint(input, round) {
     const projectId = round.creativeProjectId;
     const active = listGoals().filter(g => g.status === 'active' && g.checkpoint);
-    const matchesProject = g => {
+    const existing = active.find(g => {
+      if ((g.intentId || '') !== (input.intentId || '')) return false;
       const task = taskLedger?.getTask(g.id);
-      return g.id === projectId || task?.projectId === projectId || task?.creativeProjectId === projectId;
-    };
-    const existing = (projectId && active.find(matchesProject)) || active.find(g => {
-      const linkedId = taskLedger?.getTask(g.id)?.creativeProjectId;
-      if (projectId && linkedId && linkedId !== projectId) return false;
-      return g.title === input.title || (g.description === input.description && !g.intentId && !input.intentId
-        && g.checkpoint.nextAction === input.checkpoint.nextAction);
+      if (projectId) return g.id === projectId || task?.projectId === projectId || task?.creativeProjectId === projectId;
+      if (input.intentId) return true;
+      // An anonymous wake can only extend another anonymous checkpoint.
+      // The default title alone cannot identify a project.
+      return !task?.creativeProjectId && g.kind === (input.kind || 'one_shot')
+        && g.title === input.title && g.description === input.description;
     });
     if (existing) {
       const previous = existing.checkpoint;
       return updateGoal(existing.id, { checkpoint: { ...input.checkpoint,
+        nextAction: previous.nextAction || input.checkpoint.nextAction,
         stepSummary: [previous.stepSummary, input.checkpoint.stepSummary].filter(Boolean).join('；').slice(-1200),
-        artifacts: [...new Set([...previous.artifacts, ...input.checkpoint.artifacts])],
+        artifacts: [...new Set([...(previous.artifacts || []), ...(input.checkpoint.artifacts || [])])],
       } }, round);
     }
     try { return createGoal(input, round); }

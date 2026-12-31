@@ -20,6 +20,20 @@ function fixture() {
 }
 
 export async function registerContinuityTests(test) {
+  await test('时间线能分清明确休息、保存断点、只送达分享和真正完成', () => {
+    const dataDir = makeTempDir();
+    const status = data => {
+      appendLifeJournal(dataDir, data, 'test', '2026-12-01');
+      return readLifeJournal(dataDir, 1)[0].status;
+    };
+    assert.equal(status({ mode: 'idle_rest_skip' }), '这次选择休息');
+    assert.equal(status({ checkpointSaved: true }), '进度已保存');
+    assert.equal(status({ shareSucceeded: true, taskCompleted: false }), '已分享，未结项');
+    assert.equal(status({ taskCompleted: true }), '已完成');
+    assert.equal(status({ budgetExhausted: true }), '工具额度用尽');
+    assert.equal(status({ budgetExhausted: true, checkpointSaved: true }), '工具额度用尽，已保存断点');
+  });
+
   await test('明确写出下一页坐标时也能识别续读，与自动续读、换稿和重读分开统计', async () => {
     const { desk, box, run } = fixture();
     const path = '幕.txt';

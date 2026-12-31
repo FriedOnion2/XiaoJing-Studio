@@ -168,7 +168,13 @@
   function card(title, meta, ...details) {
     const item = node('article');
     item.append(node('small', meta), node('h4', title));
-    for (const line of details.filter(Boolean)) item.append(node('p', line));
+    for (const line of details.filter(Boolean)) {
+      if (!Array.isArray(line)) { item.append(node('p', line)); continue; }
+      const row = node('p');
+      row.className = 'activity-counts';
+      for (const part of line) row.append(node('span', part));
+      item.append(row);
+    }
     return item;
   }
   function list(id, rows, empty, render) {
@@ -237,7 +243,8 @@
     for (const r of reflections) {
       const result = r.state === 'withdraw' ? '判断已撤回' : r.judgment || '仍在思考';
       notes.append(card(r.question, [stamp(r.updated), r.revisions && '修订 ' + r.revisions + ' 次'].filter(Boolean).join(' · '),
-        result, r.uses ? '本次判断 · 有效 ' + r.worked + ' · 无效 ' + r.failed + ' · 未定 ' + (r.uses - r.worked - r.failed) : '',
+        result, r.uses ? '手记中的尝试 · 有效 ' + r.worked + ' · 无效 ' + r.failed + ' · 未定 ' + (r.uses - r.worked - r.failed) : '',
+        r.rechecks && '复核 ' + r.rechecks + ' 次，按每次尝试的最新判断统计',
         r.lastChecked && '最近核对 · ' + stamp(r.lastChecked)));
     }
     root.replaceChildren(topics, notes);
@@ -312,16 +319,37 @@
       g.checkpoint?.nextAction && '下一步 · ' + g.checkpoint.nextAction,
       g.checkpoint?.artifacts?.join(' · ')));
   }
+  function countsLine(title, counts, labels) {
+    const parts = Object.entries(labels).filter(([k]) => counts?.[k] > 0)
+      .map(([k, label]) => label + ' ' + counts[k]);
+    return parts.length ? [title, ...parts] : '';
+  }
+  function toolIssues(u) {
+    if (!u?.toolFailures) return '';
+    const execution = u.toolFailures - (u.malformedCalls || 0) - (u.unknownTools || 0)
+      - (u.restrictedTools || 0) - (u.invalidArguments || 0);
+    return countsLine('工具问题', { ...u, execution }, { malformedCalls: '格式错误', unknownTools: '名称未知',
+      restrictedTools: '未开放', invalidArguments: '参数格式错误', execution: '执行失败' });
+  }
+  function readingCounts(u) {
+    if (!u) return '';
+    const resumed = n => n ? '（含跨轮 ' + n + '）' : '';
+    return ['工具 ' + u.used + ' / ' + u.limit, '阅读 ' + u.deskReads,
+      u.autoContinued != null && '自动续页 ' + u.autoContinued + resumed(u.resumedReads),
+      u.manualContinued && '按坐标续读 ' + u.manualContinued + resumed(u.manualResumed),
+      '重读 ' + u.repeatedPages, '发现变更 ' + u.changedFiles,
+      u.undeliveredReads && '未送达正文 ' + u.undeliveredReads].filter(Boolean);
+  }
   function renderLife({ entries }) {
     const today = new Date().toDateString();
     list('lifeTimeline', entries, '还没有自主活动记录', e => card(
-      e.chosenGoal || e.summary, (new Date(e.at).toDateString() === today ? '今天 · ' : '') + stamp(e.at),
-      e.chosenGoal && e.summary?.split(' · ').slice(1, e.toolUsage ? 2 : undefined).join(' · '),
-      e.toolUsage && '工具 ' + e.toolUsage.used + ' / ' + e.toolUsage.limit + ' · 阅读 ' + e.toolUsage.deskReads
-        + (e.toolUsage.autoContinued != null ? ' · 自动续页 ' + e.toolUsage.autoContinued
-          + (e.toolUsage.resumedReads ? '（含跨轮 ' + e.toolUsage.resumedReads + '）' : '') : '')
-        + ' · 重读 ' + e.toolUsage.repeatedPages + ' · 发现变更 ' + e.toolUsage.changedFiles,
-      e.artifacts?.join(' · '), e.nextPlan && '接下来 · ' + e.nextPlan, e.shareReason));
+      e.chosenGoal || e.status || e.summary, (new Date(e.at).toDateString() === today ? '今天 · ' : '') + stamp(e.at),
+      e.chosenGoal && (e.status || e.summary?.split(' · ').slice(1, e.toolUsage ? 2 : undefined).join(' · ')),
+      readingCounts(e.toolUsage),
+      toolIssues(e.toolUsage),
+      countsLine('成长手记', e.toolUsage?.growth, { hints: '提示', reads: '查阅', questions: '提问', reflections: '反思',
+        attempts: '尝试', rechecks: '复核', withdrawals: '撤回', duplicates: '重复未计', rejected: '操作未成功' }),
+      e.artifacts?.join(' · '), e.nextPlan && e.nextPlan !== e.chosenGoal && '计划中 · ' + e.nextPlan, e.shareReason));
   }
   function renderRequests({ requests }) {
     const labels = { pending: '待处理', approved: '已批准', rejected: '已拒绝' };

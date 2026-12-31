@@ -814,6 +814,9 @@ body.studio {
 #lifeTimeline { padding-left: 6px; }
 #lifeTimeline article { position: relative; border-left: 1px solid var(--edge); padding-left: 20px; }
 #lifeTimeline article::before { position: absolute; top: 20px; left: -3.5px; }
+#lifeTimeline .activity-counts { display: flex; flex-wrap: wrap; gap: 3px 14px; font-variant-numeric: tabular-nums; }
+#lifeTimeline .activity-counts span { white-space: nowrap; }
+#lifeTimeline .activity-counts span:first-child { color: var(--ocean); }
 @media (hover:hover) and (prefers-reduced-motion:no-preference) {
   #spaceGallery button:hover, .studio .btn-ghost:hover:not(:disabled) { transform: translateY(-2px); }
 }

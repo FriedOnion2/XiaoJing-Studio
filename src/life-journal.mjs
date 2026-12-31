@@ -14,6 +14,7 @@ const shareLabels = {
   daily_limit: '当天额度已满', cooldown: '仍在冷却', duplicate: '与最近分享重复',
   no_channel: '通道未开放', filtered: '内容已过滤', blocked: '分享受限',
   attachment_changed: '所选附件已变化或无法核验',
+  model_error: '模型未正常返回，未发送',
 };
 
 function shareOutcome(result) {
@@ -21,6 +22,7 @@ function shareOutcome(result) {
   if (!result.wantsToShare) return 'no_request';
   if (result.shareAllowed) return 'delivery_failed';
   const reason = result.entry?.pushSkipReason || '';
+  if (result.toolUsage?.stopReason === 'model_error') return 'model_error';
   if (/所选附件/.test(reason)) return 'attachment_changed';
   if (/静默/.test(reason)) return 'quiet';
   if (/想静静/.test(reason)) return 'privacy';
@@ -59,10 +61,14 @@ export function appendLifeJournal(dataDir, result, reason, at) {
     : toolUsage?.stopReason === 'repeated_tool' ? '工具结果重复，已暂停'
     : toolUsage?.stopReason === 'tool_error' ? '工具连续报错'
     : toolUsage?.stopReason === 'model_error' ? '模型未正常返回'
-    : result.budgetExhausted ? '工具额度用尽，已保存断点' : taskCompleted ? '已完成'
+    : result.mode === 'idle_rest_skip' ? '这次选择休息'
+    : result.budgetExhausted ? (result.checkpointSaved ? '工具额度用尽，已保存断点' : '工具额度用尽')
+    : taskCompleted ? '已完成' : result.checkpointSaved ? '进度已保存'
+    : shareSucceeded ? '已分享，未结项'
     : result.mode === 'error' ? '唤醒异常' : '未完成或休息';
   const row = {
-    at, reason, chosenGoal, toolsUsed, ...(toolUsage && { toolUsage }), taskCompleted, artifactsCreated, wantsToShare, shareAllowed, shareSucceeded,
+    at, reason, chosenGoal, status, checkpointSaved: Boolean(result.checkpointSaved), toolsUsed,
+    ...(toolUsage && { toolUsage }), taskCompleted, artifactsCreated, wantsToShare, shareAllowed, shareSucceeded,
     artifacts: (result.artifacts || []).map(label), nextPlan: label(result.nextPlan), shareDecision, shareCode, shareReason,
     summary: [chosenGoal || result.mode || '自主唤醒', status, toolsUsed.join('、')].filter(Boolean).join(' · '),
   };

@@ -997,12 +997,24 @@ export function createAutonomousLoop({
           ? '现在不宜打扰。想稍后分享时才用 send_owner_message 留稿。未提交的文字和作品只留给自己。'
           : '有真心想聊的发现时，可用 send_owner_message 自然分享。默认只发文字，想附图用 imagePath，想附本轮写出的文件用 artifactPath。',
       ].filter(Boolean).join('\n');
+      let hasResults = false;
       llmRes = await agentToolbox.runToolLoop({
         signal, scope: 'autonomous', maxSteps, creativeProjectId, creativeTitle: chosen?.title, currentGoal: chosen,
         projectContext: [chosen?.description, chosen?.checkpoint?.nextAction].filter(Boolean).join(' '), systemPrompt: promptPack.prompt, memoryGateContext: gateContext,
-        messages: [{ role: 'user', content: context }], llmChat: chat, scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
+        messages: [{ role: 'user', content: context }], scheduleWake: plan => { signal.throwIfAborted(); return scheduleWake(plan); }, lifeGoals,
+        async llmChat(request) {
+          try { return await chat(request); }
+          catch (error) {
+            signal.throwIfAborted();
+            if (!hasResults) throw error;
+            // Preserve earlier work and the last delivered page on a disconnect.
+            // The transport already logs failures. Keep its details out of the journal.
+            return { ok: false };
+          }
+        },
         onToolResult(row) {
           signal.throwIfAborted();
+          hasResults = true;
           for (const file of outputFiles(row)) written.add(file);
           if (project && row.creativeProjectId && row.creativeProjectId !== (project.creativeProjectId || project.id)) {
             project.creativeProjectId = row.creativeProjectId;
@@ -1046,8 +1058,12 @@ export function createAutonomousLoop({
       .flatMap(r => r.files || r.result?.artifacts || []));
     const outputs = new Set([...rows.flatMap(outputFiles), ...(llmRes.files || []).filter(file => !references.has(file))]);
     const artifacts = [...outputs].filter(file => file && (!taskLedger || taskLedger.verify(file).ok));
-    const saved = rows.findLast(r => r.ok && r.name === 'goal_manage' && r.action === 'checkpoint');
-    let target = chosen || saved?.result;
+    const saves = rows.filter(r => r.ok && r.name === 'goal_manage' && (r.savedCheckpoint || r.action === 'checkpoint'));
+    // Keep the same focus as runToolLoop. A later note on another goal must
+    // not redirect this round's reading positions, work or progress summary.
+    let target = chosen || saves.find(r => r.result?.status === 'active')?.result;
+    const saved = saves.some(r => r.result?.id === target?.id);
+    let checkpointSaved = saved;
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
     const pending = /\[\[(?:PENDING|REST)\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
     const goalText = [target?.title, target?.description, target?.checkpoint?.nextAction,
@@ -1069,7 +1085,8 @@ export function createAutonomousLoop({
     wake.selfSatisfaction = review?.result?.versions?.find(v => v.version === review.version)?.score ?? llmRes.selfSatisfaction;
     if (planning) {
       const round = chosen ? undefined : { rows, maxSteps, creativeProjectId: recordedProjectId };
-      if (budgetExhausted || llmRes.stalled || pending || !verified || (linked && !taskCompleted)) {
+      const interruptedWork = llmRes.ok === false && (artifacts.length || llmRes.reading?.length || target);
+      if (budgetExhausted || llmRes.stalled || pending || !verified || interruptedWork || (linked && !taskCompleted)) {
         const cp = current?.checkpoint;
         const checkpoint = {
           stepSummary: [cp?.stepSummary, llmRes.progressSummary?.slice(-400)].filter(Boolean).join('；').slice(-1200),
@@ -1082,7 +1099,11 @@ export function createAutonomousLoop({
           const input = { title: willExecuteProspective ? autonomyDecision.dueIntents[0].action : '继续上次自主活动',
             intentId: executedIntentId, description: '根据上次工具结果继续，避免重复执行。', checkpoint };
           target = lifeGoals.upsertCheckpoint(input, round);
-        } else if (current?.status === 'active') lifeGoals.saveCheckpoint(target.id, checkpoint, round);
+          checkpointSaved = true;
+        } else if (current?.status === 'active') {
+          lifeGoals.saveCheckpoint(target.id, checkpoint, round);
+          checkpointSaved = true;
+        }
       } else if (chosen && taskCompleted && current?.schedule.nextRunAt === chosen.schedule.nextRunAt) {
         lifeGoals.completeRun(chosen.id, clock());
       }
@@ -1093,6 +1114,13 @@ export function createAutonomousLoop({
       syncPlan();
     }
     if (target) wake.targetTaskId = target.id;
+    if (planning && llmRes.ok === false) {
+      // Keep verified work, but never send or defer a draft from an incomplete turn.
+      return { ok: false, mode: 'agent_wake', at: lastWakeAt, steps: llmRes.steps,
+        toolUsage: llmRes.toolUsage, toolsUsed: rows.map(row => row.name), chosenGoal: target?.title || '',
+        artifacts, artifactsCreated: artifacts.length > 0, checkpointSaved, wantsToShare: Boolean(outbound),
+        reason: '模型未正常返回', entry: { pushSkipReason: '模型未正常返回' } };
+    }
     if (taskCompleted && executedIntentId) personaAutonomy?.markIntentFired?.([executedIntentId]);
 
     const selected = outbound?.attachment;
@@ -1352,7 +1380,7 @@ export function createAutonomousLoop({
     }
     if (linked && outbound && shareAllowed) taskLedger.markDelivery(linked.id, (artifact ? artifactDelivered : biliDmPushed || qqPushed) ? 'delivered' : 'failed');
     const outcome = {
-      taskCompleted, artifactsCreated: artifacts.length > 0, artifacts, budgetExhausted,
+      taskCompleted, artifactsCreated: artifacts.length > 0, artifacts, budgetExhausted, checkpointSaved,
       ...(llmRes.toolUsage && { toolUsage: llmRes.toolUsage }),
       noShareChannel: !canSendQq && !canSendBiliDm,
       wantsToShare: planning ? Boolean(outbound) : Boolean(templateDriftBlocked || !wantsSilence),
