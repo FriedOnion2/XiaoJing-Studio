@@ -5,6 +5,7 @@
  *   3. Inner Thoughts Pool（Proactive Inner Thoughts）：后台隐式念头池（热度随时间衰减，攒够想说的话才开口）
  */
 import crypto from 'node:crypto';
+import { justMentioned, presentFeeling, selectionFor } from './memory-selection.mjs';
 import { analyzeTurnAffect } from './emotion-core.mjs';
 import { matchesViewerScope } from './memory-cache.mjs';
 import fs from 'node:fs';
@@ -51,16 +52,6 @@ function outsideScope(it, { viewer, scopeKey, scope, allowedScopes, channel }) {
   return !!key && !viewer.privateKeys?.includes(key) && key !== viewer.groupId;
 }
 
-function presentFeeling(query) {
-  return /^(?:唉[，,]?)?(?:我)?(?:今天|现在|刚刚|这会儿?)?(?:我)?(?:有点儿?|有些|很|太|好|挺|真|特别)?(?:累|疲惫|困|乏|难受|烦|难过|开心|低落|没精神|想休息)(?:了|啊|呀|哦|呢|啦|死了|透了)?[。.!！…~～]*$/u.test(query.trim());
-}
-
-function justMentioned(item, recent = []) {
-  const phrases = [item.text, item.body, item.line].filter(v => typeof v === 'string' && v.trim().length >= 7);
-  return phrases.length && Array.isArray(recent) && recent.slice(-6).some(m =>
-    m.role === 'assistant' && phrases.some(v => String(m.content || '').includes(v.trim())));
-}
-
 export function reconsiderMemoryItems(items = [], context = {}) {
   const { queryText = '', mood = '' } = context;
   const tone = context.tone || classifyConversationTone(queryText, mood);
@@ -78,8 +69,7 @@ export function reconsiderMemoryItems(items = [], context = {}) {
         !/再说|再讲|重复|重述|复述|记得|上次|回忆|之前/.test(queryText))) return decide('defer');
     if (/现在|今天|暂时|这会/.test(queryText) && /不想|不要|不喜欢/.test(queryText) && /喜欢|偏好/.test(body))
       return decide('background', '尊重当下意愿，保留改变主意的空间。');
-    if (it.topic?.length >= 2 && /上次|记得|回忆|之前/.test(queryText) &&
-        context.focusedTopics?.length && !context.focusedTopics.includes(it.topic)) return decide('defer');
+
     // A method that failed is relevant to the same task. Keep the full text for
     // forbidden-topic checks above and retain the ordinary gate for personal distress.
     const affectText = context.proceduralRecall ? body.replace(/失败|报错|故障/g, '') : body;
@@ -110,13 +100,18 @@ export function gateChatMemory(recalled, blocks, context) {
   const forbiddenTopics = [...asList(context.forbiddenTopics), ...asList(recalled.forbiddenTopics),
     ...items.filter(it => it.doNotMention || it.payload?.doNotMention).flatMap(it => [it.title, it.body, it.text, it.topic, it.payload?.text]).filter(Boolean)];
   const affect = analyzeTurnAffect({ text: context.queryText, recentMessages: context.recentMessages });
-  const focusedTopics = items.map(it => it.topic).filter(t => typeof t === 'string' && t.length >= 2 && context.queryText?.includes(t));
-  const ctx = { ...context, focusedTopics, forbiddenTopics, affect };
-  const decisions = reconsiderMemoryItems(items, ctx);
-  const usedIds = decisions.filter(d => d.text && ['mention','background'].includes(d.decision)).map(d => d.id);
-  const gated = reconsiderContextBlocks({ ...blocks,
-    resources: recalled.resources?.join('\n') || (!items.length ? recalled.text : ''),
-  }, ctx);
+  const pick = selectionFor(context.queryText, items, sharedTopic);
+  const ctx = { ...context, forbiddenTopics, affect };
+  const decisions = reconsiderMemoryItems(items, ctx).map((d, i) =>
+    d.decision === 'reject' || pick.allows(items[i]) ? d : { id: d.id, decision: 'defer', text: '' });
+  const usedIds = decisions.filter(d => d.text && d.decision === 'mention' && d.id).map(d => d.id);
+  const resources = recalled.resources?.filter(pick.relevant).join('\n') || (!items.length && recalled.text && pick.relevant(recalled.text) ? recalled.text : '');
+  const gated = reconsiderContextBlocks({ ...blocks, resources }, ctx);
+  for (const key of ['semanticObs', 'browseDigest', 'openLoops', 'crossDigest', 'vaultBridge']) {
+    if (gated[key] && !pick.relevant(gated[key])) gated[key] = '';
+  }
+  const discussingInterests = gated.browseDigest || /兴趣|感兴趣|好奇|你(?:自己)?喜欢/.test(context.queryText);
+  if (gated.interestSelf && !(discussingInterests ? pick.permitted : pick.relevant)(gated.interestSelf)) gated.interestSelf = '';
   const guidance = affect.disturbLevel === 'quiet' ? '老爹想静静，简短回应后留空间，不追问。'
     : affect.disturbLevel === 'low' ? '可能在苦笑或隐忍，温和接住情绪，不庆祝、不追问。' : '';
   const text = [...new Set([guidance, ...Object.values(gated), ...decisions.map(d => d.text)].filter(Boolean))].join('\n\n');

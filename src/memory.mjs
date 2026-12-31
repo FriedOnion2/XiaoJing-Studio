@@ -929,7 +929,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         seen.add(it.id);
         pickedItems.push({
           id: it.id,
-          ...(deferHeatRecord ? { line, doNotMention: !!p.doNotMention, tags: p.tags } : {}),
+          ...(deferHeatRecord ? { line, doNotMention: !!p.doNotMention, tags: p.tags,
+            ...(headerText.includes('锚点') && !directScores.has(it.id) && { anchorOnly: true }),
+            ...((entry.vecScore || directScores.get(it.id)?.vecScore) > 0 && { semanticMatch: true }) } : {}),
           ...(p.temporary ? { temporary: true, validFrom: p.validFrom } : {}),
           score: entry.score ?? 1,
           title,
