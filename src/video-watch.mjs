@@ -259,7 +259,8 @@ export function createVideoWatchService({
     }
   }
 
-  async function watchBiliDash({ bvid, cid, title = '', author = '', durationSec = 0, headers = {}, needAudio = true, needVideo = true, channel = 'system', correlationId = '' } = {}) {
+  async function watchBiliDash({ bvid, cid, title = '', author = '', durationSec = 0, headers = {}, needAudio = true, needVideo = true, channel = 'system', correlationId = '', assertTarget } = {}) {
+    assertTarget?.({ title, author });
     if (!bvid || !cid || !getFfmpeg()) return { ok: false, transcript: '', visualSummary: '' };
     ensureDomesticNoProxy();
     const api = `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(String(cid))}&qn=32&fnval=16&fourk=0`;
@@ -277,17 +278,21 @@ export function createVideoWatchService({
       let visionModel = '';
       const dlHeaders = { referer: 'https://www.bilibili.com/', ...headers };
       if (needAudio && audioUrl) {
+        assertTarget?.({ title, author, url: audioUrl });
         const audioFile = path.join(tmpDir, 'audio.m4s');
         if (await downloadStreamLimited(audioUrl, audioFile, { headers: dlHeaders, maxBytes: 12 * 1024 * 1024 }).catch(() => false)) {
+          assertTarget?.({ title, author });
           const asr = await transcribeAudioVia8096(audioFile, { durationSec });
           if (asr.ok) transcript = asr.transcript;
         }
       }
       if (needVideo && videoUrl && visionEngine?.describeImages) {
+        assertTarget?.({ title, author, text: transcript, url: videoUrl });
         const videoFile = path.join(tmpDir, 'video.m4s');
         const gridPng = path.join(tmpDir, 'grid-3x3.png');
         if (await downloadStreamLimited(videoUrl, videoFile, { headers: dlHeaders, maxBytes: 18 * 1024 * 1024 }).catch(() => false)) {
           if (await buildStoryboardGrid(videoFile, gridPng, { durationSec }).catch(() => false)) {
+            assertTarget?.({ title, author, text: transcript });
             const vis = await visionEngine.describeImages({
               localFiles: [gridPng],
               prompt: `这是 B 站视频《${title}》（UP:${author}，时长 ${formatMmSs(durationSec)}）按时间顺序抽取的 3×3 高清关键帧分镜（左上到右下）。请抓住核心主题、画面重点细节/文字/反差或情绪氛围（220字内，纯文本，看不清绝不编造）。`,
@@ -299,6 +304,7 @@ export function createVideoWatchService({
         }
       }
       if (transcript || visualSummary) {
+        assertTarget?.({ title, author, text: transcript, visualSummary });
         saveVideoResource({ sourceId: bvid, title, author, durationSec, visualSummary, transcript });
       }
       return { ok: Boolean(transcript || visualSummary), transcript, visualSummary, visionModel };

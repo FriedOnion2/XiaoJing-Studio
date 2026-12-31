@@ -29,6 +29,7 @@ export function buildEgoInteractiveScript({ url, scrollSteps = 3, followOneLink 
     `  const page = task.page("p1");`,
     `  await page.goto(${JSON.stringify(url)});`,
     `  await new Promise((r) => setTimeout(r, ${pause}));`,
+    `  out.finalUrl = await page.evaluate(() => location.href);`,
     `  const gate = await page.evaluate(() => {`,
     `    const t = (document.body?.innerText || "").slice(0, 2000);`,
     `    const blocked = /captcha|verify you are human|人机验证|安全验证|拖动滑块|请先登录以查看/i.test(t) && t.length < 900;`,
@@ -124,8 +125,11 @@ export function createEgoExplorer({
     captureScreenshot = true,
     waitMs = 2500,
     timeoutMs = 90000,
+    guard,
   } = {}) {
+    guard?.assertTarget(url);
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
+    guard?.assertTarget(safeUrl.href);
     const egoBin = findEgoBrowser();
     if (!egoBin && spawnImpl === spawn) {
       throw new Error('未检测到本机 ego-browser.exe');
@@ -135,8 +139,8 @@ export function createEgoExplorer({
     const script = buildEgoInteractiveScript({
       url: safeUrl.href,
       scrollSteps,
-      followOneLink,
-      followLinks,
+      followOneLink: !guard && followOneLink,
+      followLinks: guard ? 0 : followLinks,
       screenshotPath: shotMeta?.fullPath || '',
       waitMs,
     });
@@ -176,6 +180,38 @@ export function createEgoExplorer({
       try { child.stdin?.write(`${script}\n`, 'utf8'); child.stdin?.end(); } catch {}
     });
 
+    if (guard) {
+      try {
+        Object.assign(rawResult, guard.filterResult(rawResult));
+        // The child has no access to live settings. Only the parent may pick
+        // another page, after the previous result has been checked.
+        const limit = Math.min(3, Math.max(0, Number(followLinks) || (followOneLink ? 1 : 0)));
+        const visited = new Set([safeUrl.href, rawResult.finalUrl]);
+        const followed = [];
+        for (const link of rawResult.links || []) {
+          if (rawResult.needsHuman || followed.length >= limit) break;
+          let target;
+          try { target = new URL(link.url); } catch { continue; }
+          if (target.origin !== safeUrl.origin || target.username || target.password || visited.has(target.href) ||
+              /login|signin|passport|logout/i.test(target.href) || !guard.snapshot()(link)) continue;
+          visited.add(target.href);
+          const sub = await exploreInteractive({ url: target.href, guard, captureScreenshot: false,
+            scrollSteps: 0, waitMs, timeoutMs });
+          guard.assertTarget(rawResult);
+          if (sub.needsHuman) break;
+          if (sub.ok) followed.push({ title: sub.digest.title, url: sub.digest.url,
+            text: sub.digest.excerpt || sub.digest.coreSummary || '' });
+        }
+        rawResult.followedList = followed.filter(guard.snapshot());
+        rawResult.followed = rawResult.followedList[0] || null;
+        Object.assign(rawResult, guard.filterResult(rawResult));
+      } catch (err) {
+        if (rawResult.screenshotSaved && shotMeta?.fullPath) {
+          try { fs.unlinkSync(shotMeta.fullPath); } catch {}
+        }
+        throw err;
+      }
+    }
     if (rawResult.needsHuman) {
       traceHub?.record({ channel: 'system', stage: 'filtered', level: 'warn', summary: `Ego 探索遇人工门禁：${rawResult.reason}` });
       humanVerify?.recordStudioNeedHuman?.({ url: safeUrl.href, title: rawResult.title || safeUrl.hostname, reason: rawResult.reason, reasonCode: 'captcha' });

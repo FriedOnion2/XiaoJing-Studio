@@ -170,9 +170,11 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
   }
 
   /** 深度看视频：封面图 + 官方进度条多帧画面雪碧图（覆盖整段视频） + 高赞热评 + 视觉理解 */
-  async function fetchVideoRichContext(bvidInput, { visionEngine = null, channel = 'system', correlationId = '', allowAuthenticated = true } = {}) {
+  async function fetchVideoRichContext(bvidInput, { visionEngine = null, channel = 'system', correlationId = '', allowAuthenticated = true, assertTarget } = {}) {
+    assertTarget?.();
     const base = await fetchVideoDetail(bvidInput, { allowAuthenticated });
     const v = base.video;
+    assertTarget?.(v);
     const reqHeaders = resolveBiliHeaders(allowAuthenticated);
 
     let storyboardUrls = [];
@@ -190,6 +192,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     } catch {}
 
     let hotComments = [];
+    assertTarget?.(v);
     if (v.aid) {
       try {
         const rpRes = await fetchImpl(`https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(String(v.aid))}&sort=2&ps=10`, {
@@ -209,6 +212,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     }
 
     let danmakuSample = [];
+    assertTarget?.({ ...v, text: hotComments.join('\n') });
     if (v.cid) {
       try {
         const dmRes = await fetchImpl(`https://comment.bilibili.com/${encodeURIComponent(String(v.cid))}.xml`, {
@@ -230,6 +234,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
     }
 
     let transcriptSnippet = '';
+    assertTarget?.({ ...v, text: danmakuSample.join('\n') });
     if (v.cid && v.bvid) {
       try {
         const plRes = await fetchImpl(`https://api.bilibili.com/x/player/wbi/v2?bvid=${encodeURIComponent(v.bvid)}&cid=${encodeURIComponent(String(v.cid))}`, {
@@ -242,7 +247,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
           const subUrl = subUrlRaw.startsWith('//') ? `https:${subUrlRaw}` : subUrlRaw;
           if (/^https:\/\//i.test(subUrl)) {
             const { res: subRes } = await safeFetchPublic(subUrl, {
-              fetchImpl, lookupImpl, headers: { 'user-agent': UA }, timeoutMs: 6000,
+              fetchImpl, lookupImpl, assertTarget, headers: { 'user-agent': UA }, timeoutMs: 6000,
             });
             if (subRes.ok) {
               const subJson = await subRes.json().catch(() => ({}));
@@ -251,16 +256,20 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
             }
           }
         }
-      } catch {}
+      } catch (err) { if (err.code === 'EXPLORATION_STOPPED') throw err; }
     }
 
     let visualSummary = '';
+    const checkVideo = () => assertTarget?.({ ...v, visualSummary,
+      text: [transcriptSnippet, ...hotComments, ...danmakuSample].join('\n') });
+    checkVideo();
     let visionModel = '';
     let watchMode = 'storyboard';
     const canDeepDash = Boolean(videoWatcher?.watchBiliDash && v.cid && v.bvid && (!transcriptSnippet || !storyboardUrls.length || allowAuthenticated));
     if (canDeepDash) {
       try {
         const dashRes = await videoWatcher.watchBiliDash({
+          assertTarget,
           bvid: v.bvid,
           cid: v.cid,
           title: v.title,
@@ -280,11 +289,13 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
             watchMode = 'dash_ffmpeg';
           }
         }
-      } catch {}
+      } catch (err) { if (err.code === 'EXPLORATION_STOPPED') throw err; }
     }
 
+    checkVideo();
     const mediaUrls = [v.pic, ...storyboardUrls].filter(Boolean).slice(0, 3);
     if (!visualSummary && visionEngine?.describeImages && mediaUrls.length) {
+      for (const url of mediaUrls) assertTarget?.(url);
       const vis = await visionEngine.describeImages({
         urls: mediaUrls,
         headers: { referer: 'https://www.bilibili.com/' },
@@ -297,6 +308,7 @@ export function createBiliExplorer(traceHub, { fetchImpl = globalThis.fetch, hom
         visionModel = vis.model || '';
       }
     }
+    checkVideo();
     if (watchMode !== 'dash_ffmpeg' && (transcriptSnippet || visualSummary)) {
       try {
         videoWatcher?.saveVideoResource?.({

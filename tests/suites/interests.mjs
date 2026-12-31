@@ -516,14 +516,23 @@ export async function registerInterestTests(test) {
   await test('等待补充时发生的搁置也生效，补充和冷却重排不主动复活暂停项', async () => {
     const start = Promise.withResolvers(), finish = Promise.withResolvers();
     const { loop, seed, pause, dataDir, calls } = setup({
-      llmEngine: { chat: async () => { start.resolve(); return finish.promise; } },
+      llmEngine: { chat: async ({ system, messages }) => {
+        if (system.includes('知识卡片')) {
+          assert.doesNotMatch(messages[0].content, /原文缓存|纸艺/);
+          return { text: '铅笔的线条' };
+        }
+        start.resolve();
+        return finish.promise;
+      } },
     });
     seed([]);
     const running = loop.runCuriosityCycle({ useLlm: true });
     await start.promise;
     pause('纸艺');
     finish.resolve({ text: '[{"topic":"纸艺"},{"topic":"铅笔"}]' });
-    assert.equal((await running).topic, '铅笔');
+    const result = await running;
+    assert.equal(result.topic, '铅笔');
+    assert.equal(result.cardText, '铅笔的线条');
     assert.deepEqual(calls, ['铅笔']);
     assert.ok(!loop.loadGraph().topics.some(t => t.topic === '纸艺'));
     fs.writeFileSync(path.join(dataDir, 'interest-graph.json'), JSON.stringify({ topics: [

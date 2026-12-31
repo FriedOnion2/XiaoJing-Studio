@@ -11,7 +11,7 @@ import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 
 import { createInterestHistory } from './interest-history.mjs';
-import { topicKey, automaticFilter } from './interest-policy.mjs';
+import { topicKey, automaticFilter, explorationGuard } from './interest-policy.mjs';
 
 const DEFAULT_GRAPH = {
   qualityAllowlist: [
@@ -207,7 +207,8 @@ export function createInterestLoop({
   async function replenish({ useLlm = false, signal } = {}) {
     const added = [];
     const cfg = configStore.load();
-    const stopped = () => signal?.aborted || configStore.load().explore?.enabled === false;
+    const guard = explorationGuard({ configStore, automaticTopics, signal });
+    const stopped = () => !guard.snapshot()();
     const decline = { added, declined: true };
     if (stopped()) return decline;
 
@@ -254,9 +255,11 @@ export function createInterestLoop({
       for (const feed of feeds) {
         if (stopped()) return decline;
         if (added.length >= 8) break;
-        if (!feed?.url) continue;
+        if (!feed?.url || !guard.snapshot()(feed)) continue;
         let result;
-        try { result = await webExplorer.readRss({ url: feed.url, limit: 8 }); } catch { continue; }
+        try {
+          result = guard.filterResult(await webExplorer.readRss({ url: feed.url, limit: 8, assertTarget: guard.assertTarget }));
+        } catch { continue; }
         if (stopped()) return decline;
         const graph = loadGraph(), allowed = automaticTopics(graph);
         const known = new Set(graph.topics.map(t => topicKey(t.topic)));
@@ -300,7 +303,8 @@ export function createInterestLoop({
 
   function nextTopic() {
     const graph = loadGraph(), allowed = automaticTopics(graph);
-    return graph.topics.filter(t => t.status === 'queued' && allowed(t.topic))
+    const eligible = explorationGuard({ configStore, automaticTopics: () => allowed }).snapshot();
+    return graph.topics.filter(t => t.status === 'queued' && allowed(t.topic) && eligible(t))
       .sort((a, b) => (b.priority || 0) - (a.priority || 0))[0];
   }
 
@@ -309,6 +313,7 @@ export function createInterestLoop({
     if (signal?.aborted || configStore.load().explore?.enabled === false) return skip('disabled');
     const requested = String(options.topic || '').trim();
     const automatic = !requested || options.automatic === true;
+    if (automatic && configStore.load().autonomous?.autoBrowseOnWake === false) return skip('disabled');
     let chosen = requested ? { topic: requested } : nextTopic();
     if (!chosen && options.autoReplenish !== false) {
       if (curiosityInFlight.has(emptyQueue)) throw Error('正在探索队列，请勿重复并发触发');
@@ -322,25 +327,33 @@ export function createInterestLoop({
     if (!chosen) return skip('no_candidates');
 
     const key = topicKey(chosen.topic);
+    const guard = automatic ? explorationGuard({ configStore, automaticTopics, signal, request: { query: chosen.topic, seedUrl: chosen.seedUrl } }) : null;
     const stopped = () => {
       if (signal?.aborted || configStore.load().explore?.enabled === false) return true;
       if (!automatic) return false;
       const graph = loadGraph();
-      return !automaticTopics(graph)(chosen.topic)
+      return !guard.snapshot()()
         || Boolean(chosen.id && !graph.topics.some(t => t.id === chosen.id && t.status === 'queued' && topicKey(t.topic) === key));
     };
     if (stopped()) return unavailable();
     if (curiosityInFlight.has(key)) throw Error('正在探索主题：' + chosen.topic + '，请勿重复并发触发');
     curiosityInFlight.add(key);
     try {
-      return await runCuriosityCycleCore(chosen, options, stopped, automatic);
+      return await runCuriosityCycleCore(chosen, options, stopped, guard);
+    } catch (err) {
+      if (err.code === 'EXPLORATION_STOPPED') return unavailable();
+      throw err;
     } finally { curiosityInFlight.delete(key); }
   }
 
   async function runCuriosityCycleCore(chosen, {
     sourceHint = '', useLlm = false, useEgo = false, saveToMemory = true, signal,
-  }, stopped, automatic) {
+  }, stopped, guard) {
     const g = loadGraph();
+    const automatic = Boolean(guard);
+    const checked = guard ? { assertTarget: guard.assertTarget } : {};
+    const eligible = item => !guard || guard.snapshot()(item);
+    const clean = result => guard ? guard.filterResult(result) : result;
 
     const hint = sourceHint || chosen.sourceHint || 'auto';
     const isAuthSource = ['wikipedia', 'arxiv', 'openalex', 'github', 'bangumi'].includes(hint);
@@ -358,13 +371,13 @@ export function createInterestLoop({
       usedChannel = `authority:${hint}`;
       if (!rawHits.length && webExplorer?.search) {
         try {
-          const fb = await webExplorer.search({ query: chosen.topic, maxResults: 10 });
+          const fb = await webExplorer.search({ query: chosen.topic, maxResults: 10, ...checked });
           rawHits = fb.results || [];
           usedChannel = `web:${fb.engine}`;
         } catch {}
       }
     } else {
-      const res = await webExplorer.search({ query: chosen.topic, maxResults: 10 });
+      const res = await webExplorer.search({ query: chosen.topic, maxResults: 10, ...checked });
       rawHits = res.results || [];
       usedChannel = `web:${res.engine}`;
     }
@@ -372,14 +385,14 @@ export function createInterestLoop({
     if (stopped()) return unavailable();
     const availableHits = hits => {
       if (!automatic) return hits;
-      const allowed = automaticTopics();
-      return hits.filter(item => !item.title || allowed(item.title));
+      return hits.filter(guard.snapshot());
     };
     let filtered = scoreAndFilterCandidates(availableHits(rawHits), {
       allowlist: g.qualityAllowlist,
       denylist: g.lowQualityDenylist,
     }).slice(0, 6);
 
+    if (!filtered.length && rawHits.length && !availableHits(rawHits).length) return unavailable();
     if (!filtered.length && webExplorer?.search) {
       const rawTopic = String(chosen.topic || '').trim();
       const slashParts = rawTopic.split(/[\/／]+/).map((s) => s.trim()).filter(Boolean);
@@ -394,7 +407,7 @@ export function createInterestLoop({
       }
       if (broadQuery && broadQuery !== rawTopic && (!automatic || canExploreAutomatically(broadQuery))) {
         try {
-          const retryRes = await webExplorer.search({ query: broadQuery, maxResults: 10 });
+          const retryRes = await webExplorer.search({ query: broadQuery, maxResults: 10, ...checked });
           if (stopped()) return unavailable();
           const retryFiltered = scoreAndFilterCandidates(availableHits(retryRes.results || []), {
             allowlist: g.qualityAllowlist,
@@ -453,6 +466,7 @@ export function createInterestLoop({
     let digest = null;
     for (let ci = 0; ci < filtered.length; ci += 1) {
       const cand = filtered[ci];
+      if (!eligible(cand)) continue;
       let candDigest = null;
       const biliBvMatch = /bilibili\.com\/video\/(BV[0-9A-Za-z]{8,14})/i.exec(String(cand.url || ''));
       if (biliBvMatch && biliExplorer?.fetchVideoRichContext) {
@@ -460,8 +474,10 @@ export function createInterestLoop({
           const rich = await biliExplorer.fetchVideoRichContext(biliBvMatch[1], {
             visionEngine,
             channel: 'autonomous',
+            ...checked,
           });
           if (stopped()) return unavailable();
+          if (!eligible(rich) || !eligible(rich?.video) || !eligible(rich?.detail) || !eligible(cand)) continue;
           if (rich?.ok && rich.summaryText && rich.summaryText.length >= 80) {
             candDigest = exploreCache.spillAndSummarize({
               title: rich.detail?.title || cand.title || chosen.topic,
@@ -471,48 +487,52 @@ export function createInterestLoop({
               links: [],
             });
           }
-        } catch {}
+        } catch (err) { if (err.code === 'EXPLORATION_STOPPED') continue; }
       }
       if (stopped()) return unavailable();
       if (!candDigest && useEgo && cand.url) {
         try {
-          const egoRes = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 3, followOneLink: true, captureScreenshot: false });
-          if (egoRes.ok) candDigest = egoRes.digest;
-        } catch {}
+          const egoRes = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 3, followOneLink: true, captureScreenshot: false, guard });
+          if (egoRes.ok) candDigest = clean(egoRes.digest);
+        } catch (err) { if (err.code === 'EXPLORATION_STOPPED') continue; }
       }
       if (stopped()) return unavailable();
+      if (!eligible(cand)) continue;
       if (!candDigest) {
         let rawText = `${cand.title}\n${cand.snippet || ''}`;
         let links = [];
         let pageImages = [];
         if (!usedChannel.startsWith('authority:') && cand.url) {
           try {
-            const page = await webExplorer.readPage({ url: cand.url, renderJs: false, maxChars: 12000 });
+            const page = clean(await webExplorer.readPage({ url: cand.url, renderJs: false, maxChars: 12000, ...checked }));
             if (stopped()) return unavailable();
             rawText = page.text || rawText;
             links = page.links || [];
             pageImages = Array.isArray(page.images) ? page.images : [];
             const extLink = links.find((l) => l?.url && l.url !== cand.url && !isLowValueFollowLink(l.url) && !g.lowQualityDenylist.some(d => sourceMatches(l.url, d)));
-            if (extLink && rawText.length >= 300 && (!automatic || !extLink.text || canExploreAutomatically(extLink.text))) {
+            if (extLink && rawText.length >= 300 && eligible(cand) && eligible(extLink)) {
               try {
-                const subPage = await webExplorer.readPage({ url: extLink.url, renderJs: false, maxChars: 4500, autoEgoFallback: false });
+                const subPage = clean(await webExplorer.readPage({ url: extLink.url, renderJs: false, maxChars: 4500, autoEgoFallback: false, ...checked }));
                 if (subPage?.text && subPage.text.length >= 200) {
                   rawText = `${rawText}\n\n--- 顺链延伸阅读：${subPage.title || extLink.text} (${extLink.url}) ---\n${subPage.text}`;
                 }
               } catch {}
             }
-          } catch {}
+          } catch (err) { if (err.code === 'EXPLORATION_STOPPED') continue; }
           if (stopped()) return unavailable();
+          if (!eligible(cand) || !eligible({ text: rawText })) continue;
           if (rawText.length < 300 && egoExplorer?.exploreInteractive) {
             try {
-              const egoFallback = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 3, followOneLink: true, captureScreenshot: false });
-              if (egoFallback?.ok && egoFallback.digest) candDigest = egoFallback.digest;
-            } catch {}
+              const egoFallback = await egoExplorer.exploreInteractive({ url: cand.url, scrollSteps: 3, followOneLink: true, captureScreenshot: false, guard });
+              if (egoFallback?.ok && egoFallback.digest) candDigest = clean(egoFallback.digest);
+            } catch (err) { if (err.code === 'EXPLORATION_STOPPED') continue; }
           }
         }
         if (stopped()) return unavailable();
         if (!candDigest) {
           const cfg = configStore.load();
+          if (!eligible(cand) || !eligible({ text: rawText })) continue;
+          pageImages = clean({ images: pageImages }).images;
           if (pageImages.length && visionEngine?.describeImages && cfg.vision?.enabled !== false && cfg.vision?.enableInBrowse !== false) {
             try {
               const vis = await visionEngine.describeImages({
@@ -526,30 +546,34 @@ export function createInterestLoop({
             } catch {}
           }
           if (stopped()) return unavailable();
+          if (!eligible(cand) || !eligible({ text: rawText })) continue;
           candDigest = exploreCache.spillAndSummarize({
             title: cand.title || chosen.topic,
             url: cand.url || '',
             source: usedChannel,
             rawText,
-            links,
+            links: clean({ links }).links,
           });
         }
       }
+      if (!eligible(candDigest)) continue;
       const preview = `${candDigest?.coreSummary || ''} ${(candDigest?.keyFacts || []).join(' ')}`;
       if (!digest) { top = cand; digest = candDigest; }
       if (!looksBlockedOrThin(preview)) { top = cand; digest = candDigest; break; }
     }
 
     // 3. 提炼 ≤200 字知识卡片（可选调用模型，默认零费用结构化提炼）
-    if (stopped()) return unavailable();
+    if (!digest || stopped() || !eligible(top)) return unavailable();
+    digest = clean(digest);
     const confidence = usedChannel.startsWith('authority:') || top.trusted ? 0.85 : 0.7;
     let cardText = `${digest.coreSummary}${digest.keyFacts[1] ? `；${digest.keyFacts[1]}` : ''}`.slice(0, 200);
     if (useLlm && llmEngine) {
       try {
         const cfg = configStore.load();
-        const llmInput = digest.excerpt
-          ? `${digest.compactText}\n\n【清洗后正文摘录】\n${digest.excerpt}`
-          : digest.compactText;
+        // compactText also contains a local cache path. Only send public fields.
+        const llmInput = [digest.title || top.title, digest.coreSummary, ...(digest.keyFacts || []),
+          digest.excerpt && '【清洗后正文摘录】\n' + digest.excerpt].filter(Boolean).join('\n');
+        guard?.assertTarget({ text: llmInput });
         const llmRes = await llmEngine.chat({
           channel: 'autonomous',
           role: cfg.thinking?.applyToInterest !== false ? 'thinking' : 'chat',
@@ -558,11 +582,11 @@ export function createInterestLoop({
           stream: false, signal,
         });
         if (llmRes.text?.trim()) cardText = llmRes.text.trim().slice(0, 200);
-      } catch {}
+      } catch (err) { if (err.code === 'EXPLORATION_STOPPED') return unavailable(); }
     }
 
     // 4. 落盘 knowledge-cards.md、DAILY-BROWSE-YYYY-MM-DD.md 与共享记忆库
-    if (stopped()) return unavailable();
+    if (stopped() || !eligible(top) || !eligible({ text: cardText }) || !eligible(digest)) return unavailable();
     const stamp = new Date(clock()).toISOString().slice(0, 16).replace('T', ' ');
     const mdLine = `- [${stamp} | ${usedChannel} | 可信度 ${confidence}] **${chosen.topic}** → ${cardText}（来源：${top.url || '无'} · 缓存：${digest.cacheFile}）\n`;
     fs.appendFileSync(cardsFile, mdLine, 'utf8');
@@ -626,7 +650,7 @@ export function createInterestLoop({
       topic: chosen.topic,
       picked: { title: top.title || chosen.topic, url: top.url || '' },
       channel: usedChannel,
-      candidates: filtered,
+      candidates: availableHits(filtered),
       digest,
       cardText,
       confidence,

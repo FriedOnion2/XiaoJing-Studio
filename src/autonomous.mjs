@@ -3,6 +3,7 @@ import { createRecallUsage } from './recall-usage.mjs';
 import { createOutboxDrafts, draftAppearsIn, selectArtifact, attachmentOptions, isImageArtifact } from './outbox-drafts.mjs';
 import { createLifeDecisionHistory } from './life-decision.mjs';
 import { createLifeGoals, acceptsGoalWork } from './life-goals.mjs';
+import { explorationGuard } from './interest-policy.mjs';
 import { defaultActivity, defaultDescription, defaultNext } from './project-brief.mjs';
 import { appendLifeJournal } from './life-journal.mjs';
 /**
@@ -231,7 +232,8 @@ export function createAutonomousLoop({
   }
 
   async function browseBiliCandidates(corrId, signal) {
-    const disabled = () => signal.aborted || configStore.load().explore?.enabled === false;
+    const guard = explorationGuard({ configStore, automaticTopics: interestLoop?.automaticTopics, signal, channel: 'bili' });
+    const disabled = () => !guard.snapshot()();
     if (!biliExplorer || disabled()) return [];
     const allowedNow = () => interestLoop?.automaticTopics?.() || (() => true);
     const seenSet = new Set(readBiliSeen().seenBvids);
@@ -261,19 +263,26 @@ export function createAutonomousLoop({
     if (disabled()) return [];
     const detailed = [];
     const allowed = allowedNow();
-    const candidate = pool.find(v => (!v.interestKeyword || allowed(v.interestKeyword)) && allowed(v.title));
+    const eligible = guard.snapshot();
+    const candidate = pool.find(v => (!v.interestKeyword || allowed(v.interestKeyword)) && allowed(v.title) && eligible(v));
     if (candidate) {
       const { interestKeyword, ...item } = candidate;
       let video;
       try {
         const d = biliExplorer.fetchVideoRichContext
-          ? await biliExplorer.fetchVideoRichContext(item.bvid, { visionEngine: useVideoVision, channel: 'autonomous', correlationId: corrId })
+          ? await biliExplorer.fetchVideoRichContext(item.bvid, { visionEngine: useVideoVision, channel: 'autonomous', correlationId: corrId,
+            assertTarget: guard.assertTarget })
           : await biliExplorer.fetchVideoDetail(item.bvid);
+        guard.assertTarget(d);
         video = d?.video;
-      } catch { video = item; }
+      } catch (err) {
+        if (err.code === 'EXPLORATION_STOPPED') return [];
+        video = item;
+      }
       if (disabled()) return [];
       const stillAllowed = allowedNow();
-      if (video && stillAllowed(item.title) && stillAllowed(video.title) && (!interestKeyword || stillAllowed(interestKeyword)))
+      if (video && guard.snapshot()(video) && guard.snapshot()(item) && stillAllowed(item.title) && stillAllowed(video.title) &&
+          (!interestKeyword || stillAllowed(interestKeyword)))
         detailed.push(video);
     }
     if (detailed.length) {
@@ -551,9 +560,11 @@ export function createAutonomousLoop({
         : Boolean((fromTimer || useLlm) && autoBiliAllowed && !isWebSpotlight));
 
     let verifyRetryResult = null;
-    if (!quietNow && humanVerify?.retryPendingReads) {
+    if (!quietNow && withBrowse !== false && autoBrowseAllowed && humanVerify?.retryPendingReads) {
       try {
-        verifyRetryResult = await humanVerify.retryPendingReads({ limit: 6 });
+        const guard = explorationGuard({ configStore, initial: cfg, automaticTopics: interestLoop?.automaticTopics, signal });
+        guard.assertTarget();
+        verifyRetryResult = await humanVerify.retryPendingReads({ limit: 6, guard });
       } catch {}
     }
 

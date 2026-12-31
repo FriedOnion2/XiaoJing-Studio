@@ -124,22 +124,28 @@ export async function safeFetchPublic(rawUrl, {
   headers = {},
   timeoutMs = 10000,
   maxRedirects = 4,
+  assertTarget,
 } = {}) {
+  assertTarget?.(rawUrl);
   let currentUrl = (await assertSafePublicUrl(rawUrl, { lookupImpl })).href;
   let activeHeaders = { ...(headers || {}) };
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    assertTarget?.(currentUrl);
     const res = await fetchImpl(currentUrl, {
       method,
       headers: activeHeaders,
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     });
+    try { assertTarget?.(res.url || currentUrl); }
+    catch (err) { try { await res.body?.cancel?.(); } catch {} throw err; }
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers?.get?.('location') || '';
       try { await res.body?.cancel?.(); } catch {}
       if (!loc) return { res, finalUrl: res.url || currentUrl };
       if (hop >= maxRedirects) throw new Error('重定向次数过多');
       const nextUrl = new URL(loc, currentUrl).href;
+      assertTarget?.(nextUrl);
       const safeNext = await assertSafePublicUrl(nextUrl, { lookupImpl });
       if (safeNext.origin !== new URL(currentUrl).origin) {
         activeHeaders = stripCrossOriginAuthHeaders(activeHeaders);
@@ -508,9 +514,14 @@ export function createWebExplorer(configStore, traceHub, {
 } = {}) {
   const cache = new Map();
 
-  async function search({ query, maxResults = 8, preferred = 'auto' } = {}) {
+  const request = async (url, options, assertTarget) => assertTarget
+    ? (await safeFetchPublic(url, { ...options, fetchImpl, lookupImpl, assertTarget, timeoutMs: 8000 })).res
+    : fetchImpl(url, options);
+  async function search({ query, maxResults = 8, preferred = 'auto', assertTarget } = {}) {
     ensureDomesticNoProxy();
     const q = String(query ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 220);
+    assertTarget?.({ query: q });
+    const fetchSearch = (url, options) => request(url, options, assertTarget);
     if (!q) throw new Error('搜索关键词不能为空');
     const cap = Math.max(1, Math.min(25, Number(maxResults) || 8));
     const cacheKey = `${preferred}|${cap}|${q}`;
@@ -527,7 +538,7 @@ export function createWebExplorer(configStore, traceHub, {
       try {
         let results = [];
         if (engine === 'so360') {
-          const res = await fetchImpl(`https://www.so.com/s?q=${encodeURIComponent(q)}`, {
+          const res = await fetchSearch(`https://www.so.com/s?q=${encodeURIComponent(q)}`, {
             headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' },
             signal: AbortSignal.timeout(8000),
           });
@@ -535,7 +546,7 @@ export function createWebExplorer(configStore, traceHub, {
           results = parseSo360Html(await res.text(), cap);
         } else if (engine === 'bing') {
           const host = hasHan ? 'cn.bing.com' : 'www.bing.com';
-          const res = await fetchImpl(`https://${host}/search?format=rss&q=${encodeURIComponent(q)}`, {
+          const res = await fetchSearch(`https://${host}/search?format=rss&q=${encodeURIComponent(q)}`, {
             headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' },
             signal: AbortSignal.timeout(8000),
           });
@@ -543,7 +554,7 @@ export function createWebExplorer(configStore, traceHub, {
           results = parseRssOrAtom(await res.text(), cap);
         } else if (engine === 'ddg') {
           const tryDdg = async (u) => {
-            const res = await fetchImpl(u, {
+            const res = await fetchSearch(u, {
               headers: { 'user-agent': UA, 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' },
               signal: AbortSignal.timeout(8000),
             });
@@ -560,7 +571,7 @@ export function createWebExplorer(configStore, traceHub, {
           }
         } else if (engine === 'wikipedia') {
           const lang = hasHan ? 'zh' : 'en';
-          const res = await fetchImpl(`https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=${cap}&format=json&utf8=1`, {
+          const res = await fetchSearch(`https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=${cap}&format=json&utf8=1`, {
             headers: { 'user-agent': WIKIMEDIA_UA },
             signal: AbortSignal.timeout(8000),
           });
@@ -576,19 +587,22 @@ export function createWebExplorer(configStore, traceHub, {
         if (engine !== 'wikipedia' && !isSearchBatchRelevant(q, results)) {
           throw new Error('结果与关键词不相关（疑为串台/广告页）');
         }
+        assertTarget?.({ query: q });
         const data = { ok: true, query: q, engine, results, fallbackErrors: errors };
         cache.set(cacheKey, { at: Date.now(), data });
         if (cache.size > 48) cache.delete(cache.keys().next().value);
         traceHub?.record({ channel: 'system', stage: 'info', summary: `联网搜索 (${engine})「${q.slice(0, 40)}」命中 ${results.length} 条` });
         return data;
       } catch (err) {
+        if (err.code === 'EXPLORATION_STOPPED') throw err;
         errors.push(`${engine}: ${String(err?.message || err).slice(0, 80)}`);
       }
     }
     throw new Error(`联网搜索暂不可用（${errors.join('；')}）`);
   }
 
-  async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 8000, autoEgoFallback = true, allowAuthenticated = true } = {}) {
+  async function readPage({ url, renderJs = false, engine = 'auto', maxChars = 8000, autoEgoFallback = true, allowAuthenticated = true, assertTarget } = {}) {
+    assertTarget?.(url);
     ensureDomesticNoProxy();
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
     const xStatusMatch = /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(safeUrl.hostname)
@@ -597,7 +611,7 @@ export function createWebExplorer(configStore, traceHub, {
     if (xStatusMatch) {
       try {
         const fxUrl = `https://api.fxtwitter.com/${encodeURIComponent(xStatusMatch[1])}/status/${xStatusMatch[2]}`;
-        const fxRes = await fetchImpl(fxUrl, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(9000) });
+        const fxRes = await request(fxUrl, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(9000) }, assertTarget);
         if (fxRes.ok) {
           const j = await fxRes.json().catch(() => null);
           const tw = j?.tweet;
@@ -615,7 +629,7 @@ export function createWebExplorer(configStore, traceHub, {
             return { ok: true, url: safeUrl.href, mode: 'fxtwitter', images: imgs, usedProfile: false, usedEgo: false, title: `${author} 的 X 帖子`, text: body, links: imgs };
           }
         }
-      } catch {}
+      } catch (err) { if (err.code === 'EXPLORATION_STOPPED') throw err; }
     }
     const wikiMatch = /^([a-z-]{2,12})\.wikipedia\.org$/i.exec(safeUrl.hostname)
       ? /^\/wiki\/([^#?]+)$/i.exec(safeUrl.pathname)
@@ -628,7 +642,7 @@ export function createWebExplorer(configStore, traceHub, {
         try {
           const lang = safeUrl.hostname.split('.')[0].toLowerCase();
           const apiUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&prop=extracts|pageimages&explaintext=1&exsectionformat=plain&pithumbsize=800&redirects=1&format=json&titles=${encodeURIComponent(wikiTitle)}`;
-          const wRes = await fetchImpl(apiUrl, { headers: { 'user-agent': UA, accept: 'application/json' }, signal: AbortSignal.timeout(9000) });
+          const wRes = await request(apiUrl, { headers: { 'user-agent': UA, accept: 'application/json' }, signal: AbortSignal.timeout(9000) }, assertTarget);
           if (wRes.ok) {
             const wj = await wRes.json().catch(() => null);
             const pages = wj?.query?.pages ? Object.values(wj.query.pages) : [];
@@ -656,7 +670,7 @@ export function createWebExplorer(configStore, traceHub, {
               };
             }
           }
-        } catch {}
+        } catch (err) { if (err.code === 'EXPLORATION_STOPPED') throw err; }
       }
     }
     const cfg = configStore?.load?.() || {};
@@ -676,26 +690,30 @@ export function createWebExplorer(configStore, traceHub, {
         const pre = await safeFetchPublic(targetHref, {
           fetchImpl,
           lookupImpl,
+          assertTarget,
           headers: { 'user-agent': UA },
           timeoutMs: 6000,
           method: 'HEAD',
         });
         if (pre?.finalUrl) renderHref = pre.finalUrl;
       } catch (err) {
-        if (/拒绝访问|仅允许|无法解析|重定向次数过多/.test(String(err?.message || ''))) throw err;
+        if (err.code === 'EXPLORATION_STOPPED' || /拒绝访问|仅允许|无法解析|重定向次数过多/.test(String(err?.message || ''))) throw err;
       }
+      assertTarget?.(renderHref);
       if (preferProfile && existingProfile) {
         try {
           return { html: await (renderImpl || renderDomHeadless)(renderHref, { profileDir: existingProfile, lookupImpl }), mode: 'headless_profile' };
         } catch {}
       }
       if (canUseEgo) {
+        assertTarget?.(renderHref);
         try {
           return { html: await (egoRenderImpl || renderWithEgoBrowser)(renderHref, { lookupImpl }), mode: 'ego_browser' };
         } catch (err) {
           if (engine === 'ego') throw err;
         }
       }
+      assertTarget?.(renderHref);
       if (existingProfile) {
         return { html: await (renderImpl || renderDomHeadless)(renderHref, { profileDir: existingProfile, lookupImpl }), mode: 'headless_profile' };
       }
@@ -721,7 +739,7 @@ export function createWebExplorer(configStore, traceHub, {
       let httpErr = null;
       let resolvedHref = safeUrl.href;
       try {
-        const fetched = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers, timeoutMs: 15000 });
+        const fetched = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers, timeoutMs: 15000, assertTarget });
         resolvedHref = fetched.finalUrl || safeUrl.href;
         const res = fetched.res;
         if (!res.ok) {
@@ -737,7 +755,7 @@ export function createWebExplorer(configStore, traceHub, {
       }
 
       if (httpErr) {
-        if (/SSRF/i.test(String(httpErr?.message || ''))) throw httpErr;
+        if (httpErr.code === 'EXPLORATION_STOPPED' || /SSRF/i.test(String(httpErr?.message || ''))) throw httpErr;
         if ((httpErr.status === 401 || httpErr.status === 403) && existingProfile) {
           const rendered = await tryEgoOrHeadless(true);
           html = rendered.html;
@@ -751,6 +769,7 @@ export function createWebExplorer(configStore, traceHub, {
         }
       } else {
         const quickPage = extractReadablePage(html, safeUrl.href, maxChars);
+        assertTarget?.(quickPage);
         const looksLoginWall = quickPage.text.length < 600 && /请先登录|登录后|验证码|verify you are human/i.test(html);
         looksJsShell = quickPage.text.length < 220 && /<script\b/i.test(html);
         if (looksLoginWall && existingProfile) {
@@ -758,7 +777,7 @@ export function createWebExplorer(configStore, traceHub, {
             const rendered = await tryEgoOrHeadless(true);
             html = rendered.html;
             mode = rendered.mode;
-          } catch {}
+          } catch (err) { if (err.code === 'EXPLORATION_STOPPED') throw err; }
         } else if (autoEgoFallback && canUseEgo && (looksJsShell || looksLoginWall)) {
           try {
             const rendered = await tryEgoOrHeadless(false);
@@ -766,19 +785,21 @@ export function createWebExplorer(configStore, traceHub, {
               html = rendered.html;
               mode = `${rendered.mode}_fallback`;
             }
-          } catch {}
+          } catch (err) { if (err.code === 'EXPLORATION_STOPPED') throw err; }
         }
       }
     }
     const page = extractReadablePage(html, safeUrl.href, maxChars);
+    assertTarget?.(page);
     const images = extractHtmlImageUrls(html, safeUrl.href, 4);
     traceHub?.record({ channel: 'system', stage: 'info', summary: `网页阅读 (${mode})：${page.title.slice(0, 40)}（${page.text.length}字${images.length ? ` · ${images.length}图` : ''}）` });
     return { ok: true, url: safeUrl.href, mode, images, ...(looksJsShell && mode === 'http' ? { looksJsShell: true } : {}), usedProfile: Boolean(mode === 'headless_profile'), usedEgo: mode.startsWith('ego_browser'), ...page };
   }
 
-  async function readRss({ url, limit = 15 } = {}) {
+  async function readRss({ url, limit = 15, assertTarget } = {}) {
+    assertTarget?.(url);
     const safeUrl = await assertSafePublicUrl(url, { lookupImpl });
-    const { res, finalUrl } = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers: { 'user-agent': UA }, timeoutMs: 12000 });
+    const { res, finalUrl } = await safeFetchPublic(safeUrl.href, { fetchImpl, lookupImpl, headers: { 'user-agent': UA }, timeoutMs: 12000, assertTarget });
     if (!res.ok) throw new Error(`RSS 拉取失败 HTTP ${res.status}`);
     const xml = (await readResponseBytesLimited(res, 1_500_000)).toString('utf8');
     const items = parseRssOrAtom(xml, Math.max(1, Math.min(40, Number(limit) || 15)));

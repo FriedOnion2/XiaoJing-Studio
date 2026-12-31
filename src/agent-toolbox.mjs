@@ -12,6 +12,7 @@ import { createLifeGoals } from './life-goals.mjs';
 import { gateChatMemory } from './companion-cognition.mjs';
 import { assembleContextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
 import { createRecallUsage } from './recall-usage.mjs';
+import { explorationGuard } from './interest-policy.mjs';
 
 import { redactSensitiveText } from './trace.mjs';
 
@@ -209,12 +210,16 @@ export function createAgentToolbox({
     if (a.action === 'update') return desk.updateProject(a.id, a);
     throw Error('未知项目操作');
   });
-  register('web_search', 'query', a => webExplorer.search({ query: a.query }), SAFE);
+  register('web_search', 'query', (a, ctx) => webExplorer.search({ query: a.query,
+    ...(ctx.guard && { assertTarget: ctx.guard.assertTarget }) }), SAFE);
   async function explore({ url, goal, maxPages = 1 }, ctx) {
     const pages = Math.max(1, Math.min(4, Math.trunc(Number(maxPages)) || 1));
-    const response = await egoExplorer.exploreInteractive({ url, followLinks: pages - 1, captureScreenshot: true });
+    ctx.guard?.assertTarget({ url, goal });
+    const response = await egoExplorer.exploreInteractive({ url, followLinks: pages - 1, captureScreenshot: true,
+      ...(ctx.guard && { guard: ctx.guard }) });
+    ctx.guard?.assertTarget(response);
     if (!response.ok || response.needsHuman) return response;
-    const d = response.digest;
+    const d = ctx.guard ? ctx.guard.filterResult(response.digest) : response.digest;
     const summary = String(d.excerpt || d.coreSummary || '').slice(0, 1800);
     const result = { ok: true, url: d.url || url, title: d.title, summary, links: d.topLinks || [],
       screenshotPath: d.screenshotPath || '', followed: response.followed };
@@ -231,10 +236,12 @@ export function createAgentToolbox({
   register('browser_explore', 'url,goal?,maxPages?:1-4', explore);
   register('web_fetch', 'url,renderJs?', async (a, ctx) => {
     const render = a.renderJs === true && ctx.tools.has('browser_explore');
-    const opts = { url: a.url, allowAuthenticated: false, autoEgoFallback: false, renderJs: false };
+    const opts = { url: a.url, allowAuthenticated: false, autoEgoFallback: false, renderJs: false,
+      ...(ctx.guard && { assertTarget: ctx.guard.assertTarget }) };
     let page;
     try { page = await webExplorer.readPage(opts); }
-    catch (err) { if (!render || err.needsHuman || /SSRF|拒绝访问|仅允许|重定向次数过多|人机验证/i.test(err.message)) throw err; }
+    catch (err) { if (!render || err.code === 'EXPLORATION_STOPPED' || err.needsHuman || /SSRF|拒绝访问|仅允许|重定向次数过多|人机验证/i.test(err.message)) throw err; }
+    ctx.guard?.assertTarget(page);
     const text = page?.text?.trim() || '';
     const shell = !text || page?.looksJsShell || (text.length < 220 && /enable javascript|loading|正在加载|启用.{0,4}脚本/i.test(text));
     if (!render || page?.needsHuman || (page?.ok !== false && !shell)) return page;
@@ -630,22 +637,13 @@ export function createAgentToolbox({
             failures.invalidArguments++;
             throw Error('参数必须是对象');
           }
-          if (name==='reach_public' && args.channel==='bilibili' && ctx.autonomous && ctx.cfg.autonomous?.autoBiliOnWake===false) throw Error('自主B站浏览已关闭');
-          const publicSearch = ctx.autonomous && interestLoop?.automaticTopics &&
-            ['web_search', 'bili_explore', 'reach_public'].includes(name);
-          const query = name === 'bili_explore' ? args.keyword || args.category : args.query;
-          if (publicSearch && query && !interestLoop.automaticTopics()(query))
-            throw Error('这个主题暂不用于自主检索。可以换方向或休息，想重新关注曾搁置的话题可用 interest_note 的 revisit。');
-          let result = await tool.execute(args, ctx);
-          if (publicSearch && result) {
-            const allowed = interestLoop.automaticTopics();
-            if (query && !allowed(query)) throw Error('该主题已暂缓，停止本次检索。');
-            const key = name === 'web_search' ? 'results' : 'items';
-            if (Array.isArray(result[key])) {
-              const items = result[key].filter(item => allowed([item.title, item.snippet].filter(Boolean).join(' ')));
-              result = { ...result, [key]: items, ...('count' in result && { count: items.length }) };
-            }
-          }
+          const guarded = ctx.autonomous && ['web_search', 'web_fetch', 'browser_explore', 'reach_public', 'bili_explore'].includes(name);
+          const channel = name === 'bili_explore' ? 'bili' : name === 'reach_public' && args.channel === 'bilibili' ? 'both' : 'web';
+          const guard = guarded && explorationGuard({ configStore, initial: ctx.cfg, channel, request: args,
+            signal, automaticTopics: interestLoop?.automaticTopics });
+          if (guard) guard.assertTarget();
+          let result = await tool.execute(args, guard ? { ...ctx, guard } : ctx);
+          if (guard) result = guard.filterResult(result);
           row = name === 'desk_read' ? { name, ok: true, ...result } : { name, ok: result?.ok !== false, result };
           if (row.ok && name === 'skill_run') {
             row.skillId = args.id || args.name;

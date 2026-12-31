@@ -509,30 +509,38 @@ if ($h -ne [IntPtr]::Zero) {
     }
   }
 
-  async function resolveAndRead({ id, source = '', userAction = 'verification' } = {}) {
-    const base = updateRequestStatus({ id, source, action: 'resolve', userAction });
+  async function resolveAndRead({ id, source = '', userAction = 'verification', retryItem, guard } = {}) {
+    const base = retryItem ? { ok: true, item: retryItem } : updateRequestStatus({ id, source, action: 'resolve', userAction });
     const target = base.item || base.request;
     const effSource = source || (target?.source === 'studio' || String(id).startsWith('st-') ? 'studio' : 'daemon');
     if (!target?.url || !webExplorer?.readPage) {
       return { ...base, immediateRead: { ok: false, reason: '未配置实时网页阅读器，已排队重读' } };
     }
     let page = null;
+    async function read(options) {
+      guard?.assertTarget(target);
+      try {
+        const response = await webExplorer.readPage({ url: target.url, maxChars: 6000, ...options,
+          ...(guard && { assertTarget: guard.assertTarget }) });
+        guard?.assertTarget(target);
+        return guard ? guard.filterResult(response) : response;
+      } catch (err) {
+        if (err.code === 'EXPLORATION_STOPPED') throw err;
+        return null;
+      }
+    }
     const hasEgo = Boolean(typeof findEgoBrowserImpl === 'function' ? findEgoBrowserImpl() : findEgoBrowser());
-    if (hasEgo) {
-      try { page = await webExplorer.readPage({ url: target.url, engine: 'ego', renderJs: true, allowAuthenticated: true, maxChars: 6000 }); } catch {}
+    if (hasEgo) page = await read({ engine: 'ego', renderJs: true, allowAuthenticated: true });
+    if (looksStillBlocked(page)) {
+      const autoPage = await read({ engine: 'auto', renderJs: true, allowAuthenticated: true });
+      if (!looksStillBlocked(autoPage)) page = autoPage;
     }
     if (looksStillBlocked(page)) {
-      try {
-        const autoPage = await webExplorer.readPage({ url: target.url, engine: 'auto', renderJs: true, allowAuthenticated: true, maxChars: 6000 });
-        if (!looksStillBlocked(autoPage)) page = autoPage;
-      } catch {}
+      const directPage = await read({ renderJs: false });
+      if (!looksStillBlocked(directPage)) page = directPage;
     }
-    if (looksStillBlocked(page)) {
-      try {
-        const directPage = await webExplorer.readPage({ url: target.url, renderJs: false, maxChars: 6000 });
-        if (!looksStillBlocked(directPage)) page = directPage;
-      } catch {}
-    }
+    guard?.assertTarget(target);
+    guard?.assertTarget(page);
     const title = String(page?.title || target.title || target.domain || '').trim();
     if (!looksStillBlocked(page)) {
       exploreCache?.spillAndSummarize?.({
@@ -592,18 +600,19 @@ if ($h -ne [IntPtr]::Zero) {
     return `【最近夜班上网日报与协助验证记录】\n${lines.join('\n')}`.slice(0, maxChars);
   }
 
-  async function retryPendingReads({ limit = 3 } = {}) {
+  async function retryPendingReads({ limit = 3, guard } = {}) {
     const cap = Math.max(1, Math.min(10, Number(limit) || 3));
     const retryItems = listRequests({ includeBlocked: true, includeCompleted: false }).items
-      .filter((x) => x.status === 'ready_to_retry')
+      .filter((x) => x.status === 'ready_to_retry' && (!guard || guard.snapshot()(x)))
       .slice(0, cap);
     const results = [];
     for (const it of retryItems) {
       try {
-        const r = await resolveAndRead({ id: it.id, source: it.source, userAction: it.userAction || 'auto_retry' });
+        const r = await resolveAndRead({ id: it.id, source: it.source, userAction: it.userAction || 'auto_retry',
+          ...(guard && { retryItem: it, guard }) });
         results.push({ id: it.id, title: it.title, url: it.url, ok: Boolean(r?.immediateRead?.ok), mode: r?.immediateRead?.mode || '', reason: r?.immediateRead?.reason || '' });
       } catch (err) {
-        results.push({ id: it.id, title: it.title, url: it.url, ok: false, reason: err.message });
+        if (err.code !== 'EXPLORATION_STOPPED') results.push({ id: it.id, title: it.title, url: it.url, ok: false, reason: err.message });
       }
     }
     const completedCount = results.filter((x) => x.ok).length;

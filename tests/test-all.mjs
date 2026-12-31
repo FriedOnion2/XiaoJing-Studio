@@ -1,5 +1,6 @@
 import { registerSelectionTests } from './suites/selection.mjs';
 import { registerHandoffTests } from './suites/handoff.mjs';
+import { registerExplorationControls } from './suites/exploration-controls.mjs';
 import { registerInterestTests } from './suites/interests.mjs';
 import { registerAgencyTests } from './suites/agency.mjs';
 import { registerGrowthTests } from './suites/growth.mjs';
@@ -78,6 +79,7 @@ try {
   await registerAgencyTests(test);
   await registerSelectionTests(test);
   await registerInterestTests(test);
+  await registerExplorationControls(test);
   await registerHandoffTests(test);
   await registerContinuityTests(test);
 } finally {
