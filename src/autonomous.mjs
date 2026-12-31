@@ -1430,7 +1430,8 @@ export function createAutonomousLoop({
         content: outbound.text,
         sourceEvent: corrId, reasonToShare: pushSkipReason || '作品待交付', relevance: 1 });
       if (qqPushed || biliDmPushed) outboxDrafts.markMentioned(d.id);
-      if (submissionTask && !shareAllowed) taskLedger.markDelivery(submissionTask.id, 'pending');
+      if (submissionTask && !shareAllowed && d.deliveryState !== 'artifact_delivered')
+        taskLedger.markDelivery(submissionTask.id, 'pending');
     } else if (!withdrawn && deferred && (!planning || outbound) && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
       const content = !wantsSilence ? replyText : '';
       if (content && !/\[\[|^完成了$/.test(content)) {

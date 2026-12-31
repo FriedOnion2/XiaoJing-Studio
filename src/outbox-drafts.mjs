@@ -105,7 +105,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
       && (d.projectId || null) === (projectId || null);
     if (artifactPath) {
       const existing = rows.find(d => d.artifactPath && d.deliveryState !== 'expired'
-        && sameOrigin(d) && Boolean(d.fixedArtifact) === fixedArtifact && d.artifactDigest === artifactDigest
+        && sameOrigin(d) && d.content === content && Boolean(d.fixedArtifact) === fixedArtifact && d.artifactDigest === artifactDigest
         && (key(d.artifactPath) === key(artifactPath) || (!fixedArtifact && projectId && bestVersion && d.projectId === projectId && d.bestVersion === bestVersion))
         && (!artifactUpdatedAt || !d.artifactUpdatedAt || artifactUpdatedAt === d.artifactUpdatedAt));
       if (existing) return existing;
@@ -125,10 +125,13 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
     write([draft, ...rows.filter(d => d !== old)].slice(0, 15));
     return draft;
   }
-  function mark(id, status) {
+  function mark(id, status, shown) {
     const rows = pruneExpired();
     const draft = rows.find(d => d.id === id && d.status === 'pending');
     if (!draft) return false;
+    // A pending text can be edited in place while QQ or desktop generates
+    // a reply. Acknowledgements belong to the actual version in the prompt.
+    if (shown && (draft.topic !== shown.topic || draft.content !== shown.content)) return false;
     draft.status = draft.artifactPath ? 'mentioned' : status;
     draft.deliveryState = 'mentioned';
     write(rows);
@@ -151,8 +154,11 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
     const digest = createHash('sha256').update(bytes).digest('hex');
     const matches = pruneExpired().filter(d => d.artifactPath && (!draftId || draftId === d.id)
       && sameOwner(d, owner) && d.artifactDigest === digest && key(path.resolve(root, d.artifactPath)) === key(file)
-      && ['pending', 'mentioned'].includes(d.deliveryState));
-    return matches.length === 1 && markArtifactDelivered(matches[0].id, channel);
+      && d.deliveryState !== 'expired');
+    // An unlabelled repeat of a receipt for B must not consume A, even
+    // when A has become the last open request for those exact same bytes.
+    return matches.length === 1 && ['pending', 'mentioned'].includes(matches[0].deliveryState)
+      && markArtifactDelivered(matches[0].id, channel);
   }
   function recordOwnerFeedback(id, feedback) {
     const rows = pruneExpired();
@@ -222,7 +228,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
       (d.topic + '：' + d.content).replace(/\s+/g, ' ').slice(0, 180)).join('\n');
     return { hint, acknowledge(reply) {
       const used = matches.filter(d => draftAppearsIn(reply, d));
-      if (used.length === 1) mark(used[0].id, 'mentioned');
+      if (used.length === 1) mark(used[0].id, 'mentioned', used[0]);
     } };
   }
   return { saveDraft, markArtifactDelivered, acknowledgeImage, acknowledgeText, recordOwnerFeedback,

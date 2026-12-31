@@ -42,6 +42,43 @@ async function isolated(run) {
 }
 
 export async function registerDraftRoutingTests(test) {
+  await test('话题不变但生成回复期间已经改稿，旧回复不消耗新稿', () => {
+    const box = createOutboxDrafts({ dataDir: makeTempDir(), isQuietHours: false });
+    const save = content => box.saveDraft({ topic: '月色', content, taskId: 'a', expectedOwner: author });
+    const context = { viewer: { privateKeys: ['private:' + author] } };
+    const first = save('月色偏冷');
+    const oldHint = box.conversationHint('月色', context);
+    assert.match(oldHint.hint, /偏冷/);
+    assert.equal(save('月色偏暖').id, first.id);
+    oldHint.acknowledge('月色偏冷');
+    assert.equal(box.pickReadyForProactive(Date.now(), { owner: author })?.content, '月色偏暖');
+    box.conversationHint('月色', context).acknowledge('月色偏暖');
+    assert.equal(box.listDrafts()[0].status, 'mentioned');
+  });
+
+  await test('同图同说明重复留稿不倒退已送达的账本，修改说明另行送达', async () =>
+    isolated(async ({ a, app, wake, box, sent, configure }) => {
+      const submit = text => tool('send_owner_message', { text, imagePath: 'same.png' });
+      const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+      app.xiaojingDesk.writeBinaryFile('same.png', bytes);
+      const status = () => app.taskLedger.getTask(a.id).deliveryStatus;
+      await wake(a.id, submit('第一条说明'));
+      const file = app.xiaojingDesk.resolveArtifactPath('same.png');
+      assert.ok(box.acknowledgeImage(file, path.dirname(file), 'qq', { owner: author, bytes }));
+      assert.equal(status(), 'delivered');
+      await wake(a.id, submit('第一条说明'));
+      assert.equal(status(), 'delivered');
+      assert.equal(box.listDrafts().length, 1);
+      await wake(a.id, submit('另一条说明'));
+      assert.equal(status(), 'pending');
+      assert.deepEqual(box.listDrafts().map(d => [d.content, d.status]), [['另一条说明', 'pending'], ['第一条说明', 'sent']]);
+      assert.equal(box.acknowledgeImage(file, path.dirname(file), 'qq', { owner: author, bytes }), false);
+      configure(false);
+      await wake(a.id, '[[REST]]');
+      assert.deepEqual(sent, [{ text: '另一条说明', owner: author }]);
+      assert.equal(status(), 'delivered');
+    }));
+
   await test('同一句分享在另一项目发出，不能勾掉第一份草稿', async () =>
     isolated(async ({ a, b, wake, sent, box, configure, app }) => {
       const note = '今天做完了。';
@@ -127,6 +164,10 @@ export async function registerDraftRoutingTests(test) {
     assert.deepEqual(delivered, []);
     ack(second.id);
     assert.deepEqual(delivered, ['B']);
+    ack();
+    assert.deepEqual(delivered, ['B']);
+    ack(first.id);
+    assert.deepEqual(delivered, ['B', 'A']);
   });
 
   await test('发出文字后换号、撤回授权或新增禁提时，随后上传的附件留在本机', async () => {
