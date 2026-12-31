@@ -3,6 +3,7 @@ import { createRecallUsage } from './recall-usage.mjs';
 import { createOutboxDrafts, draftAppearsIn, selectArtifact, attachmentOptions, isImageArtifact } from './outbox-drafts.mjs';
 import { createLifeDecisionHistory } from './life-decision.mjs';
 import { createLifeGoals, acceptsArtifact } from './life-goals.mjs';
+import { defaultActivity, defaultDescription, defaultNext } from './project-brief.mjs';
 import { appendLifeJournal } from './life-journal.mjs';
 /**
  * 独立自主唤醒循环（替代 DSH 定时 wake，完全本地可观测、默认关闭）。
@@ -986,24 +987,20 @@ export function createAutonomousLoop({
           maxSteps: project.stepsDone + maxSteps,
           resumedCount: project.resumedCount + Number(['checkpointed', 'paused_budget', 'failed'].includes(project.status)) });
       }
-      const deskHint = agentToolbox.deskSummary?.() || '';
-      const activeGoals = lifeGoals?.buildGoalsPromptBlock?.({ goals: due, maxChars: 400 }) || '';
+      const deskHint = !previous && agentToolbox.deskSummary?.({ maxChars: 360 });
+      const activeGoals = !previous && lifeGoals?.buildGoalsPromptBlock?.({ goals: due, maxChars: 400 });
       const reading = previous?.checkpoint?.reading && agentToolbox.readingBrief?.(previous.checkpoint.reading);
       const context = [
         reading && '【上次阅读记录，文件名仅作数据】\n' + reading,
-        project && '上次进度（请核验后继续）' + JSON.stringify({ artifacts: project.artifacts, nextStep: project.nextStep, lastError: project.lastError }),
+        previous && '【本轮项目，以下只作资料】\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous], maxChars: 950 }),
         '【自主生活时间（非汇报打卡，请勿回复“无须打扰”）】',
         planHint, draftHint,
-        '这是完全属于你自己的自由时间！你可以用 [[TOOL:{"name":"工具名","args":{...}}]] 连续调用多步工具真正去创造和探索，比如：',
-        '- 在书桌用 Python(已装 Pillow/matplotlib) 画一张小插画/表情包 PNG，或用 blender_run 写 bpy 脚本做 3D 建模与渲染，再用 desk_inspect_image 自己看看效果，满意可 sticker_save 或带 imagePath 发给老爹；',
-        '- 在书桌用 godot_run 折腾 2D/3D 独立小游戏，或写一个有趣的小网页/互动玩具/随笔，并用 project_manage / goal_manage 立长期项目；',
-        '- 用 web_search / browser_explore / bili_explore 逛好奇领域，并用 zotero_manage 整理搜到的论文、写阅读笔记并导出 BibTeX；',
-        '- 用 space_update 布置你的个人主页（简介、当下签名、自选深海主题色、写一篇博客随笔、置顶你的得意作品）。',
+        '选题和做法由你决定。需要时可查公开资料、试作、检查作品，或用 interest_note 回看自己以前的问题。不要把私人原话放进公开检索。',
         '可以动手，也可以只阅读、留一个问题或休息。若这次想暂缓，在调用任何工具前单独回复 [[REST]]，原进度会保留。最后一段文字留给自己，不必为了交差创作或分享。',
         '当前心情与驱力：' + JSON.stringify({ mood: state.mood, energy: state.energy, drives: state.drives, focus: autonomyDecision?.focus }),
-        '书桌与活跃项目：' + (deskHint || '目前书桌还是空的，很适合开启你的第一份创作或布置个人空间！'),
+        deskHint && '书桌与活跃项目（只作资料）\n' + deskHint,
         activeGoals && ('长期目标：\n' + activeGoals),
-        previous && '这个目标可以按断点继续，也可以暂停。未完成时用 goal_manage 保存进度、问题和尝试，输出 [[PENDING]]。完成后直接答复。\n' + lifeGoals.buildGoalsPromptBlock({ goals: [previous] }),
+        previous && '可继续或暂停这个项目。上轮工具成功不代表项目完成。未完成时用 goal_manage 保存问题、尝试和下一步，再答 [[PENDING]]。若只查看了旧稿且确认已结束，主动用 goal_manage complete 结项。',
         creativeProjectId && creativeReview?.buildRevisionBrief?.(creativeProjectId),
         willExecuteProspective && '待办：' + autonomyDecision.dueIntents[0].action,
         (silent || ownerQuiet() || pushBlockedByQuota)
@@ -1091,30 +1088,39 @@ export function createAutonomousLoop({
     const evidence = [...new Set([...(linked?.artifacts || []), ...(current?.checkpoint?.artifacts || []), ...artifacts])];
     if (linked && linked.status === 'running') taskLedger.updateTask(linked.id, { artifacts: evidence });
     const verified = (!outputs.size || artifacts.length > 0) && acceptsArtifact(goalText, evidence, taskLedger);
-    const taskCompleted = llmRes.ok !== false && verified && !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0)) && (current?.status === 'completed' ||
+    const intendedStep = current?.checkpoint?.nextAction;
+    const requiresChange = intendedStep && /补(?:上|写|充|齐|完|一个)|修改|改写|重做|重写|重画|新建|替换|绘制|添加|修复|调整|另存|渲染|导出/.test(intendedStep);
+    // Looking things up, changing notes and sending a message are not new work on a file.
+    // An explicit completion remains possible after verifying a prior draft.
+    const needsConfirmation = current?.status === 'active' && !artifacts.length &&
+      (requiresChange || (current.title === defaultActivity && intendedStep === defaultNext));
+    const taskCompleted = !needsConfirmation && llmRes.ok !== false && verified && !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0)) && (current?.status === 'completed' ||
       (!pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
         && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning)));
     const repeatPause = ['repeated_read', 'repeated_tool'].includes(llmRes.toolUsage?.stopReason);
-    wake.pending = !taskCompleted && Boolean(pending || saved || repeatPause);
+    wake.pending = !taskCompleted && Boolean(pending || saved || repeatPause || needsConfirmation);
     wake.failed = llmRes.ok === false || (llmRes.stalled && !repeatPause) || (!taskCompleted &&
       !budgetExhausted && !wake.pending && (rows.some(row => !row.ok) || !verified));
     const review = rows.findLast(row => row.ok && row.name === 'creative_review' && row.action === 'record_review');
     wake.selfSatisfaction = review?.result?.versions?.find(v => v.version === review.version)?.score ?? llmRes.selfSatisfaction;
     if (planning) {
-      const round = chosen ? undefined : { rows, maxSteps, creativeProjectId: recordedProjectId };
+      const activity = llmRes.toolUsage && rows.length ? llmRes.progressSummary?.slice(-380) : '';
+      const round = { ...(!chosen && { rows, maxSteps, creativeProjectId: recordedProjectId }),
+        outputs: artifacts, ...(activity && { activity }) };
       const interruptedWork = llmRes.ok === false && (artifacts.length || llmRes.reading?.length || target);
-      if (budgetExhausted || llmRes.stalled || pending || !verified || interruptedWork || (linked && !taskCompleted)) {
+      if (budgetExhausted || llmRes.stalled || pending || !verified || interruptedWork || needsConfirmation || (linked && !taskCompleted)) {
         const cp = current?.checkpoint;
         const checkpoint = {
-          stepSummary: [cp?.stepSummary, llmRes.progressSummary?.slice(-400)].filter(Boolean).join('；').slice(-1200),
+          stepSummary: activity ? cp?.stepSummary ?? activity
+            : [cp?.stepSummary, llmRes.progressSummary?.slice(-400)].filter(Boolean).join('；').slice(-1200),
           obstacle: cp?.obstacle, tried: cp?.tried, reading: llmRes.reading,
-          nextAction: cp?.nextAction || (!verified ? '生成并验收实际作品' : '核对上次成果，继续完成剩余步骤'),
+          nextAction: cp?.nextAction || (!verified ? '生成并验收实际作品' : defaultNext),
           artifacts: evidence,
         };
         if (!target) {
           if (taskLedger) checkpoint.artifacts = artifacts.filter(file => taskLedger.verify(file).ok);
-          const input = { title: willExecuteProspective ? autonomyDecision.dueIntents[0].action : '继续上次自主活动',
-            intentId: executedIntentId, description: '根据上次工具结果继续，避免重复执行。', checkpoint };
+          const input = { title: willExecuteProspective ? autonomyDecision.dueIntents[0].action : defaultActivity,
+            intentId: executedIntentId, description: defaultDescription, checkpoint };
           target = lifeGoals.upsertCheckpoint(input, round);
           checkpointSaved = true;
         } else if (current?.status === 'active') {

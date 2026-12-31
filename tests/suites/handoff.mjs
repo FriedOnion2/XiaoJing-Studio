@@ -1,0 +1,268 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
+import { createLifeGoals } from '../../src/life-goals.mjs';
+import { createXiaoJingApp } from '../../src/server.mjs';
+
+const autoTitle = '继续上次自主活动';
+const autoDesc = '根据上次工具结果继续，避免重复执行。';
+const autoNext = '核对上次成果，继续完成剩余步骤';
+const basic = checkpoint => ({ title: autoTitle, description: autoDesc, checkpoint: { nextAction: autoNext, ...checkpoint } });
+const tool = (name, args) => '[[TOOL:' + JSON.stringify({ name, args }) + ']]';
+
+async function isolated(run, maxSteps = 12) {
+  const dataDir = makeTempDir();
+  const configStore = testConfig(dataDir, { explore: { enabled: false },
+    autonomous: { enabled: false, pushToOwnerQQ: false, autoBiliOnWake: false, autoReflectDaily: false,
+      maxSteps, quietHoursStart: 0, quietHoursEnd: 0 } });
+  const app = createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+  const goals = createLifeGoals({ dataDir, taskLedger: app.taskLedger });
+  const requests = [];
+  const wake = async (replies, id) => {
+    app.autonomousLoop.decisions.decide = () => ({ activity: id ? 'continue_project' : 'explore_interest', targetTaskId: id, reason: '选择了本轮方向' });
+    requests.length = 0;
+    app.llmEngine.chat = async req => {
+      requests.push(req.messages.map(m => m.content).join('\n'));
+      return { ok: true, text: replies.shift() || '[[PENDING]]' };
+    };
+    return app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
+  };
+  try { await run({ app, configStore, dataDir, goals, wake, requests, desk: app.xiaojingDesk }); }
+  finally { await app.close(); }
+}
+
+export async function registerHandoffTests(test) {
+  await test('短列表可辨认各个目标，很多旧稿也不截断编号。按页取回题名和目标自己的下一步', async () =>
+    isolated(async ({ goals, app }) => {
+      const list = [];
+      for (const name of ['画册', '灯罩', '书签']) {
+        const files = Array.from({ length: 50 }, (_, i) => name + '/旧试验稿第' + i + '页'.repeat(29) + '.txt');
+        list.push(goals.createGoal({ title: name, checkpoint: { stepSummary: '旧记录'.repeat(300),
+          artifacts: files, nextAction: '继续看' + name } }));
+      }
+      let n = 0, sent;
+      await app.agentToolbox.runToolLoop({ scope: 'autonomous', maxSteps: 2, llmChat: ({ messages }) => {
+        if (!n++) return tool('goal_manage', { action: 'list' });
+        sent = messages.at(-1).content;
+        return '结束';
+      } });
+      for (const g of list) assert.ok(sent.includes(g.id) && sent.includes(g.checkpoint.nextAction));
+      assert.doesNotMatch(sent, /中段已省略|旧记录/);
+      assert.ok(sent.length < 1600);
+    }));
+
+  await test('区分完全相同的只读查询、不同参数、写入和复查，统计不携带正文', async () =>
+    isolated(async ({ app, desk }) => {
+      desk.writeFile('a.txt', '不要透露的内容');
+      const list = tool('desk_list', {});
+      const space = tool('space_read', {});
+      const replies = [list, space, list, tool('desk_list', { path: '.' }), space,
+        tool('desk_write', { path: 'b.txt', content: '第二份资料' }), list, space, '结束'];
+      const prompts = [];
+      const out = await app.agentToolbox.runToolLoop({ scope: 'autonomous', maxSteps: 12, llmChat: ({ messages }) => {
+        prompts.push(messages.at(-1)?.content || '');
+        return replies.shift();
+      } });
+      assert.equal(out.toolUsage.unchangedViews, 2);
+      assert.equal(out.toolUsage.repeatedPages, 0);
+      assert.match(prompts[3], /结果未变/);
+      assert.doesNotMatch(prompts[4] + prompts[7] + prompts[8], /结果未变/);
+      assert.doesNotMatch(JSON.stringify(out.toolUsage), /a.txt|不要透露|第二份/);
+      assert.equal(out.stalled, false);
+    }));
+
+  await test('区分截断调用和完整但错误的 JSON，不修补执行写入，也不回显工具正文', async () =>
+    isolated(async ({ app, desk }) => {
+      const bad = '{"name":"desk_write","args":{"path":"secret.txt","content":"不应写入"}';
+      const replies = ['[[TOOL:' + bad, '[[TOOL:' + bad + ',}]]', '结束'];
+      const prompts = [];
+      const out = await app.agentToolbox.runToolLoop({ scope: 'autonomous', maxSteps: 5, llmChat: ({ messages }) => {
+        prompts.push(messages.at(-1)?.content || '');
+        return replies.shift();
+      } });
+      assert.equal(out.toolUsage.malformedCalls, 2);
+      assert.equal(out.toolUsage.incompleteCalls, 1);
+      assert.match(prompts[1], /未闭合|不完整/);
+      assert.match(prompts[2], /JSON/);
+      assert.doesNotMatch(prompts[1] + prompts[2], /secret|不应写入/);
+      assert.throws(() => desk.readFile('secret.txt'));
+    }));
+  await test('查看长期项目用编号翻页，文件保持完整路径，列表和原始数据兼容', async () =>
+    isolated(async ({ goals, desk, app }) => {
+      const paths = Array.from({ length: 37 }, (_, i) => 'chapter/' + i + '.md');
+      for (const name of paths) desk.writeFile(name, '只保留文件名，不带私稿正文');
+      const g = goals.createGoal(basic({ artifacts: paths, stepSummary: '读过 chapter/0.md，desk_write 完成 chapter/36.md' }));
+      const collected = [];
+      let next = 0;
+      do {
+        const request = tool('goal_manage', { action: 'inspect', id: g.id, offset: next });
+        let n = 0;
+        const out = await app.agentToolbox.runToolLoop({ scope: 'autonomous', maxSteps: 2, llmChat: () => n++ ? '结束' : request });
+        assert.ok(out.results[0].ok);
+        const result = out.results[0].result;
+        assert.equal(result.id, g.id);
+        assert.doesNotMatch(JSON.stringify(result), /私稿正文/);
+        collected.push(...result.artifacts.map(x => x.path));
+        next = result.next;
+      } while (next != null && collected.length < 39);
+      assert.deepEqual(collected, paths.toReversed());
+      const { url, token } = await app.listen(0);
+      const get = async route => (await fetch(url + '/api/' + route, { headers: { 'x-xj-token': token } })).json();
+      const page = await get('life-goals');
+      assert.deepEqual(page.goals, [g]);
+      assert.match(page.views[g.id].title, /36\.md/);
+      assert.equal(page.views[g.id].recent.length, 3);
+      assert.doesNotMatch(page.views[g.id].step, /desk_write 完成/);
+      assert.match((await get('tasks/ledger')).tasks[0].displayTitle, /36\.md/);
+    }));
+
+  await test('共用参考资料的不同作品，或同时对上两个目标时，不把后来工作写进第一个目标', async () =>
+    isolated(async ({ goals, wake, desk }) => {
+      desk.writeFile('guide.md', '共同资料');
+      const use = file => [tool('desk_read', { path: 'guide.md' }), tool('desk_write', { path: file, content: '草稿' }), '[[PENDING]]'];
+      await wake(use('one.md'));
+      await wake(use('two.md'));
+      const [a, b] = goals.listGoals();
+      assert.ok(a && b);
+      goals.saveCheckpoint(b.id, { artifacts: ['two.md', 'one.md'] });
+      await wake(use('one.md'));
+      assert.equal(goals.listGoals().length, 3);
+      assert.deepEqual(goals.listGoals()[0], a);
+    }));
+  await test('保留亲自写的断点，自动统计只描述过程；正文不进入摘要，修改过的同名成果必须重新核对', async () =>
+    isolated(async ({ desk, app, goals, wake, requests, dataDir }) => {
+      const g = goals.createGoal({ title: '校对草稿', checkpoint: {
+        stepSummary: '还缺两处标点', nextAction: '先读第二段', obstacle: '第二句太长', tried: '断成两段' } });
+      const w = await wake([tool('desk_write', { path: 'proof.txt', content: '不可出现在交接里的内容' }),
+        tool('desk_list', {}), '[[PENDING]]'], g.id);
+      assert.ok(w.checkpointSaved);
+      const cp = goals.listGoals()[0].checkpoint;
+      assert.equal(cp.stepSummary, '还缺两处标点');
+      assert.equal(cp.nextAction, '先读第二段');
+      assert.doesNotMatch(JSON.stringify(cp), /不可出现在交接/);
+      assert.match(goals.buildGoalsPromptBlock(), /proof.txt.*一致/);
+      const file = desk.resolveArtifactPath('proof.txt');
+      const orig = fs.statSync(file);
+      fs.writeFileSync(file, '不可出现在交接里的替代');
+      fs.utimesSync(file, orig.atime, orig.mtime);
+      const restarted = createLifeGoals({ dataDir, taskLedger: app.taskLedger });
+      assert.match(restarted.buildGoalsPromptBlock(), /proof.txt.*变更/);
+      await wake(['[[REST]]'], g.id);
+      assert.match(requests[0], /proof.txt.*变更/);
+      assert.doesNotMatch(requests[0], /不可出现在交接/);
+      desk.deleteFile('proof.txt');
+      assert.match(restarted.buildGoalsPromptBlock(), /proof.txt.*无法核验/);
+    }));
+
+  await test('页面翻到末尾和读工具成功不能代替项目验收，明确完成仍需可核对的进度', async () =>
+    isolated(async ({ goals, wake, desk }) => {
+      desk.writeFile('story.txt', '上半句\n下半句');
+      const g = goals.createGoal(basic({ nextAction: '给故事补一个结尾', artifacts: ['story.txt'] }));
+      const result = await wake([tool('desk_read', { path: 'story.txt' }), '看了一遍。'], g.id);
+      assert.equal(result.taskCompleted, false);
+      assert.equal(goals.listGoals()[0].status, 'active');
+      assert.equal(goals.listGoals()[0].checkpoint.nextAction, '给故事补一个结尾');
+      const done = await wake([tool('desk_edit', { path: 'story.txt', target: '下半句', replacement: '结尾' }), '已经补好结尾。'], g.id);
+      assert.equal(done.taskCompleted, true);
+    }));
+
+  await test('阅读范围不同的两次匿名探索不合并，只有共同路径不足以合并进已有明确项目', async () =>
+    isolated(async ({ goals, wake, desk }) => {
+      desk.writeFile('r1.md', '草稿\n一');
+      desk.writeFile('r2.md', '新稿\n二');
+      for (const file of ['r1.md', 'r2.md']) await wake([tool('desk_read', { path: file, endLine: 1 }), '[[PENDING]]']);
+      const list = goals.listGoals();
+      assert.equal(list.length, 2);
+      assert.deepEqual(list.map(g => g.checkpoint.reading.map(i => i.path)), [['r1.md'], ['r2.md']]);
+    }));
+
+  await test('有三项同名活动时，简短提示给每一项留下完整编号和最近依据', () => {
+    const goals = createLifeGoals({ dataDir: makeTempDir() });
+    const list = ['灯影', '水彩', '纸艺'].map(name => goals.createGoal(basic({
+      artifacts: [...Array.from({ length: 24 }, (_, i) => '长长的旧稿目录/上个版本/脚本' + i + '.js'), name + '.svg'],
+      stepSummary: '上次翻过旧稿。'.repeat(140) + '最后已完成' + name, obstacle: '之前的尝试'.repeat(35),
+    })));
+    const compact = goals.buildGoalsPromptBlock({ goals: list, maxChars: 400 });
+    assert.ok(compact.length <= 400);
+    for (const g of list) {
+      assert.equal(compact.split(g.id).length, 2);
+      assert.ok(compact.includes(g.checkpoint.artifacts.at(-1)));
+    }
+    const long = goals.buildGoalsPromptBlock({ goals: [list[0]] });
+    assert.match(long, /最后已完成灯影/);
+    assert.match(long, /灯影\.svg/);
+    assert.deepEqual(goals.listGoals(), list);
+  });
+
+  await test('续做提示聚焦选中的项目，保留自己的下一步和问题，不重复塞满早期文件', async () =>
+    isolated(async ({ goals, desk, wake, requests, app }) => {
+      const files = Array.from({ length: 23 }, (_, i) => 'old/previous-stage-' + i + '.txt');
+      for (const file of files) desk.writeFile(file, '作品内容不可直接当作提示');
+      desk.writeFile('final/last.txt', '要验收的版本');
+      desk.writeFile('other/snow.txt', '另一段文字');
+      const other = goals.createGoal(basic({ artifacts: ['other/snow.txt'], obstacle: '其他项目的问题' }));
+      const current = goals.createGoal(basic({ artifacts: [...files, 'final/last.txt'], obstacle: '主画面被遮住',
+        nextAction: '试一试把窗框下移', tried: '调过边距', stepSummary: '自己留下的进展' }));
+      const before = JSON.stringify(goals.listGoals());
+      const result = await wake(['[[REST]]'], current.id);
+      assert.equal(result.mode, 'idle_rest_skip');
+      assert.equal(requests[0].split(current.id).length, 2);
+      assert.match(requests[0], /final\/last.txt/);
+      assert.doesNotMatch(requests[0], /previous-stage-0\.txt|其他项目的问题|作品内容不可直接当作提示/);
+      assert.match(requests[0], /主画面被遮住/);
+      assert.match(requests[0], /试一试把窗框下移/);
+      assert.match(requests[0], /调过边距/);
+      assert.equal(JSON.stringify(goals.listGoals()), before);
+      assert.equal(app.taskLedger.getTask(other.id).artifacts.length, 1);
+    }));
+
+  await test('不同的无标题探索不会因为默认名称相同而混合阅读位置和作品，同文件仍可接续', async () =>
+    isolated(async ({ goals, wake }) => {
+      const write = file => [tool('desk_write', { path: file, content: '草稿' }), '[[PENDING]]'];
+      await wake(write('one/a.txt'));
+      await wake(write('two/b.txt'));
+      let list = goals.listGoals();
+      assert.equal(list.length, 2);
+      assert.deepEqual(list.map(g => g.checkpoint.artifacts), [['one/a.txt'], ['two/b.txt']]);
+      await wake(write('two/b.txt'));
+      list = goals.listGoals();
+      assert.equal(list.length, 2);
+      assert.deepEqual(list.map(g => g.checkpoint.artifacts), [['one/a.txt'], ['two/b.txt']]);
+    }));
+
+  await test('旧工具记录从半截路径开始时也不混入个人结论，独立写下的步骤保留', () => {
+    const store = createLifeGoals({ dataDir: makeTempDir() });
+    const log = '三页.txt ×2，desk_list 完成，读过 旧稿.md，space_read 完成 ×2';
+    const last = '已经看完三页，最后一句要再想想';
+    const g = store.createGoal(basic({ stepSummary: log + '；' + last }));
+    assert.equal(store.displayGoal(g).step, last);
+    assert.equal(store.listGoals()[0].checkpoint.stepSummary, log + '；' + last);
+  });
+
+  await test('写作任务只做查询和整理也不能自动结项，阅读任务可以正常结束', async () =>
+    isolated(async ({ goals, wake, desk }) => {
+      desk.writeFile('r.txt', '现有原文');
+      const g = goals.createGoal(basic({ nextAction: '修改最后两行', artifacts: ['r.txt'] }));
+      const inspect = [tool('desk_read', { path: 'r.txt' }), tool('space_read', {}), tool('skill_list', {}), '看完了。'];
+      const out = await wake([...inspect], g.id);
+      assert.ok(out.checkpointSaved);
+      assert.equal(out.taskCompleted, false);
+      const reading = goals.createGoal({ title: '读一遍', checkpoint: { nextAction: '通读全文' } });
+      assert.equal((await wake([...inspect], reading.id)).taskCompleted, true);
+    }));
+
+  await test('超过五十个文件后重写早期草稿，近期列表和版本核验保留该文件', async () =>
+    isolated(async ({ goals, wake, desk }) => {
+      const paths = Array.from({ length: 50 }, (_, i) => 'series/' + i + '.md');
+      desk.writeFile(paths[0], '草稿');
+      const g = goals.createGoal(basic({ artifacts: paths }));
+      await wake([tool('desk_write', { path: paths[0], content: '改稿' }),
+        tool('desk_write', { path: 'series/50.md', content: '新稿' }), '[[PENDING]]'], g.id);
+      const updated = goals.listGoals()[0];
+      assert.equal(updated.checkpoint.artifacts.length, 50);
+      const { recent } = goals.displayGoal(updated);
+      assert.deepEqual(recent.slice(0, 2).map(r => r.path), ['series/50.md', paths[0]]);
+      assert.equal(recent[1].status, '版本一致');
+    }));
+}

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { canCallAutonomously } from './mcp-client.mjs';
 import { createCapabilityRequests } from './capability-requests.mjs';
 import { loadDeskImage } from './outbound-image.mjs';
+import { projectTitle } from './project-brief.mjs';
 import { createLifeGoals } from './life-goals.mjs';
 import { gateChatMemory } from './companion-cognition.mjs';
 import { assembleContextBlocks, gatedMemoryBlocks } from './context-budget.mjs';
@@ -55,12 +56,13 @@ export function wantsAgentFollowup(userText, messages = []) {
 }
 
 // Scan JSON objects so nested arrays and literal "]]" in source code survive.
+const incompleteCall = Symbol('incomplete');
 function parseCalls(text, limit) {
   const calls = [];
   const marker = /\[\[TOOL:\s*/gi;
   while (calls.length < limit && marker.exec(text)) {
     const start = marker.lastIndex;
-    let quoted = false, depth = 0, parsed = false;
+    let quoted = false, depth = 0, parsed = false, closed = false;
     for (let i = start; i < text.length; i++) {
       const c = text[i];
       if (quoted && c === '\\') { i++; continue; }
@@ -71,6 +73,7 @@ function parseCalls(text, limit) {
       if (c === '}' && depth === 0) {
         const end = /^\s*\]\]/.exec(text.slice(i + 1));
         if (end) {
+          closed = true;
           try {
             calls.push(JSON.parse(text.slice(start, i + 1)));
             parsed = true;
@@ -80,7 +83,7 @@ function parseCalls(text, limit) {
         break;
       }
     }
-    if (!parsed) { calls.push({}); break; }
+    if (!parsed) { calls.push({ [incompleteCall]: !closed }); break; }
   }
   return calls;
 }
@@ -275,11 +278,49 @@ export function createAgentToolbox({
     return reminders.addReminder({ text: a.text, dueAt: a.dueAt, trusted: true });
   });
   const lifeGoals = createLifeGoals({ dataDir: configStore?.dataDir, onChange: onGoalsChange, taskLedger });
-  register('goal_manage', 'action:list|create|update|checkpoint|complete|abandon,id?,title?,description?,kind:one_shot|recurring|ongoing,status?,priority:1-5,schedule?:{nextRunAt,intervalMinutes,weekday:0-6,hour},checkpoint?:{stepSummary,obstacle?,tried?,nextAction,artifacts},progressNote?', (a, ctx) => {
+  register('goal_manage', 'action:list(offset?用最后一项的nextOffset翻页)|inspect(指定id，offset?用next翻页查看文件)|create|update|checkpoint|complete|abandon,id?,title?,description?,kind:one_shot|recurring|ongoing,status?,priority:1-5,schedule?:{nextRunAt,intervalMinutes,weekday:0-6,hour},checkpoint?:{stepSummary,obstacle?,tried?,nextAction,artifacts},progressNote?', (a, ctx) => {
     const store = ctx.lifeGoals || lifeGoals;
     const { action, id, intentId, ...fields } = a;
     switch (action) {
-      case 'list': return store.listGoals();
+      case 'list': {
+        const goals = store.listGoals().sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active')
+          || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+        const offset = Number.isSafeInteger(a.offset) && a.offset >= 0 ? a.offset : 0;
+        const list = [];
+        let room = ctx.pageLimit - 150;
+        for (const g of goals.slice(offset)) {
+          const cp = g.checkpoint;
+          const reference = cp?.lastOutputs?.at(-1)?.path || cp?.reading?.at(-1)?.path || cp?.artifacts?.at(-1);
+          const value = { id: g.id, title: projectTitle(g, reference).slice(0, 80).toWellFormed(), kind: g.kind,
+            status: g.status, ...(cp && { checkpoint: { nextAction: cp.nextAction?.slice(0, 120).toWellFormed() } }) };
+          const size = JSON.stringify(value).length + 1;
+          if (list.length && room < size) break;
+          list.push(value);
+          room -= size;
+        }
+        if (list.length && offset + list.length < goals.length) list.at(-1).nextOffset = offset + list.length;
+        return list;
+      }
+      case 'inspect': {
+        const goal = store.listGoals().find(item => item.id === id);
+        if (!goal) throw Error('找不到目标');
+        const offset = Number.isSafeInteger(a.offset) && a.offset >= 0 ? a.offset : 0;
+        const recent = goal.checkpoint?.lastOutputs?.map(x => x.path) || [];
+        const paths = [...new Set([...recent.toReversed(), ...(goal.checkpoint?.artifacts || []).toReversed(),
+          ...(taskLedger?.getTask(id)?.artifacts || []).toReversed()])];
+        const artifacts = [];
+        let room = ctx.pageLimit - 400;
+        for (const path of paths.slice(offset, offset + 8)) {
+          const item = { path, available: taskLedger?.verify(path).ok };
+          const size = JSON.stringify(item).length + 1;
+          if (artifacts.length && room < size) break;
+          artifacts.push(item);
+          room -= size;
+        }
+        const next = offset + artifacts.length;
+        return { id: goal.id, status: goal.status, title: goal.title.slice(0, 90), artifacts,
+          total: paths.length, next: next < paths.length ? next : null };
+      }
       case 'create': return store.createGoal(fields);
       case 'update': return store.updateGoal(id, fields);
       case 'checkpoint': return store.saveCheckpoint(id, a.checkpoint || a);
@@ -449,7 +490,8 @@ export function createAgentToolbox({
     }
     const { signal } = ctx;
     const turnStartMs = Date.now(), images = new Map(), files = new Set(), toolFailStreaks = new Map(), repeatCallCounts = new Map();
-    const failures = { toolFailures: 0, malformedCalls: 0, unknownTools: 0, restrictedTools: 0, invalidArguments: 0 };
+    let unchangedViews = 0;
+    const failures = { toolFailures: 0, malformedCalls: 0, incompleteCalls: 0, unknownTools: 0, restrictedTools: 0, invalidArguments: 0 };
     let lastRejection;
     const mutatingTools = new Set(['interest_note', 'growth_journal', 'creative_review', 'desk_write', 'desk_edit', 'desk_run', 'blender_run', 'godot_run', 'space_update', 'goal_manage', 'project_manage', 'skill_create', 'zotero_manage', 'make_work', 'study_method']);
     const readOnlyActions = new Set(['status', 'list', 'get', 'search', 'inspect', 'review', 'recall', 'lookback', 'history']);
@@ -479,7 +521,7 @@ export function createAgentToolbox({
       }
       const progressSummary = [...actions].map(([label, count]) => label + (count > 1 ? ' ×' + count : '')).join('，');
       const latestImg = latestImage();
-      const toolUsage = { ...ctx.reading.counts, ...failures, limit, used: results.length,
+      const toolUsage = { ...ctx.reading.counts, ...failures, unchangedViews, limit, used: results.length,
         ...(ctx.autonomous && { undeliveredReads: results.slice(deliveredSteps).filter(row => row.page).length }),
         ...(ctx.autonomous && ctx.tools.has('growth_journal') && { growth: growthUsage }),
         ...(ctx.autonomous && ctx.tools.has('interest_note') && { interests: interestUsage }),
@@ -546,7 +588,7 @@ export function createAgentToolbox({
       const mayHaveFocus = currentGoal || ctx.creativeTitle || calls.some(c => c.name === 'goal_manage');
       const room = ctx.autonomous && mayHaveFocus ? 7500 : 10500;
       ctx.pageLimit = Math.max(1500, Math.min(6000, Math.floor(room / Math.max(1, calls.length))));
-      for (const { name, args = {} } of calls) {
+      for (const { name, args = {}, [incompleteCall]: incomplete } of calls) {
         signal?.throwIfAborted();
         const tool = ctx.tools.get(name);
         let rejected = false;
@@ -555,6 +597,10 @@ export function createAgentToolbox({
           if (typeof name !== 'string' || !name.trim()) {
             rejected = true;
             failures.malformedCalls++;
+            if (incomplete) {
+              failures.incompleteCalls++;
+              throw Error('工具调用不完整，JSON 或标记未闭合，这一项没有执行。可拆短后单独重发。');
+            }
             throw Error('调用格式有误，请检查 JSON 和 name 字段，单独重发这一项。');
           }
           if (!tool) {
@@ -599,7 +645,7 @@ export function createAgentToolbox({
             for (const file of row.files) {
               files.add(file);
               if (ctx.autonomous && ctx.tools.has('interest_note') && name !== 'zotero_manage') {
-                const check = verifyArtifact(desk, file);
+                const check = verifyArtifact(desk, file, { capture: true });
                 if (check.ok) ctx.produced.set(file, check);
               }
               const stamp = imageStamp(desk, file, turnStartMs);
@@ -675,7 +721,11 @@ export function createAgentToolbox({
           const callKey = JSON.stringify([name, args, row.result]);
           const seen = (repeatCallCounts.get(callKey) || 0) + 1;
           repeatCallCounts.set(callKey, seen);
-          if (seen >= 3) repeatHint = '\n相同调用已多次返回相同结果，请按需换一种方法或休息。';
+          if (seen >= 2 && (['space_read', 'desk_list', 'skill_list', 'skill_inspect'].includes(name) ||
+            (['goal_manage', 'project_manage', 'creative_review', 'zotero_manage'].includes(name) && readOnlyActions.has(args.action)))) {
+            unchangedViews++;
+            repeatHint = '\n本轮同样的查询结果未变。需要具体内容可指定条目、文件或翻页，也可以换个方向。';
+          } else if (seen >= 3) repeatHint = '\n相同调用已多次返回相同结果，请按需换一种方法或休息。';
           if (limit > 10 && seen >= 12) stopReason = 'repeated_tool';
         }
         stalled = Boolean(stopReason);

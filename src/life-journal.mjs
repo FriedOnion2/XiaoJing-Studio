@@ -46,7 +46,7 @@ export function appendLifeJournal(dataDir, result, reason, at) {
   const usage = result.toolUsage;
   const toolUsage = usage && Object.fromEntries(['limit', 'used', 'deskReads', 'repeatedPages', 'changedFiles', 'autoContinued', 'resumedReads',
     'manualContinued', 'manualResumed', 'undeliveredReads',
-    'toolFailures', 'malformedCalls', 'unknownTools', 'restrictedTools', 'invalidArguments']
+    'unchangedViews', 'toolFailures', 'malformedCalls', 'incompleteCalls', 'unknownTools', 'restrictedTools', 'invalidArguments']
     .filter(k => Number.isSafeInteger(usage[k]) && usage[k] >= 0 && usage[k] <= 80).map(k => [k, usage[k]]));
   if (usage && ['budget', 'repeated_read', 'repeated_tool', 'tool_error', 'model_error', 'returned'].includes(usage.stopReason))
     toolUsage.stopReason = usage.stopReason;

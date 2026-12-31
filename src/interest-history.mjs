@@ -143,9 +143,10 @@ export function createInterestHistory({ configStore, desk, clock }) {
     const event = { at: now.toISOString(), action, detail, related, origin: origins.has(origin) ? origin : 'unknown' };
     if (action === 'create') {
       if (!produced?.has(artifactPath)) throw Error('只可关联本轮自己写出的书桌作品');
-      const check = verifyArtifact(desk, artifactPath, { fingerprint: true });
-      if (!check.ok || !check.digest || check.size !== produced.get(artifactPath).size
-        || check.updatedAt !== produced.get(artifactPath).updatedAt) throw Error('作品已变化或无法核验，请重新检查');
+      const saved = produced.get(artifactPath);
+      const check = verifyArtifact(desk, artifactPath, { fingerprint: true, capture: true });
+      if (!check.ok || !check.digest || !saved.fileStamp || check.fileStamp !== saved.fileStamp
+        || (saved.digest && saved.digest !== check.digest)) throw Error('作品已变化或无法核验，请重新检查');
       event.artifact = { path: artifactPath, digest: check.digest };
     }
     for (let i = current.events.length - 1; i >= 0; i--) {

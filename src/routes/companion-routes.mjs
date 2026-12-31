@@ -1,4 +1,5 @@
 import { createPersonalSpace } from '../personal-space.mjs';
+import { projectTitle } from '../project-brief.mjs';
 import { createLifeGoals } from '../life-goals.mjs';
 import { createDreamDiary } from '../dream-and-forget.mjs';
 import path from 'node:path';
@@ -14,7 +15,7 @@ export function createCompanionRoutes({
   stickerStore, reminderService, groupAmbient, screenWatcher, watchTogether = null, systemAudio = null, duplexVoice = null, agentWatcher = null, personaAutonomy = null, traceHub,
 }) {
   const space = createPersonalSpace({ dataDir: configStore.dataDir, desk: xiaojingDesk });
-  const goals = createLifeGoals({ dataDir: configStore.dataDir });
+  const goals = createLifeGoals({ dataDir: configStore.dataDir, taskLedger });
   const diary = createDreamDiary({ dataDir: configStore.dataDir });
   const shanghai = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' });
   function today() {
@@ -83,7 +84,8 @@ export function createCompanionRoutes({
       sendJson(res, 200, { ok: true, project: creativeReview.selectBestVersion({ projectId, version, reason: reason || '主人选定' }) });
     }],
     ['GET /api/tasks/ledger', async (_req, res) => sendJson(res, 200, {
-      ok: true, tasks: taskLedger.listTasks({ recheck: true }), studioHealth: creativeStudio.getStudioHealth(),
+      ok: true, tasks: taskLedger.listTasks({ recheck: true }).map(t => t.kind === 'autonomous_project'
+        ? { ...t, displayTitle: projectTitle(t, t.artifacts.at(-1)) } : t), studioHealth: creativeStudio.getStudioHealth(),
     })],
     ['POST /api/tasks/:id/resume', control('resume')],
     ['POST /api/tasks/:id/pause', control('pause')],
@@ -109,7 +111,10 @@ export function createCompanionRoutes({
       const page = interestLoop.interestPage({ topic: url.searchParams.get('topic'), offset: url.searchParams.get('offset') });
       sendJson(res, 200, { ok: true, ...(page || { events: [], next: null }) });
     }],
-    ['GET /api/life-goals', async (_req, res) => sendJson(res, 200, { ok: true, goals: goals.listGoals() })],
+    ['GET /api/life-goals', async (_req, res) => {
+      const rows = goals.listGoals();
+      sendJson(res, 200, { ok: true, goals: rows, views: Object.fromEntries(rows.map(g => [g.id, goals.displayGoal(g)])) });
+    }],
     ['GET /api/life-journal', async (_req, res, url) => {
       sendJson(res, 200, { ok: true, entries: readLifeJournal(configStore.dataDir, url.searchParams.get('limit')) });
     }],

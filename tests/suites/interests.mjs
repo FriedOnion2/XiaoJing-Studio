@@ -553,4 +553,53 @@ export async function registerInterestTests(test) {
     assert.deepEqual(searched, []);
     assert.deepEqual(details, ['BV1TestVideo2']);
   });
+
+  await test('写完到关联兴趣之间，同长改写且还原修改时间的文件仍需重新核对', async () => {
+    const dataDir = makeTempDir(), configStore = testConfig(dataDir);
+    const desk = createXiaojingDesk({ dataDir });
+    const loop = createInterestLoop({ configStore, desk });
+    const box = createAgentToolbox({ configStore, interestLoop: loop, desk });
+    const rel = 'later.txt';
+    const write = desk.writeFile;
+    desk.writeFile = (...args) => {
+      const result = write(...args);
+      fs.utimesSync(desk.resolveArtifactPath(rel), 1700000000, 1700000000);
+      return result;
+    };
+    const row = await toolRun(box, [['desk_write', { path: rel, content: '原稿' }],
+      ['interest_note', { topic: '信纸', action: 'create', detail: '试了竖排', artifactPath: rel }]], {
+      onToolResult(item) {
+        if (item.name !== 'desk_write') return;
+        const file = desk.resolveArtifactPath(rel);
+        const saved = fs.statSync(file);
+        fs.writeFileSync(file, '改稿');
+        fs.utimesSync(file, saved.atime, saved.mtime);
+        assert.equal(saved.mtime.toISOString(), fs.statSync(file).mtime.toISOString());
+      },
+    });
+    assert.equal(row.results[1].ok, false);
+    assert.equal(loop.interestHistory('信纸'), null);
+  });
+
+  await test('大型作品仅在明确关联时计算完整指纹，核验信息不进工具输出', async () => {
+    const dataDir = makeTempDir(), configStore = testConfig(dataDir);
+    const desk = createXiaojingDesk({ dataDir });
+    const loop = createInterestLoop({ configStore, desk });
+    const box = createAgentToolbox({ configStore, interestLoop: loop, desk });
+    const write = desk.writeFile;
+    const rel = 'large.txt';
+    desk.writeFile = (...args) => {
+      const result = write(...args);
+      fs.truncateSync(desk.resolveArtifactPath(rel), 16 * 1024 * 1024 + 1);
+      return result;
+    };
+    const { verifyArtifact } = await import('../../src/creative-studio.mjs');
+    const row = await toolRun(box, [['desk_write', { path: rel, content: '草稿' }],
+      ['interest_note', { topic: '书签排版', action: 'create', detail: '留了初稿', artifactPath: rel }]]);
+    const saved = verifyArtifact(desk, rel, { capture: true });
+    assert.ok(saved.fileStamp && !saved.digest);
+    assert.ok(row.results[1].ok);
+    assert.doesNotMatch(JSON.stringify(row.prompts), /fileStamp|"digest"/);
+    assert.equal(loop.interestPage({ topic: '书签排版' }).events[0].artifact.status, 'unchanged');
+  });
 }

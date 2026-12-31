@@ -1,3 +1,4 @@
+import { goalsBrief, fileRelationship, lastOutputs, projectView } from './project-brief.mjs';
 import { mergeBookmarks } from './desk-reading.mjs';
 import { roundProgress } from './task-ledger.mjs';
 import fs from 'node:fs';
@@ -59,7 +60,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     const stage = { paused: '手动暂停', completed: '已完成', abandoned: '已取消' }[goal.status]
       || (status === 'running' ? '自主创作' : goal.checkpoint ? '保留断点' : '等待计划');
     const patch = {
-      ...(round && roundProgress(task, round)),
+      ...(round?.rows && roundProgress(task, round)),
       stage, status, projectPaused: goal.status === 'paused',
       lastError: status === 'completed' ? '' : task?.lastError || '',
       title: goal.title, goal: [goal.title, goal.description].filter(Boolean).join(' '),
@@ -75,7 +76,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     onChange?.();
     return goal;
   }
-  function normalize(input, old = {}) {
+  function normalize(input, old = {}, round) {
     const now = time(), stamp = iso(now);
     const { title, description, kind = 'one_shot', status = 'active', priority = 3,
       checkpoint, progressNotes, intentId } = { ...old, ...input };
@@ -95,6 +96,13 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     schedule.nextRunAt = merged.nextRunAt != null && !reset ? iso(merged.nextRunAt) : nextSlot(schedule, now, true);
     const notes = strings(progressNotes);
     if (input.progressNote) notes.push(clip(input.progressNote));
+    const paths = checkpoint?.artifacts ?? old.checkpoint?.artifacts;
+    // Move verified rewrites into the retained window before applying the 50-file cap.
+    const written = new Set(round?.outputs || []);
+    const artifacts = strings(written.size && Array.isArray(paths)
+      ? [...paths.filter(file => !written.has(file)), ...written] : paths);
+    const outputs = checkpoint && lastOutputs(taskLedger, old.checkpoint?.lastOutputs, round?.outputs, artifacts);
+    const activity = round?.activity ?? old.checkpoint?.activity;
     return {
       id: old.id || randomUUID(), title: clip(title), description: clip(description, 1500),
       kind, status, priority, schedule, ...(intentId ? { intentId: clip(intentId) } : {}),
@@ -106,7 +114,9 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
         obstacle: clip(checkpoint.obstacle ?? old.checkpoint?.obstacle, 180),
         tried: clip(checkpoint.tried ?? old.checkpoint?.tried, 180),
         reading: mergeBookmarks(old.checkpoint?.reading, checkpoint.reading),
-        artifacts: strings(checkpoint.artifacts ?? old.checkpoint?.artifacts),
+        artifacts,
+        ...(outputs?.length && { lastOutputs: outputs }),
+        ...(activity && { activity: clip(activity, 380) }),
         updatedAt: checkpoint === old.checkpoint ? checkpoint.updatedAt : stamp,
       } : null,
       progressNotes: notes.slice(-50), createdAt: old.createdAt || stamp, updatedAt: stamp,
@@ -128,7 +138,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     if (changed) atomicWriteFile(file, JSON.stringify({ goals }, null, 2), { mode: 0o600 });
   }
   function createGoal(input, round) {
-    const goals = listGoals(), goal = normalize(input);
+    const goals = listGoals(), goal = normalize(input, {}, round);
     if (goal.status === 'completed' && !verified(goal)) throw Error('请先提交可验收的书桌作品');
     goals.push(goal);
     return persist(goals, goal, round);
@@ -138,13 +148,13 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     if (index < 0) throw Error('找不到目标');
     const old = goals[index];
     if (input.status === 'completed' && !verified(old)) throw Error('请先提交可验收的书桌作品');
-    goals[index] = normalize(input, old);
+    goals[index] = normalize(input, old, round);
     return persist(goals, goals[index], round);
   }
-  function upsertCheckpoint(input, round) {
+  function upsertCheckpoint(input, round = {}) {
     const projectId = round.creativeProjectId;
     const active = listGoals().filter(g => g.status === 'active' && g.checkpoint);
-    const existing = active.find(g => {
+    const candidates = active.filter(g => {
       if ((g.intentId || '') !== (input.intentId || '')) return false;
       const task = taskLedger?.getTask(g.id);
       if (projectId) return g.id === projectId || task?.projectId === projectId || task?.creativeProjectId === projectId;
@@ -154,11 +164,16 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
       return !task?.creativeProjectId && g.kind === (input.kind || 'one_shot')
         && g.title === input.title && g.description === input.description;
     });
+    const matches = candidates.map(goal => ({ goal, strength: projectId || input.intentId
+      ? 4 : fileRelationship(goal.checkpoint, input.checkpoint) })).filter(row => row.strength > 0)
+      .sort((a, b) => b.strength - a.strength);
+    const existing = matches.length && matches[0].strength !== matches[1]?.strength && matches[0].goal;
     if (existing) {
       const previous = existing.checkpoint;
       return updateGoal(existing.id, { checkpoint: { ...input.checkpoint,
         nextAction: previous.nextAction || input.checkpoint.nextAction,
-        stepSummary: [previous.stepSummary, input.checkpoint.stepSummary].filter(Boolean).join('；').slice(-1200),
+        stepSummary: round.activity && previous.stepSummary != null ? previous.stepSummary :
+          [previous.stepSummary, input.checkpoint.stepSummary].filter(Boolean).join('；').slice(-1200),
         artifacts: [...new Set([...(previous.artifacts || []), ...(input.checkpoint.artifacts || [])])],
       } }, round);
     }
@@ -187,13 +202,10 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
       .sort((a, b) => b.priority - a.priority || a.schedule.nextRunAt.localeCompare(b.schedule.nextRunAt));
   }
   function buildGoalsPromptBlock({ maxChars = 700, goals = pickDueGoals() } = {}) {
-    return goals.map(g => {
-      const cp = g.checkpoint;
-      return [g.id, g.kind, clip(g.title, 100), cp && '下一步 ' + clip(cp.nextAction, 140),
-        cp?.obstacle && '问题 ' + clip(cp.obstacle, 90), cp?.tried && '尝试过 ' + clip(cp.tried, 90),
-        cp && '最近断点 ' + String(cp.stepSummary || '').slice(-180),
-        cp && '成果 ' + clip(cp.artifacts.join(', '), 100), clip(g.description, 100), clip(g.progressNotes.at(-1), 80)].filter(Boolean).join(' ');
-    }).join('\n').slice(0, Math.max(0, maxChars));
+    return goalsBrief(goals, taskLedger, maxChars);
   }
-  return { restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, upsertCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun };
+  function displayGoal(goal) {
+    return projectView(goal, taskLedger);
+  }
+  return { displayGoal, restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, upsertCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun };
 }

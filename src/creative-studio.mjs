@@ -5,7 +5,7 @@ import { createHeavyScheduler } from './background-worker.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { scanCodeSafety } from './evolution-guard.mjs';
 
-// Only hash explicitly selected attachments. Ordinary project checks stay lightweight.
+// Full fingerprints are for selected attachments and bounded, recent work.
 export function attachmentDigest(file) {
   const hash = createHash('sha256');
   const buffer = Buffer.allocUnsafe(64 * 1024);
@@ -17,7 +17,7 @@ export function attachmentDigest(file) {
   } finally { fs.closeSync(fd); }
 }
 
-export function verifyArtifact(desk, relPath, { fingerprint = false } = {}) {
+export function verifyArtifact(desk, relPath, { fingerprint = false, capture = false } = {}) {
   const result = { path: relPath, ok: false };
   try {
     if (!relPath || typeof relPath !== 'string') throw Error('缺少书桌路径');
@@ -42,8 +42,12 @@ export function verifyArtifact(desk, relPath, { fingerprint = false } = {}) {
           throw Error('缺少文献条目');
       } else if (!/^@\w+\s*\{\s*[^,{}]+,\s*\w+\s*=\s*[\s\S]+\}$/.test(raw)) throw Error('BibTeX 无效');
     }
+    // Never send this internal stamp to a model. Do not stream a large render into
+    // the hash function on every tool call. Its full hash is taken on explicit selection.
+    const version = capture && fs.statSync(file, { bigint: true });
     return { ...result, ok: true, size: stat.size, updatedAt: stat.mtime.toISOString(),
-      ...(fingerprint && { digest: attachmentDigest(file) }) };
+      ...(capture && { fileStamp: [version.dev, version.ino, version.ctimeNs, version.mtimeNs, version.size].join('/') }),
+      ...((fingerprint || (capture && stat.size <= 16 * 1024 * 1024)) && { digest: attachmentDigest(file) }) };
   } catch (error) {
     return { ...result, error: error.code ? '书桌文件不存在或不可读' : error instanceof SyntaxError ? 'JSON 无效' : error.message };
   }

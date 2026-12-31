@@ -380,14 +380,29 @@
       return item;
     });
   }
-  function renderGoals({ goals }) {
+  function renderGoals({ goals, views = {} }) {
     const labels = { active: '进行中', completed: '已完成', abandoned: '已停止', paused: '已暂停' };
-    list('lifeGoals', goals, '还没有长期目标', g => card(g.title, labels[g.status] || g.status,
-      g.description, g.checkpoint?.stepSummary || g.progressNotes?.at(-1),
-      g.checkpoint?.obstacle && '遇到的问题 · ' + g.checkpoint.obstacle,
-      g.checkpoint?.tried && '尝试过 · ' + g.checkpoint.tried,
-      g.checkpoint?.nextAction && '下一步 · ' + g.checkpoint.nextAction,
-      g.checkpoint?.artifacts?.join(' · ')));
+    list('lifeGoals', goals, '还没有长期目标', g => {
+      const cp = g.checkpoint;
+      const view = views[g.id];
+      const files = cp?.artifacts || [];
+      const recent = view?.recent || files.slice(-3).reverse().map(path => ({ path }));
+      const item = card(view?.title || g.title, labels[g.status] || g.status,
+        g.description, (view ? view.step : cp?.stepSummary) || g.progressNotes?.at(-1),
+        cp?.obstacle && '遇到的问题 · ' + cp.obstacle, cp?.tried && '尝试过 · ' + cp.tried,
+        cp?.nextAction && '下一步 · ' + cp.nextAction,
+        ...recent.map(file => [file.path, file.status].filter(Boolean).join(' · ')));
+      if (files.length > recent.length || cp?.activity || (view && cp?.stepSummary && !view.step)) {
+        const details = node('details');
+        details.className = 'interest-history';
+        details.append(node('summary', '查看操作记录' + (files.length ? '与全部 ' + files.length + ' 个文件' : '')));
+        const activity = cp.activity || (!view?.step && cp.stepSummary);
+        if (activity) details.append(node('p', '工具操作 · ' + activity));
+        for (const file of files.slice().reverse()) details.append(node('p', file));
+        item.append(details);
+      }
+      return item;
+    });
   }
   function countsLine(title, counts, labels) {
     const parts = Object.entries(labels).filter(([k]) => counts?.[k] > 0)
@@ -398,7 +413,7 @@
     if (!u?.toolFailures) return '';
     const execution = u.toolFailures - (u.malformedCalls || 0) - (u.unknownTools || 0)
       - (u.restrictedTools || 0) - (u.invalidArguments || 0);
-    return countsLine('工具问题', { ...u, execution }, { malformedCalls: '格式错误', unknownTools: '名称未知',
+    return countsLine('工具问题', { ...u, execution }, { malformedCalls: '格式错误', incompleteCalls: '其中未闭合', unknownTools: '名称未知',
       restrictedTools: '未开放', invalidArguments: '参数格式错误', execution: '执行失败' });
   }
   function readingCounts(u) {
@@ -407,7 +422,7 @@
     return ['工具 ' + u.used + ' / ' + u.limit, '阅读 ' + u.deskReads,
       u.autoContinued != null && '自动续页 ' + u.autoContinued + resumed(u.resumedReads),
       u.manualContinued && '按坐标续读 ' + u.manualContinued + resumed(u.manualResumed),
-      '重读 ' + u.repeatedPages, '发现变更 ' + u.changedFiles,
+      '重读 ' + u.repeatedPages, u.unchangedViews && '同结果查询 ' + u.unchangedViews, '发现变更 ' + u.changedFiles,
       u.undeliveredReads && '未送达正文 ' + u.undeliveredReads].filter(Boolean);
   }
   function renderLife({ entries }) {
@@ -464,7 +479,7 @@
     const recent = tasks.filter(t => t.status === 'completed').slice(0, 5);
     list('taskProgress', current.concat(recent), '暂时没有后台任务', t => {
       const last = t.artifactChecks.at(-1);
-      const item = card(t.title, (t.kind === 'owner_task' ? '主人任务' : '自主项目') + ' · ' + t.stepsDone + ' / ' + t.maxSteps + ' 步',
+      const item = card(t.displayTitle || t.title, (t.kind === 'owner_task' ? '主人任务' : '自主项目') + ' · ' + t.stepsDone + ' / ' + t.maxSteps + ' 步',
         t.lastTool && '最近工具 · ' + t.lastTool,
         last && '最新产物 · ' + last.path + (last.ok ? ' ✓' : ' · ' + last.error),
         t.nextStep && '下一步 · ' + t.nextStep, t.lastError, t.deliveryStatus === 'failed' && 'QQ 发送失败',
