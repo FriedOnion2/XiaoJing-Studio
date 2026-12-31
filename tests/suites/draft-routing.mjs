@@ -5,7 +5,7 @@ import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
 import { createXiaoJingApp } from '../../src/server.mjs';
 import { createAutonomousLoop } from '../../src/autonomous.mjs';
 import { createLifeGoals } from '../../src/life-goals.mjs';
-import { createOutboxDrafts } from '../../src/outbox-drafts.mjs';
+import { createOutboxDrafts, selectArtifact } from '../../src/outbox-drafts.mjs';
 
 const tool = (name, args) => '[[TOOL:' + JSON.stringify({ name, args }) + ']]';
 const send = (text, artifactPath) => tool('send_owner_message', { text, artifactPath });
@@ -43,6 +43,24 @@ async function isolated(run) {
 }
 
 export async function registerDraftRoutingTests(test) {
+  await test('指定附件沿用当前项目编号，同时尊重已经登记的验收失败', async () =>
+    isolated(async ({ app }) => {
+      const preferred = 'page.md';
+      app.xiaojingDesk.writeFile(preferred, '草稿');
+      const register = (projectId, verified) => app.creativeReview.recordVersion({ projectId, verified,
+        artifactPath: preferred, kind: 'paper' });
+      const select = projectId => selectArtifact({ projectId, files: [preferred], preferred, fixedArtifact: true,
+        creativeReview: app.creativeReview, verify: app.taskLedger.verify });
+      register('甲', false);
+      assert.equal(select('乙'), null);
+      register('甲', true);
+      assert.equal(select('乙').projectId, '乙');
+      register('乙', true);
+      register('甲', false);
+      assert.equal(select('甲'), null);
+      assert.equal(select('乙').projectId, '乙');
+    }));
+
   await test('同一项目还有其他附件时，只发出一份不会把整个项目标为送达', async () =>
     isolated(async ({ a, app, box, wake, configure }) => {
       await wake(a.id, write('a.md', '甲'), send('看甲', 'a.md'));

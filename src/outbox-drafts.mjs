@@ -44,11 +44,16 @@ export function selectArtifact({ files, projectId, creativeReview, verify, prefe
     ?? versions.find(v => v.version === project?.bestVersion);
   const order = fixedArtifact ? [preferred] : [best?.artifactPath, preferred, ...candidates.filter(isImageArtifact), ...candidates].filter(Boolean);
   for (const file of new Set(order)) {
-    if (project?.versions.some(v => key(v.artifactPath) === key(file)) &&
-        !versions.some(v => key(v.artifactPath) === key(file))) continue;
+    const lastAtPath = p => p?.versions.findLast(v => key(v.artifactPath) === key(file));
+    const own = lastAtPath(project);
+    if (own && !own.verified) continue;
+    // An explicit upload may reuse an existing file without taking over its
+    // old project. Do not bypass a failed review by changing the goal ID.
+    if (fixedArtifact && !own && creativeReview?.listProjects?.().some(p => lastAtPath(p)?.verified === false))
+      continue;
     const check = verify(file, { fingerprint: fixedArtifact || isImageArtifact(file) });
     if (!check?.ok || (fixedArtifact && !check.digest)) continue;
-    const version = file === best?.artifactPath ? best : versions.findLast(v => key(v.artifactPath) === key(file));
+    const version = !fixedArtifact && file === best?.artifactPath ? best : own;
     return { artifactPath: file, projectId: project?.projectId || projectId, ...(fixedArtifact && { fixedArtifact: true }),
       ...(check.digest && { artifactDigest: check.digest }),
       bestVersion: version?.version || bestVersion || 'v1', artifactSize: check.size, artifactUpdatedAt: check.updatedAt };
