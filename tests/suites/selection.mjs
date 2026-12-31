@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { createPersonaEngine } from '../../src/persona.mjs';
+import { createPersonaAutonomy } from '../../src/persona-autonomy.mjs';
+import { createCognitiveWorld } from '../../src/cognitive-world.mjs';
+import { createRelationshipHistory } from '../../src/relationship-history.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildAgyPrompt } from '../../src/agy-cli.mjs';
@@ -30,6 +34,172 @@ function memories() {
 }
 
 export async function registerSelectionTests(test) {
+  await test('缺少旧事的依据不能推断对方没说过，表达感受和受托创作分别处理', () => {
+    const persona = createPersonaEngine(testConfig(makeTempDir()));
+    const prompt = (queryText, channel = 'direct') => persona.buildSystemPrompt({ queryText, channel }).prompt;
+    assert.match(prompt('还记得上次去海边穿了什么吗'), /无法判断对方是否提过/);
+    assert.match(prompt('今天有点累', 'qq_private'), /只回应眼前的感受/);
+    assert.match(prompt('你也必须喜欢红色'), /委托要求/);
+    assert.doesNotMatch(prompt('请帮我打印文件'), /委托要求|无法判断对方是否提过|只回应眼前的感受/);
+    assert.doesNotMatch(prompt('记得我吗', 'qq_group'), /无法判断对方是否提过/);
+  });
+
+  await test('单独一方说的第一人称偏好带有来源，同一记忆的不同说话人不混用', async () => {
+    const { memory, recall } = memories();
+    const add = (speaker, text, evidenceType) => memory.addMemory({ title: '杯子', text, speaker,
+      evidenceType, pinned: false, asyncEmbed: false }).id;
+    const a = add('owner', '杯子我喜欢陶瓷', 'owner_utterance');
+    const b = add('assistant', '杯子我喜欢玻璃', 'assistant_reply');
+    const result = await recall('杯子');
+    assert.match(result.items.find(i => i.id === a)?.line || '', /对方说过/);
+    assert.match(result.items.find(i => i.id === b)?.line || '', /我曾回复/);
+    assert.deepEqual(gateChatMemory(result, {}, { queryText: '你自己喜欢什么杯子' }).usedIds, [b]);
+    assert.deepEqual(gateChatMemory(result, {}, { queryText: '我喜欢什么杯子' }).usedIds, [a]);
+  });
+
+  await test('不知道当时衣服的颜色时，不借用另一个物体的颜色或实验的无关结论', async () => {
+    const { memory, chat, dataDir } = memories();
+    const world = createCognitiveWorld({ dataDir });
+    world.recordNode({ kind: 'verified_fact', subject: '纸桥实验', statement: '纸桥复测承受七枚硬币', evidenceRef: 'a' });
+    const q = '我第一次做纸桥实验的那天穿了什么颜色的衣服？';
+    for (const query of [q, '上次旅行的箱子是什么颜色？', '工作室的窗帘是什么颜色？']) {
+      assert.deepEqual((await chat(query)).usedIds, [], query);
+      assert.equal(world.buildCognitionBrief({ query }), '', query);
+    }
+    const exact = memory.addMemory({ title: '纸桥实验', text: '纸桥实验那天穿了浅绿的衣服', pinned: true, asyncEmbed: false });
+    const own = memory.addMemory({ title: '配色', text: '我喜欢蓝色', pinned: true, asyncEmbed: false });
+    assert.deepEqual((await chat(q)).usedIds, [exact.id]);
+    assert.deepEqual((await chat('你记得我最喜欢什么颜色吗')).usedIds, [own.id]);
+    assert.match(world.buildCognitionBrief({ query: '还记得纸桥实验的结果吗？' }), /七枚/);
+  });
+
+  await test('范围优先于泛类别，模板短答不意外召回整组锚点，临时改口只约束相关话题', () => {
+    const items = [
+      ['封面', '画册封面是橙色'], ['衣服', '外套是紫色'], ['花茶', '我以前喜欢茉莉花茶'],
+      ['咖啡', '我喜欢喝蓝山咖啡'], ['配色', '我喜欢青绿色'], ['工作', '我喜欢现在的工作'],
+      ['病房', '住院时喝了蓝山咖啡'],
+    ].map(([id, body]) => ({ id, body, title: id, anchorOnly: true, speaker: 'owner' }));
+    const ask = queryText => gateChatMemory({ items }, {}, { queryText }).usedIds;
+    for (const [q, expected] of [
+      ['上次那件外套选什么颜色来着？', ['衣服']], ['封面和外套分别选了什么颜色？', ['封面', '衣服']],
+      ['不喝花茶了，问问封面选什么颜色', ['封面']], ['现在不想聊工作，原来我喜欢什么花茶来着？', ['花茶']],
+      ['今天不想喝花茶，之前那杯咖啡是什么口味的？', ['咖啡']],
+      ['别提医院，之前我喜欢喝哪种咖啡？', ['咖啡']], ['之前我喜欢什么颜色？', ['配色']],
+      ['之前我喜欢什么？', ['花茶', '咖啡', '配色', '工作']],
+      ['我累了，晚安', []], ['我有点想你了', []], ['嗯', []], ['好', []], ['还记得吗', []],
+      ['之前呢？', []], ['最近我不喜欢花茶了', []], ['你自己喜欢什么？', []],
+    ]) assert.deepEqual(ask(q), expected, q);
+    const answer = gateChatMemory({ items: [...items, { id: 'her', speaker: 'assistant', body: '我喜欢暖色' }] },
+      {}, { queryText: '你自己喜欢什么？' });
+    assert.deepEqual(answer.usedIds, ['her']);
+  });
+
+  await test('认知摘要只带相关的已确认判断，保留来源、改口、禁提和自己选择的空间', () => {
+    const world = createCognitiveWorld({ dataDir: makeTempDir() });
+    const belief = { kind: 'self_belief', subject: '配色', statement: '我更偏爱琥珀色的暖光' };
+    const record = (node, id, t) => world.recordNode({ ...node, evidenceRef: id, nowMs: t });
+    record(belief, 'a', 1);
+    assert.equal(world.buildCognitionBrief({ query: '配色呢' }), '');
+    record(belief, 'b', 2);
+    const old = record({ kind: 'verified_fact', subject: '木桥', statement: '木桥有九个桥墩' }, 'c', 3);
+    world.supersedeFact(old.id, { statement: '木桥有五个桥墩', evidenceRef: 'new' });
+    record({ kind: 'verified_fact', subject: '配色', statement: '我偏爱蓝色的冷光', speaker: 'owner' }, 'd', 4);
+    record({ kind: 'hypothesis', subject: '配色', statement: '可能适合石青' }, 'e', 5);
+    const brief = (query, context) => world.buildCognitionBrief({ query, context });
+    for (const q of ['今天有点累', '晚安', '空气密度和温度有关吗', '还记得散步吗', '不用再提配色了']) {
+      assert.equal(brief(q), '', q);
+    }
+    assert.match(brief('我偏爱蓝色的冷光，你对配色怎么想？'), /琥珀色/);
+    assert.match(brief('之前我的配色偏好是什么？'), /对方.{0,8}我偏爱蓝色/);
+    assert.doesNotMatch(brief('你自己喜欢怎样的配色？'), /蓝色|桥墩|石青/);
+    assert.doesNotMatch(brief('你自己喜欢怎样的配色？', { forbiddenTopics: ['琥珀色'] }), /琥珀/);
+    assert.match(brief('木桥的桥墩有几个？'), /五个/);
+    assert.doesNotMatch(brief('木桥的桥墩有几个？'), /九个|琥珀/);
+    assert.doesNotMatch(brief('最近在想些什么？', { forbiddenTopics: ['木桥'] }), /桥墩/);
+    assert.match(brief('今天在看什么'), /五个/);
+    assert.doesNotMatch(brief('你们讨论的配色是什么？', { viewer: { groupId: '12' } }), /琥珀|配色/);
+    assert.equal(world.buildCognitionBrief({ maxChars: 9 }), '');
+    assert.equal(brief('配色', { recentMessages: [{ role: 'assistant', content: belief.statement }] }).includes('琥珀色'), false);
+  });
+
+  await test('对方重复表态不能替小鲸积累自我信念，后来她自己的不同经历仍可构成依据', () => {
+    const dataDir = makeTempDir();
+    let world = createCognitiveWorld({ dataDir });
+    const input = { kind: 'self_belief', subject: '画风', statement: '我更喜欢木刻' };
+    const add = (speaker, n) => world.recordNode({ ...input, speaker, evidenceRef: 'proof' + n, nowMs: n });
+    add('owner', 1);
+    add('owner', 2);
+    assert.deepEqual(world.getSelfPortrait().beliefs, []);
+    assert.equal(world.buildCognitionBrief({ query: '画风呢' }), '');
+    add('小鲸', 3);
+    assert.deepEqual(world.getSelfPortrait().beliefs, []);
+    add('小鲸', 4);
+    world = createCognitiveWorld({ dataDir });
+    assert.equal(world.getSelfPortrait().beliefs.length, 1);
+    assert.match(world.buildCognitionBrief({ query: '你的画风' }), /木刻/);
+  });
+
+  await test('具体追问共同经历不搭带邻近事件，泛问和约定仍保留', () => {
+    const history = createRelationshipHistory({ dataDir: makeTempDir() });
+    history.observeOwnerMessage('这是我们第一次一起画海报', 'first');
+    history.observeOwnerMessage('我们一起修好了书架', 'second');
+    history.observeOwnerMessage('我们一起搞定了露营装备', 'third');
+    history.observeOwnerMessage('别老用反问句结尾', 'fourth');
+    const ask = (queryText, context) => history.buildRelationshipPromptBlock({ channel: 'direct', queryText, ...context });
+    assert.match(ask('还记得我们一起画的海报吗？'), /画海报/);
+    assert.doesNotMatch(ask('还记得我们一起画的海报吗？'), /书架|露营/);
+    assert.doesNotMatch(ask('还记得海报吗？', { forbiddenTopics: ['海报'] }), /海报|书架|露营/);
+    assert.doesNotMatch(ask('还记得我们一起钓鱼吗？'), /海报|书架|露营/);
+    assert.match(ask('还记得吗？'), /书架|露营/);
+    assert.match(ask('今晚吃什么'), /别用反问/);
+    assert.doesNotMatch(ask('别再提书架了，记得我们的海报吗？'), /书架|露营/);
+    assert.match(ask('别再提书架了，记得我们的海报吗？'), /海报/);
+  });
+
+  await test('实际聊天保留自己的判断依据，寒暄和具体问题不夹带无关的旧立场', async () => {
+    const dataDir = makeTempDir();
+    testConfig(dataDir, { qq: { enabled: false, ownerQQ: '12345' }, explore: { enabled: false }, memory: { forbiddenTopics: ['蓝灯'] } });
+    const app = createXiaoJingApp({ dataDir, fetchImpl: async url => {
+      if (!String(url).includes('send_private_msg')) throw Error('offline');
+      return Response.json({ status: 'ok', retcode: 0, data: { message_id: 9 } });
+    } });
+    const { url, token } = await app.listen(0);
+    try {
+      const autonomy = createPersonaAutonomy({ dataDir });
+      autonomy.recordStanceEvolution({ topic: '深海', oldView: '只知道鲸落', newView: '热液口同样关键' });
+      autonomy.recordStanceEvolution({ topic: '木桥', oldView: '一共七跨', newView: '一共六跨' });
+      app.cognitiveWorld.recordNode({ kind: 'verified_fact', subject: '灯光', statement: '这张海报用了蓝灯', evidenceRef: 'blue' });
+      app.cognitiveWorld.recordNode({ kind: 'verified_fact', subject: '灯光', statement: '海报右边是绿灯', evidenceRef: 'green' });
+      const prompts = [];
+      app.llmEngine.chat = async ({ system }) => { prompts.push(system); return { text: '想了想。' }; };
+      let n = 0;
+      for (const route of ['direct', 'qq']) {
+        const ask = async text => {
+          prompts.length = 0;
+          if (route === 'direct') {
+            const resp = await fetch(url + '/api/chat/send', { method: 'POST',
+              headers: { 'x-xj-token': token, 'content-type': 'application/json' },
+              body: JSON.stringify({ text, remember: false }) });
+            await resp.text();
+          } else {
+            await app.qqService.handleOneBotEvent({ post_type: 'message', message_type: 'private',
+              user_id: 12345, self_id: 11111, message_id: ++n, message: text });
+          }
+          assert.ok(prompts.length);
+          return prompts[0];
+        };
+        assert.doesNotMatch(await ask('晚安'), /蓝灯|绿灯|热液口|六跨/);
+        const first = await ask('深海这件事，你现在怎么看？');
+        assert.match(first, /热液口/);
+        assert.doesNotMatch(first, /蓝灯|绿灯|六跨/);
+        const next = await ask('这张海报的灯光怎么样？');
+        assert.match(next, /绿灯/);
+        assert.doesNotMatch(next, /蓝灯|热液口|六跨/);
+      }
+    } finally { await app.close(); }
+  });
+
+
   await test('热度只识别系统中完整保留的条目，失败重试、重复提交与后台任务共用一次计数', async () => {
     const dataDir = makeTempDir(), heat = [];
     testConfig(dataDir, { qq: { enabled: false, ownerQQ: '12345' }, autonomous: { enabled: false } });

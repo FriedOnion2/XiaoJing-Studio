@@ -32,7 +32,7 @@ const topicGroups = [
   /失业|被裁|裁员|丢了工作|被辞退/, /分手|失恋|前任/, /吵架|争吵|闹矛盾/,
   /报错|故障|死机|崩溃/, /失眠|睡不着/, /失败|挫败/, /痛苦|伤心|难过/,
 ];
-const sharedTopic = (a, b) => topicGroups.some(re => re.test(a) && re.test(b))
+export const sharedTopic = (a, b) => topicGroups.some(re => re.test(a) && re.test(b))
   || (a.match(NEGATIVE_MEM_RE) || []).some(word => b.includes(word));
 const asList = value => Array.isArray(value) ? value : value ? [value] : [];
 const itemBody = it => [it.title, it.body, it.text, it.quote, it.topic, it.payload?.text, it.line, ...asList(it.tags)].filter(Boolean).join(' ');
@@ -67,7 +67,7 @@ export function reconsiderMemoryItems(items = [], context = {}) {
         || it.trusted === false || ['low','untrusted'].includes(it.trustLevel)) return decide('reject');
     if (presentFeeling(queryText) || (justMentioned(it, context.recentMessages) &&
         !/再说|再讲|重复|重述|复述|记得|上次|回忆|之前/.test(queryText))) return decide('defer');
-    if (/现在|今天|暂时|这会/.test(queryText) && /不想|不要|不喜欢/.test(queryText) && /喜欢|偏好/.test(body))
+    if (!context.changedSubject && /现在|今天|暂时|这会/.test(queryText) && /不想|不要|不喜欢/.test(queryText) && /喜欢|偏好/.test(body))
       return decide('background', '尊重当下意愿，保留改变主意的空间。');
 
     // A method that failed is relevant to the same task. Keep the full text for
@@ -79,7 +79,7 @@ export function reconsiderMemoryItems(items = [], context = {}) {
     if (!requested && negative && (light || affect.disturbLevel === 'low')) return decide('defer');
     if (!requested && (it.sensitive || negative)) return decide('ask_first', '若要谈及过往，先征询意愿，勿透露细节。');
     if (!requested && (it.backgroundOnly || affect.disturbLevel === 'low'
-        || (/今天|暂时|这会/.test(queryText) && /不想|不要/.test(queryText) && /喜欢|偏好/.test(body)))) {
+        || (!context.changedSubject && /今天|暂时|这会/.test(queryText) && /不想|不要/.test(queryText) && /喜欢|偏好/.test(body)))) {
       return decide('background', '尊重当下意愿，不追问、不提及过往细节，不改变长期偏好。');
     }
     return decide('mention', it.line || body);
@@ -105,7 +105,7 @@ export function gateChatMemory(recalled, blocks, context) {
   // explicitly asking to revisit a sensitive event.
   const pick = context.lookupText ? selectionFor(context.lookupText, items, sharedTopic) : primary;
   const ctx = { ...context, forbiddenTopics, affect };
-  const decisions = reconsiderMemoryItems(items, ctx).map((d, i) =>
+  const decisions = reconsiderMemoryItems(items, { ...ctx, changedSubject: primary.changedSubject }).map((d, i) =>
     d.decision === 'reject' || (pick.allows(items[i]) && (pick === primary || primary.relevant(itemBody(items[i]))))
       ? d : { id: d.id, decision: 'defer', text: '' });
   const usedIds = decisions.filter(d => d.text && d.decision === 'mention' && d.id).map(d => d.id);

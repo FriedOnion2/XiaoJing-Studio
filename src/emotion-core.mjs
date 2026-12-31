@@ -145,7 +145,7 @@ export function analyzeTurnAffect({ text = '', replyText = '', currentMood = '�
   const previous = [context, ...recentMessages.slice(-4).map(m => m.content || m)].join(' ');
   const hardship = /白忙|白干|加班|熬夜|搞砸|返工|失败|倒霉|被拒|失落|难过|失眠|崩溃|被骂|分手|失业|裁员|好累|委屈|糟糕|心烦|哭了|失望/;
   // A specific topic can be unwelcome while the next question is still wanted.
-  const redirects = /不想(?:再|多)?聊[^，。！？,!?\n]{1,36}[，。！？,!?\n]+\s*(?:那|但|我们|咱们|你|还是|可以|能不能|能|想|再|换个|还)*(?:聊聊|讲讲|说说|记得|给我讲|问一下|说下|谈谈)/.test(text);
+  const redirects = /不想(?:再|多)?聊[^，。！？,!?\n]{1,36}[，。！？,!?\n]+\s*(?:(?:那|但|我们|咱们|你|还是|可以|能不能|能|想|再|换个|还)*(?:聊聊|讲讲|说说|记得|给我讲|问一下|说下|谈谈)|(?:原来|之前|上次|刚才|那天|那次).{0,18}(?:什么|哪种|哪个|怎么|多少|哪里))/.test(text);
   const quiet = /不想(?:再|多)?(?:说话|说了|讲话|开口)|别(?:再)?(?:打扰|烦我)|(?:想|让我|我先)(?:一个人)?静静|想安静一会|好累|累了.{0,5}静静/.test(text)
     || (!redirects && /不想(?:再|多)?聊/.test(text));
   const masked = /没事|挺好的|我很好|不用管我/.test(text) && hardship.test(previous + ' ' + text);

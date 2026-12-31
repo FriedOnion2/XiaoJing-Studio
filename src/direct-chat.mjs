@@ -189,7 +189,7 @@ export function createDirectChatService({
       openLoopsBlock: rawOpenLoopsBlock,
       channel: 'direct',
     });
-    const autonomyBlock = personaAutonomy?.buildPromptBlock?.({ queryText: userText, includePrivate: true }) || '';
+    const autonomyBlock = personaAutonomy?.buildPromptBlock?.({ queryText: userText, includePrivate: true, focusStances: true }) || '';
     const nowPlaying = screenWatcher?.peekNowPlayingMediaCached?.() || null;
     const nowPlayingBlock = nowPlaying?.title
       ? `【老爹电脑正在播放】${nowPlaying.title}${nowPlaying.artist ? ` - ${nowPlaying.artist}` : ''}${nowPlaying.status ? ` (${nowPlaying.status})` : ''}（仅作自然背景线索，话题相关时可顺口聊，不要刻意复读）`
@@ -206,7 +206,7 @@ export function createDirectChatService({
       ...contextBlocks({
         critical: { versionBlock },
         high: { drafts: drafts?.hint, relationship: relationship.buildRelationshipPromptBlock({ ...gate.context, channel: 'direct' }) },
-        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: userText }), skill: skillCtx.text },
+        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: userText, context: gate.context }), skill: skillCtx.text },
         low: { nowPlayingBlock, stickerHint },
       }),
       ...gatedMemoryBlocks(gate),

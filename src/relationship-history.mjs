@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { atomicWriteFile } from './config.mjs';
-import { reconsiderMemoryItems } from './companion-cognition.mjs';
+import { reconsiderMemoryItems, sharedTopic } from './companion-cognition.mjs';
+import { selectionFor } from './memory-selection.mjs';
 
 const types = new Set(['first_time', 'solved_together', 'failed_together', 'emotional_support',
   'conflict_repair', 'shared_joke', 'promise_kept', 'habit_formed', 'preference_adapted']);
@@ -100,9 +101,15 @@ export function createRelationshipHistory({ dataDir, filePath = path.join(dataDi
       && reconsiderMemoryItems([{ ...x, text }], opts)[0].decision === 'mention';
     const active = adaptations.filter(a => a.enabled && (a.key !== 'listen' || /难受|低落|难过|伤心|安慰|委屈|心烦|不开心/.test(queryText)
       || ['down', 'frustrated'].includes(opts.affect?.userMood)) && visible(a, a.rule)).slice(-4).map(a => a.rule);
-    const past = events.filter(e => types.has(e.type) && e.type !== 'preference_adapted'
-      && (/还记得|我们一起|共同经历/.test(queryText) || (e.tags || []).some(t => t.length >= 2 && queryText.includes(t)))
-      && visible(e, e.summary)).slice(-2).map(e => e.summary);
+    const memories = events.filter(e => types.has(e.type) && e.type !== 'preference_adapted');
+    const pick = selectionFor(queryText, memories.map(e => ({ text: e.summary, tags: e.tags })), sharedTopic);
+    const open = /^(?:小鲸)?(?:你)?(?:还记得吗|记得吗|还记不记得|我们(?:的)?共同经历|说说我们的共同经历)[呢呀啊？?。！!\s]*$/.test(queryText.trim());
+    const past = memories.filter(e => {
+      const tagged = (e.tags || []).some(t => t.length >= 2 && queryText.includes(t));
+      const text = [e.summary, ...(e.tags || [])].join(' ');
+      return pick.permitted(text) && (open || tagged || (/记得|回忆|上次|我们一起|共同经历/.test(queryText) && pick.matches(text)))
+        && visible(e, e.summary);
+    }).slice(-2).map(e => e.summary);
     return [active.length && '【行为约定】' + active.join(' '), past.length && '【共同记忆】' + past.join('；')].filter(Boolean).join('\n');
   }
   function observeOwnerMessage(text, evidenceId) {

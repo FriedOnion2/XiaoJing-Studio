@@ -851,14 +851,15 @@ export function createAutonomousLoop({
       : '';
 
     const ownerPrivateKeys = ['direct', 'pet', ...(cfg.qq?.ownerQQ ? [`private:${cfg.qq.ownerQQ}`] : [])];
-    const autoRecallQuery = [
+    const recallFocus = [
       chosen?.title || '',
+      chosen?.checkpoint?.nextAction?.slice(0, 100),
       browseResult?.ok ? browseResult.topic : '',
       browseResult?.ok ? browseResult.picked?.title : '',
       ...extraBrowseResults.map((eb) => eb?.topic || ''),
       biliVideos[0]?.title || '',
-      local.wakeCard.slice(0, 120),
-    ].filter(Boolean).join(' ').slice(0, 320) || '最近在做什么';
+    ].filter(Boolean).join(' ').slice(0, 320);
+    const autoRecallQuery = [recallFocus, local.wakeCard.slice(0, 120)].filter(Boolean).join(' ').slice(0, 320) || '最近在做什么';
 
     if (stopped()) return;
     const recalled = await memoryEngine.recall({
@@ -884,7 +885,7 @@ export function createAutonomousLoop({
     const gate = gateChatMemory({
       ...recalled, text: recalled.items?.length ? '' : recalled.text,
       items: recalled.items?.filter(it => !isProactiveBiliShare || !it.line?.includes('逛 B 站并在 B 站私信分享给老爹')),
-    }, {}, gateContext);
+    }, {}, { ...gateContext, lookupText: recallFocus });
     const filteredRecalledText = gate.text;
     const proposed = decision.targetDraftId && !newOwnerDmKeys.length && !biliVideos.length && !chosen ? ready : null;
     const draftHint = proposed && gateChatMemory({}, { draft: '【可选分享素材，仅作参考，合适才自然转述】'
@@ -905,7 +906,8 @@ export function createAutonomousLoop({
     const memoryBudget = assembleContextBlocks([
       ...contextBlocks({
         high: { memory: aux.text },
-        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: [chosen?.title, skillSeed].filter(Boolean).join(' ') }), skill: skillCtx.text },
+        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: [chosen?.title, skillSeed].filter(Boolean).join(' '),
+          context: { ...gate.context, channel: 'autonomous' } }), skill: skillCtx.text },
       }),
       ...gatedMemoryBlocks(gate, 'high'),
     ]);

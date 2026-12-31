@@ -909,7 +909,11 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         const src = it.sourceChannel || it.source?.kind || it.scope?.platform || 'memory';
         const trustTag = isLow ? '低信任只读' : '高信任';
         const ev = inferEvidenceLevel(it.source?.kind || src, p.evidence);
-        const metaTag = [it.id.slice(0, 10), trustTag, ev || src, p.temporary ? `临时状态，始于${String(p.validFrom || it.occurredAt).slice(0, 10)}` : date].filter(Boolean).join('|');
+        const role = !deferHeatRecord || isLow ? '' : p.evidenceType === 'chat_summary' ? '对话摘要'
+          : p.utterances?.length > 1 ? '对话片段'
+          : p.speaker === 'owner' || p.evidenceType === 'owner_utterance' ? '对方说过'
+          : p.speaker === 'assistant' || p.evidenceType === 'assistant_reply' ? '我曾回复' : '';
+        const metaTag = [it.id.slice(0, 10), trustTag, ev || src, role, p.temporary ? `临时状态，始于${String(p.validFrom || it.occurredAt).slice(0, 10)}` : date].filter(Boolean).join('|');
         const quotePart = quote ? `「原话：${quote}」` : '';
         // 关联注释来自另一条记忆，不能借当前条目的权限和裁决注入。
         const ctxNotes = !deferHeatRecord && Array.isArray(p.contextNotes) && p.contextNotes.length ? `（${String(p.contextNotes[p.contextNotes.length - 1]).slice(0, 70)}）` : '';

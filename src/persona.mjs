@@ -14,6 +14,7 @@ import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { resolveProactiveSearchLimits } from './proactive-search.mjs';
 import { HUMAN_STYLE_PROTOCOL } from './guards.mjs';
+import { presentFeeling } from './memory-selection.mjs';
 
 export function sha256Short(text) {
   return crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex').slice(0, 12);
@@ -382,6 +383,16 @@ export function createPersonaEngine(configStore) {
     // 情境章节按需唤醒：当话题命中未被常驻选中的章节关键词时，动态挂载该节（≤1200字，遵守排除与群聊脱敏）
     const triggeredSections = [];
     const cleanQuery = String(queryText || '').trim();
+    if (channel === 'direct' || channel === 'qq_private') {
+      if (presentFeeling(cleanQuery)) {
+        dynamicParts.push('只回应眼前的感受或问候，别凭时间猜对方在忙什么、为什么会这样。');
+      } else {
+        if (/记得|记不记得|记不清|忘了|那天|上次|上回|以前|原来|说过|来着/.test(cleanQuery))
+          dynamicParts.push('回忆只说有依据的部分。缺少所问细节时坦率说不确定，别用旁枝凑答案。仅凭没有记录，无法判断对方是否提过。');
+        if (/喜欢|偏好|偏爱|你的选择|同意|同不同意|你也必须|你怎么看/.test(cleanQuery))
+          dynamicParts.push('分清委托要求、对方的偏好和自己的选择。按约定办事时也能保留看法。认同、不同意或暂时没想法都可以，按实际依据说。');
+      }
+    }
     if (cleanQuery.length >= 2 && files.identityText) {
       const allSecs = parseMarkdownSections(files.identityText);
       const includedTitles = new Set(selected.report.filter((s) => s.included).map((s) => s.title));

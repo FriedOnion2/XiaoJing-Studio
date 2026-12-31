@@ -2,9 +2,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { atomicWriteFile } from './config.mjs';
+import { reconsiderMemoryItems, sharedTopic } from './companion-cognition.mjs';
+import { selectionFor } from './memory-selection.mjs';
 
 const kinds = ['episodic', 'verified_fact', 'self_belief', 'procedural_skill', 'hypothesis'];
 const clean = value => typeof value === 'string' ? value.trim() : '';
+const ownEvidence = e => ['小鲸', 'assistant', 'self'].includes(e.speaker)
+  && !['owner_utterance', 'owner_feedback'].includes(e.evidenceType);
+
+// Re-evaluate existing beliefs in memory too. Retain the original evidence
+// so an owner observation never becomes a personal preference by repetition.
+function confidenceFromEvidence(node) {
+  const weights = new Map();
+  for (const e of node.evidence) {
+    if (node.kind === 'self_belief' && !ownEvidence(e)) continue;
+    if (e.confidence > 0) weights.set(e.at, Math.max(weights.get(e.at) || 0, e.confidence));
+  }
+  node.independentCount = weights.size;
+  node.confidence = 1 - [...weights.values()].reduce((p, weight) => p * (1 - weight), 1);
+  node.status = node.kind === 'hypothesis' || weights.size < (node.kind === 'self_belief' ? 2 : 1)
+    ? 'tentative' : 'confirmed';
+}
 
 function classify(node, count = node.useCount) {
   if (node.kind !== 'procedural_skill') return;
@@ -18,7 +36,10 @@ export function createCognitiveWorld({ dataDir }) {
   const file = path.join(dataDir, 'cognitive-world.json');
   let nodes = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).nodes : [];
 
-  nodes.forEach(n => classify(n));
+  nodes.forEach(n => {
+    classify(n);
+    if (n.kind === 'self_belief' && ['confirmed', 'tentative'].includes(n.status)) confidenceFromEvidence(n);
+  });
 
   function commit(next, result) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -54,14 +75,7 @@ export function createCognitiveWorld({ dataDir }) {
     node.updatedAt = Math.max(node.updatedAt, nowMs);
     node.evidenceCount = node.evidence.length;
     classify(node, useCount);
-    const weights = new Map();
-    for (const e of node.evidence) {
-      if (e.confidence > 0) weights.set(e.at, Math.max(weights.get(e.at) || 0, e.confidence));
-    }
-    node.independentCount = weights.size;
-    node.confidence = 1 - [...weights.values()].reduce((p, weight) => p * (1 - weight), 1);
-    node.status = kind === 'hypothesis' || weights.size < (kind === 'self_belief' ? 2 : 1)
-      ? 'tentative' : 'confirmed';
+    confidenceFromEvidence(node);
     return node;
   }
 
@@ -98,22 +112,47 @@ export function createCognitiveWorld({ dataDir }) {
     return { beliefs: confirmed('self_belief'), skills: confirmed('procedural_skill') };
   }
 
-  function buildCognitionBrief({ query = '', maxChars = 480 } = {}) {
+  function buildCognitionBrief({ query = '', maxChars = 480, context = {} } = {}) {
+    if (context.viewer?.groupId || context.channel === 'qq_group' || context.isOwnerPrivate === false) return '';
     const q = clean(query).toLowerCase();
+    const open = !q || context.channel === 'autonomous' || /(?:今天|最近|这阵子|你)(?:都|又|自己)?在(?:看|做|学|忙|想)(?:些)?什么|说说你自己/.test(q);
+    const wantsSelf = /你(?:自己|本人)?(?:更|最)?(?:喜欢|偏好|偏爱|爱好|擅长|会什么|学会|拿手)|你的(?:喜好|兴趣|画风|偏好|技能)/.test(q);
+    const wantsOwner = /我的|我(?:以前|原来|更|最)?(?:偏好|偏爱|喜欢)/.test(q);
     const labels = { tried: '我试过', proven_by_artifact: '我做出过成果的技能有', mastered: '我熟练掌握了' };
-    const parts = [];
+    let output = '';
     for (const kind of ['self_belief', 'verified_fact', 'procedural_skill']) {
       const candidates = nodes.filter(n => n.status === 'confirmed' && n.kind === kind &&
         (kind !== 'procedural_skill' || labels[n.masteryLevel]));
-      const matches = n => [n.subject, n.statement, ...(n.boundary || '').split('、')]
-        .some(s => s && q && (q.includes(s.toLowerCase()) || s.toLowerCase().includes(q)));
-      candidates.sort((a,b) => Number(matches(b)) - Number(matches(a)) || b.updatedAt - a.updatedAt);
-      for (const n of candidates.slice(0, kind === 'procedural_skill' ? 4 : 2)) {
-        const text = kind === 'procedural_skill' ? labels[n.masteryLevel] + '「' + n.subject + '」' : n.statement;
-        parts.push(text.replace(/\s+/g, ' ').slice(0, 72).replace(/[。！？]+$/, ''));
+      const items = candidates.map(n => ({ id: n.id, title: n.subject,
+        text: kind === 'procedural_skill' ? labels[n.masteryLevel] + '「' + n.subject + '」' : n.statement,
+        tags: kind === 'procedural_skill' ? [n.boundary] : [] }));
+      const pick = selectionFor(q, items, sharedTopic);
+      const decisions = reconsiderMemoryItems(items, { ...context, queryText: q });
+      const available = [];
+      for (const [i, n] of candidates.entries()) {
+        const item = items[i];
+        const topic = [item.title, item.text, ...item.tags].join(' ');
+        const other = kind === 'verified_fact' && !ownEvidence(n);
+        if (other && wantsSelf && !wantsOwner) continue;
+        if (decisions[i].decision !== 'mention' || !pick.permitted(topic)) continue;
+        const related = pick.matches(topic);
+        const broad = wantsSelf && (kind === 'procedural_skill' ? /会什么|擅长|技能|拿手/.test(q)
+          : kind === 'self_belief' && /喜欢什么|有什么偏好|兴趣|爱好/.test(q));
+        if (!related && !open && !broad) continue;
+        const label = other ? '对方说过' : kind === 'self_belief' ? '我的过往倾向' : kind === 'verified_fact' ? '已有记录' : '';
+        const text = (label ? label + '「' + item.text + '」' : item.text).replace(/\s+/g, ' ');
+        available.push({ text, related, updatedAt: n.updatedAt });
+      }
+      available.sort((a,b) => Number(b.related) - Number(a.related) || b.updatedAt - a.updatedAt);
+      let count = 0;
+      for (const { text } of available) {
+        const next = (output || '【自我认知】') + text + '。';
+        if (next.length > maxChars) continue;
+        output = next;
+        if (++count === (kind === 'procedural_skill' ? 4 : 2)) break;
       }
     }
-    return parts.length ? ('【自我认知】' + parts.join('。') + '。').slice(0, Math.max(0, maxChars)).replace(/[\uD800-\uDBFF]$/, '') : '';
+    return output;
   }
 
   function stats() {

@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
+import { selectionFor } from './memory-selection.mjs';
 import {
   PAD_BASELINE,
   DRIVES_BASELINE,
@@ -657,7 +658,7 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     '心疼委屈': '（语气明显放轻放暖，带着心疼和一点鼻音委屈，先稳稳接住对方的累或难过，别强行逗乐）',
   };
 
-  function buildPromptBlock({ queryText = '', includePrivate = true } = {}) {
+  function buildPromptBlock({ queryText = '', includePrivate = true, focusStances = false } = {}) {
     if (!includePrivate) return '';
     const st = load();
     const nowMs = Date.now();
@@ -676,7 +677,13 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
       lines.push('【前瞻意图已触发（你之前暗自记下要记得做的事）】');
       for (const m of matched) lines.push(`- ${m.action}`);
     }
-    const recentStances = st.evolvingStances.slice(-2);
+    const stancePick = selectionFor(queryText, st.evolvingStances.map(s => ({ topic: s.topic, text: s.newView })));
+    const open = /最近.{0,5}(?:想法|看法|改变|改主意|在想什么)/.test(queryText);
+    const recentStances = st.evolvingStances.filter(s => {
+      if (!focusStances) return true;
+      const text = [s.topic, s.newView, s.oldView].join(' ');
+      return stancePick.permitted(text) && (open || stancePick.matches(text));
+    }).slice(-2);
     if (recentStances.length) {
       lines.push('【你最近的认知演化】');
       for (const s of recentStances) {

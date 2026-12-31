@@ -773,7 +773,7 @@ export function createQqOneBotService({
       const gatedMem = isOwnerPrivate
         ? reconsiderMemoryContext({ queryText: plainText, mood: curMood, openLoopsBlock: rawOpenLoopsBlock, channel: 'qq_private' })
         : { openLoopsBlock: '' };
-      const autonomyBlock = isOwnerPrivate ? (personaAutonomy?.buildPromptBlock?.({ queryText: plainText, includePrivate: true }) || '') : '';
+      const autonomyBlock = isOwnerPrivate ? (personaAutonomy?.buildPromptBlock?.({ queryText: plainText, includePrivate: true, focusStances: true }) || '') : '';
       const stickerHint = stickerStore?.buildStickerPromptHint?.({ publicOnly: isGroup }) || '';
       const gate = gateChatMemory(recalled, {
         autonomyBlock, semanticObs, interestSelf, browseDigest, openLoops: gatedMem.openLoopsBlock, crossDigest, vaultBridge,
@@ -790,7 +790,7 @@ export function createQqOneBotService({
         ...contextBlocks({
           critical: { taskContext },
           high: { drafts: drafts?.hint, relationshipBlock },
-          medium: { cognition: isOwnerPrivate && cognitiveWorld?.buildCognitionBrief({ query: plainText }), skill: skillCtx.text, memberCtx },
+          medium: { cognition: isOwnerPrivate && cognitiveWorld?.buildCognitionBrief({ query: plainText, context: gate.context }), skill: skillCtx.text, memberCtx },
           low: { ambientCtx, stickerHint },
         }),
         ...gatedMemoryBlocks(gate),
@@ -1116,7 +1116,7 @@ export function createQqOneBotService({
             convKey, userId: senderId, userText: `${plainText}\n（你刚才答应老爹：${promisedText.slice(0, 120)}）`,
             messages: [...messages, { role: 'assistant', content: promisedText }],
             systemPrompt: prompt + '\n你刚才已经答应老爹马上动手干这件事，请直接调用工具在后台做完并把成果发给老爹。',
-            memoryGateContext: gate.context,
+            memoryGateContext: gate.context, recallUsage,
           });
         }
       }
