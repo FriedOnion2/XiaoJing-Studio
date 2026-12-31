@@ -36,7 +36,7 @@ export async function registerAgencyTests(test) {
     const window = { addEventListener() {}, XJCommon: { api: async (url, opts) => {
       if (url.endsWith('select-best')) sent = opts.body;
       return { projects: [project], entries: [{ at: '2026-10-01', summary: '校对', toolUsage: {
-        used: 8, limit: 48, deskReads: 6, repeatedPages: 2, changedFiles: 1 } }],
+        used: 8, limit: 48, deskReads: 6, repeatedPages: 2, changedFiles: 1, autoContinued: 3, resumedReads: 1 } }],
         interests: [{ topic: '光影', activeDays: 2, state: 'exploring', latest: { action: 'question', detail: '为什么散射' } }],
         reflections: [{ question: '怎样排版？', judgment: '留白', state: 'reflect', uses: 3, worked: 1, failed: 1, revisions: 2, updated: '2026-10-01' }] };
     } } };
@@ -46,6 +46,7 @@ export async function registerAgencyTests(test) {
     assert.match(targets.growthReview.textContent, /为什么散射/);
     assert.match(targets.growthReview.textContent, /未定 1/);
     assert.match(targets.lifeTimeline.textContent, /重读 2/);
+    assert.match(targets.lifeTimeline.textContent, /自动续页 3（含跨轮 1）/);
     assert.match(targets.creativeProjects.textContent, /朦胧/);
     assert.match(targets.creativeProjects.textContent, /水蓝/);
     const all = n => [n, ...(n.children || []).flatMap(all)];

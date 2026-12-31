@@ -12,7 +12,7 @@ function coordinate(n, fallback) {
 }
 
 // Return exactly the contiguous text that fits in the serialized tool response.
-function pageOf(text, path, args, limit) {
+function pageOf(text, path, args, limit, continued = false) {
   const starts = [0];
   for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
   const startLine = coordinate(args.startLine, 1);
@@ -25,7 +25,8 @@ function pageOf(text, path, args, limit) {
   const page = { path, startLine, startColumn, totalLines: starts.length, next: null };
   const preview = args.endLine == null && args.startLine == null && text.length > limit
     ? { tailPreview: '中段已省略，仅预览文末 ' + Array.from(text.slice(-96)).slice(-40).join('') } : {};
-  const reserved = JSON.stringify({ name: 'desk_read', ok: true, result: '', ...preview, page: { ...page,
+  const flags = continued ? { continuedFromBookmark: true } : preview;
+  const reserved = JSON.stringify({ name: 'desk_read', ok: true, result: '', ...flags, page: { ...page,
     next: { path, startLine: 999999, startColumn: 999999, endLine: 999999 } } }).length;
   if (reserved + 16 > limit) throw Error('路径过长，请单独读取此文件');
   let hi = Math.min(until, from + limit - reserved), lo = from;
@@ -46,20 +47,38 @@ function pageOf(text, path, args, limit) {
     page.next = { path, startLine: line, startColumn: to - starts[line - 1] + 1 };
     if (to < until && endLine < starts.length) page.next.endLine = endLine;
   }
-  return { result: text.slice(from, to), page, from, to, preview };
+  return { result: text.slice(from, to), page, from, to, flags, partial: to < until };
 }
 
-export function createDeskReading(desk) {
+export function createDeskReading(desk, bookmarks = []) {
+  const saved = new Map(mergeBookmarks(bookmarks).map(b => [b.path, b]));
   const recent = new Map(), seen = new Set();
-  const counts = { deskReads: 0, repeatedPages: 0, changedFiles: 0 };
+  const counts = { deskReads: 0, repeatedPages: 0, changedFiles: 0, autoContinued: 0, resumedReads: 0 };
   let repeatStreak = 0;
 
-  function read(args, limit) {
+  function read(args, limit, options = {}) {
     const { text, version } = source(desk, args.path);
     const path = args.path.replaceAll('\\', '/').split('/').filter(p => p && p !== '.').join('/');
-    const { result, page, from, to, preview } = pageOf(text, path, args, limit);
+    const previous = recent.get(path) ?? saved.get(path);
+    const request = JSON.stringify([args.startLine, args.startColumn, args.endLine]);
+    const byName = args.startLine == null && args.startColumn == null && args.endLine == null;
+    // page.next can point beyond a *completed* range. Only replay a range if it was split.
+    const resume = options.autoContinue === true && args.reread !== true && previous?.version === version
+      && previous.next && (byName || (previous.partial && previous.request === request));
+    let part;
+    if (resume) {
+      try { part = pageOf(text, path, previous.next, limit, true); }
+      catch (err) {
+        if (recent.has(path)) throw err;
+        // A saved coordinate can be damaged even when the file itself is unchanged.
+      }
+    }
+    const { result, page, from, to, flags, partial } = part ?? pageOf(text, path, args, limit);
+    if (part) {
+      counts.autoContinued++;
+      if (!recent.has(path)) counts.resumedReads++;
+    }
     const key = JSON.stringify([path, version, from, to]);
-    const previous = recent.get(path);
     counts.deskReads++;
     if (previous && previous.version !== version) counts.changedFiles++;
     if (seen.has(key)) {
@@ -70,15 +89,15 @@ export function createDeskReading(desk) {
       repeatStreak = 0;
     }
     recent.delete(path);
-    recent.set(path, { ...page, version });
-    return { result, page, ...preview };
+    recent.set(path, { ...page, version, request, partial });
+    return { result, page, ...flags };
   }
 
   return {
     read, counts,
     get repeatStreak() { return repeatStreak; },
     advance() { repeatStreak = 0; },
-    bookmarks: () => [...recent.values()].slice(-4),
+    bookmarks: () => mergeBookmarks([...recent.values()]),
   };
 }
 
@@ -89,7 +108,9 @@ export function mergeBookmarks(...groups) {
     const { path, version, startLine, startColumn, next } = item || {};
     if (typeof path !== 'string' || !path || path.length > 300 || /[\x00-\x1f<>:|?*"]/.test(path)
         || !valid(startLine) || !valid(startColumn) || typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version)) continue;
-    if (next && (!valid(next.startLine) || !valid(next.startColumn))) continue;
+    if (next && (!valid(next.startLine) || !valid(next.startColumn)
+        || next.startLine < startLine || (next.startLine === startLine && next.startColumn <= startColumn)
+        || (next.endLine != null && (!valid(next.endLine) || next.endLine < next.startLine)))) continue;
     pages.delete(path);
     pages.set(path, { path, version, startLine, startColumn, next: next ? { path,
       startLine: next.startLine, startColumn: next.startColumn, ...(valid(next.endLine) && { endLine: next.endLine }) } : null });

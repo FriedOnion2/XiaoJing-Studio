@@ -216,6 +216,52 @@ export async function registerContinuityTests(test) {
     assert.ok(delivered.includes('未执行'));
     assert.equal(delivered.split('\n').filter(s => s.startsWith('{')).map(s => JSON.parse(s)).length, result.steps);
   });
+  await test('连续批量阅读时，在最后一个批次前仍看到退出选项和真实余量', async () => {
+    const { desk, box } = fixture();
+    const path = '长篇.md';
+    desk.writeFile(path, '🌊\\\n'.repeat(16000));
+    const block = Array.from({ length: 5 }, () => tool({ path })).join('\n');
+    let turn = 0;
+    const out = await box.runToolLoop({ scope: 'autonomous', maxSteps: 14, currentGoal: {
+      id: 'a', title: '读书', status: 'active' }, llmChat({ messages, system }) {
+      if (turn++) {
+        const last = messages.at(-1).content;
+        assert.ok(buildAgyPrompt({ system, messages }).includes(last));
+        const pages = last.split('\n').filter(line => line.startsWith('{"name"')).map(JSON.parse);
+        assert.equal(pages.length, 5);
+        assert.ok(pages.at(-1).continuedFromBookmark);
+        if (turn === 3) {
+          assert.match(last, /剩余 4 次/);
+          assert.match(last, /\[\[PENDING\]\]/);
+          return '[[PENDING]]';
+        }
+      }
+      return block;
+    } });
+    assert.equal(out.toolUsage.autoContinued, 9);
+    assert.equal(out.toolUsage.repeatedPages, 0);
+    assert.equal(out.budgetExhausted, false);
+  });
+
+  await test('用完最后一批工具时，只保存已送进模型的页，不跳过尚未送达的正文', async () => {
+    const { desk, box } = fixture();
+    const path = '未送达.md';
+    desk.writeFile(path, '章节\n'.repeat(5200));
+    for (const maxSteps of [1, 2]) {
+      const out = await box.runToolLoop({ scope: 'autonomous', maxSteps, llmChat: () => tool({ path }) });
+      assert.ok(out.budgetExhausted);
+      if (maxSteps === 1) {
+        assert.deepEqual(out.reading, []);
+        continue;
+      }
+      assert.deepEqual(out.reading[0].next, out.results[0].page.next);
+      const next = await box.runToolLoop({ scope: 'autonomous',
+        currentGoal: { id: 'a', status: 'active', checkpoint: { reading: out.reading } },
+        llmChat: ({ messages }) => messages.length ? '结束' : tool({ path }) });
+      assert.equal(next.results[0].page.startLine, out.results[1].page.startLine);
+    }
+  });
+
   await test('跨轮断点优先展示刚完成的步骤', () => {
     const goals = createLifeGoals({ dataDir: makeTempDir() });
     goals.createGoal({ title: '校对', checkpoint: { stepSummary: '上周尝试，'.repeat(80) + '已完成第二轮校对' } });
@@ -273,6 +319,67 @@ export async function registerContinuityTests(test) {
     assert.equal(error.toolUsage.deskReads, 0);
   });
 
+  await test('自主模式收到旧文件名时，未变更文件自动续读有效书签', async () => {
+    const { desk, box } = fixture();
+    desk.writeFile('长稿.md', Array.from({ length: 2400 }, (_, i) => `第${i + 1}行：这是一段用于验证自主续读的正文。`).join('\n'));
+    const replies = [tool({ path: '长稿.md' }), tool({ path: '长稿.md' }), '完成'];
+    const result = await box.runToolLoop({ scope: 'autonomous', maxSteps: 3, llmChat: () => replies.shift() });
+    assert.equal(result.results[1].page.startLine, result.results[0].page.next.startLine);
+    assert.equal(result.toolUsage.autoContinued, 1);
+    assert.equal(result.toolUsage.repeatedPages, 0);
+    assert.equal(result.stalled, false);
+    assert.equal(result.reading.length, 1);
+    assert.ok(result.reading[0].next);
+  });
+
+  await test('自主模式重复同一页坐标时，未变更文件自动续读而不计重复页', async () => {
+    const { desk, box } = fixture();
+    desk.writeFile('坐标稿.md', Array.from({ length: 2400 }, (_, i) => `第${i + 1}行：这是一段用于验证重复坐标续读的正文。`).join('\n'));
+    const replies = [tool({ path: '坐标稿.md', startLine: 1, startColumn: 1 }), tool({ path: '坐标稿.md', startLine: 1, startColumn: 1 }), '完成'];
+    const result = await box.runToolLoop({ scope: 'autonomous', maxSteps: 3, llmChat: async () => replies.shift() });
+    assert.equal(result.toolUsage.repeatedPages, 0);
+    assert.equal(result.stalled, false);
+  });
+
+  await test('指定范围已读完时即使首行很长也只复核原行，强制重读和主人私聊都保持原意', async () => {
+    const { desk, box } = fixture();
+    const path = '逐行.md';
+    desk.writeFile(path, '首行'.repeat(480) + '\n后面'.repeat(5500));
+    for (const [scope, args] of [['autonomous', { startLine: 1, endLine: 1 }],
+      ['autonomous', { reread: true }], ['owner', {}]]) {
+      const call = tool({ path, ...args });
+      const replies = [call, call, '结束'];
+      const out = await box.runToolLoop({ scope, llmChat: () => replies.shift() });
+      assert.equal(out.results[1].page.startLine, 1);
+      assert.equal(out.results[1].result, out.results[0].result);
+      assert.equal(out.toolUsage.repeatedPages, 1);
+    }
+  });
+
+  await test('续读只采用本项目已核验的书签，不重放原始请求或越过损坏的位置', async () => {
+    const { desk, box, run } = fixture();
+    const path = '跨轮.md';
+    desk.writeFile(path, '起点\n' + '鲸🐋'.repeat(5500));
+    const first = await run(({ messages }) => messages.length ? '结束' : tool({ path }));
+    const mark = first.reading[0];
+    assert.ok(!('request' in mark) && !('span' in mark));
+    const again = async (reading, args = {}) => box.runToolLoop({ scope: 'autonomous',
+      currentGoal: { id: 'a', status: 'active', checkpoint: { reading } },
+      llmChat: ({ messages }) => messages.length ? '结束' : tool({ path, ...args }) });
+    const resumed = await again([mark]);
+    assert.equal(resumed.toolUsage.resumedReads, 1);
+    assert.equal(resumed.results[0].page.startColumn, mark.next.startColumn);
+    for (const out of [await again([]), await again([mark], { reread: true }),
+      await again([mark], { startLine: 1 }), await again([{ ...mark, next: { startLine: 99, startColumn: 1 } }])]) {
+      assert.equal(out.results[0].page.startLine, 1);
+      assert.equal(out.toolUsage.resumedReads, 0);
+    }
+    desk.writeFile(path, '已经换稿');
+    const changed = await again([mark]);
+    assert.equal(changed.results[0].result, '已经换稿');
+    assert.equal(changed.toolUsage.changedFiles, 1);
+  });
+
   await test('真实唤醒保存最近问题和尝试，重启后验证书签，改稿后撤销旧位置', async () => {
     const dataDir = makeTempDir();
     testConfig(dataDir, { qq: { enabled: false }, explore: { enabled: false },
@@ -317,9 +424,11 @@ export async function registerContinuityTests(test) {
   await test('生活日志只保存计数和已知停止原因，过滤原文和路径', () => {
     const dataDir = makeTempDir();
     appendLifeJournal(dataDir, { toolUsage: { deskReads: 5, used: 5, limit: 48, repeatedPages: 4,
-      changedFiles: 0, stopReason: 'repeated_read', payload: '私人正文' }, reading: [{ path: '隐私.txt' }] }, 'test', '2026-12-01');
+      changedFiles: 0, autoContinued: 1, resumedReads: 1, stopReason: 'repeated_read', payload: '私人正文' }, reading: [{ path: '隐私.txt' }] }, 'test', '2026-12-01');
     const row = readLifeJournal(dataDir, 1)[0];
     assert.equal(row.toolUsage?.repeatedPages, 4);
+    assert.equal(row.toolUsage.autoContinued, 1);
+    assert.equal(row.toolUsage.resumedReads, 1);
     assert.match(row.summary, /重复阅读/);
     assert.doesNotMatch(JSON.stringify(row), /私人正文|隐私.txt/);
   });

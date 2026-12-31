@@ -318,6 +318,8 @@
       e.chosenGoal || e.summary, (new Date(e.at).toDateString() === today ? '今天 · ' : '') + stamp(e.at),
       e.chosenGoal && e.summary?.split(' · ').slice(1, e.toolUsage ? 2 : undefined).join(' · '),
       e.toolUsage && '工具 ' + e.toolUsage.used + ' / ' + e.toolUsage.limit + ' · 阅读 ' + e.toolUsage.deskReads
+        + (e.toolUsage.autoContinued != null ? ' · 自动续页 ' + e.toolUsage.autoContinued
+          + (e.toolUsage.resumedReads ? '（含跨轮 ' + e.toolUsage.resumedReads + '）' : '') : '')
         + ' · 重读 ' + e.toolUsage.repeatedPages + ' · 发现变更 ' + e.toolUsage.changedFiles,
       e.artifacts?.join(' · '), e.nextPlan && '接下来 · ' + e.nextPlan, e.shareReason));
   }
