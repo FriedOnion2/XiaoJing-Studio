@@ -4,7 +4,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { testConfig } from '../helpers/isolated-env.mjs';
-import { createConfigStore } from '../../src/config.mjs';
+import { APP_ROOT, createConfigStore } from '../../src/config.mjs';
+import { createVersionChecker, readLocalVersion } from '../../src/version-check.mjs';
 import { createMemoryEngine } from '../../src/memory.mjs';
 import { isAllowedOutboundLocalImage } from '../../src/outbound-image.mjs';
 import { createScreenWatcher } from '../../src/screen-watch.mjs';
@@ -23,6 +24,37 @@ function makeTmp(prefix) {
 }
 
 export async function registerCompanionAuditTests(test) {
+  await test('磁盘升级后当前实例仍报告启动版本，仅向本机授权请求显示进程与启动时间', async () => {
+    const tmp = makeTmp('xj-running-');
+    testConfig(tmp);
+    const initialVersion = readLocalVersion(APP_ROOT);
+    const offline = async () => { throw Error('offline'); };
+    const app = createXiaoJingApp({ dataDir: tmp, fetchImpl: offline });
+    const checker = createVersionChecker({ fetchImpl: offline });
+    const original = fs.readFileSync;
+    try {
+      const { url, token } = await app.listen(0);
+      const health = async auth => (await fetch(url + '/api/health', auth ? { headers: { 'x-xj-token': token } } : {})).json();
+      const before = await health(true);
+      fs.readFileSync = (file, ...args) => file === path.join(APP_ROOT, 'package.json')
+        ? '{"version":"99.0.0"}' : original(file, ...args);
+      assert.equal(readLocalVersion(APP_ROOT), '99.0.0');
+      const after = await health(true), publicInfo = await health(false);
+      assert.equal(after.version, initialVersion);
+      assert.equal(publicInfo.version, initialVersion);
+      assert.equal(checker.getCurrentVersion(), initialVersion);
+      assert.equal((await checker.checkForUpdates()).currentVersion, initialVersion);
+      assert.equal(after.pid, process.pid);
+      assert.ok(Date.parse(after.startedAt) <= Date.now());
+      assert.equal(after.startedAt, before.startedAt);
+      assert.ok(!('pid' in publicInfo) && !('startedAt' in publicInfo));
+    } finally {
+      fs.readFileSync = original;
+      await app.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   await test('自动分配的本地端口不被客户端接受时重新申请，启动服务只做一次', async () => {
     const tmp = makeTmp('xj-listen-');
     testConfig(tmp);

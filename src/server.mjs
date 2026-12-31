@@ -51,7 +51,7 @@ import { createVideoWatchService } from './video-watch.mjs';
 import { createPersonaAutonomy } from './persona-autonomy.mjs';
 import { createAgentWatcher } from './agent-watcher.mjs';
 import { createDuplexVoiceManager } from './duplex-voice.mjs';
-import { readLocalVersion } from './version-check.mjs';
+import { runningVersion } from './version-check.mjs';
 import { exportCharacterPack, importCharacterPack } from './character-pack.mjs';
 import { probeLocalEmbeddingOnFirstBoot } from './onboarding.mjs';
 import { sendJson, readJsonBody } from './routes/http.mjs';
@@ -137,6 +137,7 @@ export function createXiaoJingApp({
   renderImpl = undefined,
 } = {}) {
   ensureDomesticNoProxy();
+  const startedAt = new Date().toISOString();
   const configStore = createConfigStore({ dataDir });
   const traceHub = createTraceHub({ dataDir });
   const personaEngine = createPersonaEngine(configStore);
@@ -373,7 +374,9 @@ export function createXiaoJingApp({
     const pathname = urlObj.pathname;
 
     if (req.method === 'GET' && pathname === '/api/health') {
-      sendJson(res, 200, { ok: true, app: 'xiaojing-studio', version: readLocalVersion(APP_ROOT), memoryPerf: memoryEngine.getPerfMetrics(), port: Number(server.address()?.port || configStore.load().server?.port || 3210) });
+      sendJson(res, 200, { ok: true, app: 'xiaojing-studio', version: runningVersion,
+        ...(isAuthorized(req, urlObj) && { pid: process.pid, startedAt }),
+        memoryPerf: memoryEngine.getPerfMetrics(), port: actualPort });
       return;
     }
 

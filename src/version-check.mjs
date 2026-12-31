@@ -37,6 +37,10 @@ export function readLocalVersion(appRoot = DEFAULT_APP_ROOT) {
   }
 }
 
+// Files can be replaced before the launcher has restarted this process.
+// Keep both chat and the health endpoint on the loaded version until then.
+export const runningVersion = readLocalVersion();
+
 export function hasVersionQueryIntent(text = '') {
   const s = String(text || '').trim();
   if (!s || s.length > 120) return false;
@@ -51,9 +55,9 @@ export function createVersionChecker({
 } = {}) {
   let cache = { at: 0, data: null };
   let inFlight = null;
+  const currentVersion = appRoot === DEFAULT_APP_ROOT ? runningVersion : readLocalVersion(appRoot);
 
   async function checkForUpdates({ force = false, timeoutMs = 8000 } = {}) {
-    const currentVersion = readLocalVersion(appRoot);
     const now = Date.now();
     if (!force && cache.data && (now - cache.at) < cacheTtlMs) {
       return { ...cache.data, currentVersion, cached: true };
@@ -125,7 +129,7 @@ export function createVersionChecker({
   }
 
   return {
-    getCurrentVersion: () => readLocalVersion(appRoot),
+    getCurrentVersion: () => currentVersion,
     checkForUpdates,
   };
 }
