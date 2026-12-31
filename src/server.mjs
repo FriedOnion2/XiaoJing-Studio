@@ -271,8 +271,8 @@ export function createXiaoJingApp({
     scheduleWake: args => autonomousLoop.scheduleWake(args),
     mcpClient, personaAutonomy, configStore, traceHub,
   });
-  const outboxDrafts = createWakeDrafts(configStore, Date.now, draft => {
-    if (draft.taskId && taskLedger.getTask(draft.taskId)) taskLedger.markDelivery(draft.taskId, 'delivered');
+  const outboxDrafts = createWakeDrafts(configStore, Date.now, (draft, status) => {
+    if (draft.taskId && taskLedger.getTask(draft.taskId)) taskLedger.markDelivery(draft.taskId, status);
   }, taskLedger);
   const backgroundWorker = createBackgroundTaskManager({ taskLedger, outboxDrafts, creativeReview,
     agentToolbox, llmEngine, personaEngine, memoryLifecycle, desk: xiaojingDesk, traceHub, configStore,

@@ -43,6 +43,18 @@ async function isolated(run) {
 }
 
 export async function registerDraftRoutingTests(test) {
+  await test('同一项目还有其他附件时，只发出一份不会把整个项目标为送达', async () =>
+    isolated(async ({ a, app, box, wake, configure }) => {
+      await wake(a.id, write('a.md', '甲'), send('看甲', 'a.md'));
+      await wake(a.id, write('b.md', '乙'), send('看乙', 'b.md'));
+      configure(false);
+      await wake(a.id);
+      assert.equal(app.taskLedger.getTask(a.id).deliveryStatus, 'pending');
+      const [last] = box.listDrafts().filter(d => d.status === 'pending');
+      assert.ok(box.markArtifactDelivered(last.id, 'desktop'));
+      assert.equal(app.taskLedger.getTask(a.id).deliveryStatus, 'delivered');
+    }));
+
   await test('文字已发、文件上传失败也计入限额与冷却，跨日恢复仅补附件', async () => {
     const dataDir = makeTempDir();
     const configStore = testConfig(dataDir, { qq: { enabled: false, ownerQQ: author, bubbleMode: 'single' },
@@ -151,6 +163,10 @@ export async function registerDraftRoutingTests(test) {
       await wake(a.id, submit('另一条说明'));
       assert.equal(status(), 'pending');
       assert.deepEqual(box.listDrafts().map(d => [d.content, d.status]), [['另一条说明', 'pending'], ['第一条说明', 'sent']]);
+      await wake(a.id, submit('第一条说明'));
+      assert.equal(status(), 'delivered');
+      assert.deepEqual(box.listDrafts().map(d => d.status), ['sent']);
+      await wake(a.id, submit('另一条说明'));
       assert.equal(box.acknowledgeImage(file, path.dirname(file), 'qq', { owner: author, bytes }), false);
       configure(false);
       await wake(a.id, '[[REST]]');

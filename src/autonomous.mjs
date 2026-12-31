@@ -489,8 +489,11 @@ export function createAutonomousLoop({
         });
       }
       const retryTask = ready.taskId && taskLedger?.getTask(ready.taskId);
-      if (retryTask && (!delivered || retryTask.deliveryStatus !== 'delivered'))
-        taskLedger.markDelivery(ready.taskId, delivered ? 'delivered' : 'failed', receipt?.reason || '');
+      if (retryTask) {
+        const status = delivered ? outboxDrafts.deliveryAfterSuccess(ready.taskId, ready.expectedOwner) : 'failed';
+        if (!delivered || retryTask.deliveryStatus !== status)
+          taskLedger.markDelivery(ready.taskId, status, receipt?.reason || '');
+      }
       return { ok: delivered, mode: 'artifact_retry', at: lastWakeAt, qqPushed,
         wantsToShare: true, shareAllowed: true, shareSucceeded: delivered,
         artifacts: [ready.artifactPath], reason: receipt?.reason || '' };
@@ -1436,8 +1439,8 @@ export function createAutonomousLoop({
         content: outbound.text,
         sourceEvent: corrId, reasonToShare: pushSkipReason || '作品待交付', relevance: 1 });
       if (qqPushed) outboxDrafts.recordUploadFailure(d.id, uploadReceipt);
-      if (submissionTask && !shareAllowed && d.deliveryState !== 'artifact_delivered')
-        taskLedger.markDelivery(submissionTask.id, 'pending');
+      if (submissionTask && !shareAllowed) taskLedger.markDelivery(submissionTask.id,
+        d.deliveryState === 'artifact_delivered' ? outboxDrafts.deliveryAfterSuccess(d.taskId, d.expectedOwner) : 'pending');
     } else if (!withdrawn && deferred && (!planning || outbound) && !newOwnerDmKeys.length && !qqPushed && !biliDmPushed && !templateDriftBlocked) {
       const content = !wantsSilence ? replyText : '';
       if (content && !/\[\[|^完成了$/.test(content)) {
@@ -1486,7 +1489,9 @@ export function createAutonomousLoop({
       personaAutonomy?.stepDrives?.({ event: 'pushed' });
 
     }
-    if (submissionTask && shareAllowed) taskLedger.markDelivery(submissionTask.id, (artifact ? artifactDelivered : biliDmPushed || qqPushed) ? 'delivered' : 'failed');
+    if (submissionTask && shareAllowed) taskLedger.markDelivery(submissionTask.id,
+      (artifact ? artifactDelivered : biliDmPushed || qqPushed)
+        ? outboxDrafts.deliveryAfterSuccess(submissionTask.id, cfg.qq?.ownerQQ) : 'failed');
     const outcome = {
       taskCompleted, artifactsCreated: artifacts.length > 0, artifacts, budgetExhausted, checkpointSaved,
       ...(llmRes.toolUsage && { toolUsage: llmRes.toolUsage }),

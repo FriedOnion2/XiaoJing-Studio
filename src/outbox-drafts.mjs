@@ -144,6 +144,10 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
     write(rows);
     return true;
   }
+  function deliveryAfterSuccess(taskId, owner, rows = pruneExpired()) {
+    return taskId && rows.some(d => d.taskId === taskId && sameOwner(d, owner) && d.artifactPath &&
+      ['pending', 'mentioned'].includes(d.deliveryState)) ? 'pending' : 'delivered';
+  }
   function markArtifactDelivered(id, channel) {
     const rows = pruneExpired();
     const d = rows.find(d => d.id === id && d.artifactPath && d.deliveryState !== 'expired');
@@ -154,7 +158,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
     d.deliveryState = 'artifact_delivered';
     d.status = 'sent';
     write(rows);
-    onArtifactDelivered?.(d);
+    onArtifactDelivered?.(d, deliveryAfterSuccess(d.taskId, d.expectedOwner, rows));
     return true;
   }
   function recordUploadFailure(id, receipt, { retry = false } = {}) {
@@ -257,7 +261,7 @@ export function createOutboxDrafts({ dataDir, clock = Date.now, getConfig, isCan
       if (used.length === 1) mark(used[0].id, 'mentioned', used[0]);
     } };
   }
-  return { saveDraft, markArtifactDelivered, recordUploadFailure, acknowledgeImage, acknowledgeText, recordOwnerFeedback,
+  return { saveDraft, markArtifactDelivered, recordUploadFailure, deliveryAfterSuccess, acknowledgeImage, acknowledgeText, recordOwnerFeedback,
     isQuiet: () => typeof isQuietHours === 'function' ? isQuietHours(+clock()) : isQuietHours,
     pruneExpired, matchForConversation, pickReadyForProactive, conversationHint,
     markMentioned: id => mark(id, 'mentioned'), markSent: id => mark(id, 'sent'),
