@@ -585,6 +585,13 @@ export function createAgentToolbox({
       });
     }
     let reply, deliveredReading = [], deliveredSteps = 0;
+    function resetReading() {
+      const counts = ctx.reading.counts;
+      ctx.reading = createDeskReading(desk);
+      Object.assign(ctx.reading.counts, counts);
+      deliveredReading = [];
+      recentPages.clear();
+    }
     while (results.length < limit) {
       signal?.throwIfAborted();
       const hint = ctx.privateAccess && experienceHint(ctx, currentGoal);
@@ -642,6 +649,7 @@ export function createAgentToolbox({
         if (privateWake && calls.length > 5 && batchChars + ctx.pageLimit > room) break;
         if (releasedAt) projectStart = releasedAt;
         const tool = ctx.tools.get(name);
+        const activeId = currentGoal?.status === 'active' && currentGoal.id;
         let rejected = false;
         let row;
         try {
@@ -715,8 +723,13 @@ export function createAgentToolbox({
           // goal is enough to select it. A side note cannot steal an active goal.
           const selectsGoal = row.savedCheckpoint || (!args.schedule &&
             (args.action === 'create' || (args.action === 'update' && args.status === 'active')));
-          if (row.ok && ctx.autonomous && name === 'goal_manage' && !readOnlyActions.has(args.action) && result?.id &&
-              (result.id === currentGoal?.id || (currentGoal?.status !== 'active' && selectsGoal && result.status === 'active'))) {
+          const changedGoal = row.ok && ctx.autonomous && name === 'goal_manage' && !readOnlyActions.has(args.action) && result?.id;
+          const cleared = args.action === 'update' && args.checkpoint === null;
+          if (changedGoal && (cleared || ['completed', 'abandoned'].includes(result.status))) {
+            pausedBatches.delete(result.id);
+            if (cleared && result.id === activeId) resetReading();
+          }
+          if (changedGoal && (result.id === activeId || (!activeId && selectsGoal && result.status === 'active'))) {
             if (currentGoal?.status !== 'active' && result.status === 'active') {
               ctx.creativeProjectId = taskLedger?.getTask(result.id)?.creativeProjectId || ctx.creativeProjectId || result.id;
               ctx.reading.restore(result.checkpoint?.reading);
@@ -799,8 +812,10 @@ export function createAgentToolbox({
             : name === 'space_update' ? { spaceUpdated: true } : {},
           summary: '工具 ' + (tool?.name || '未授权') + (row.ok ? ' 完成' : ' 失败') });
         if (failure) await (options.onToolError || onToolError)?.(failure);
-        const release = ctx.autonomous && row.ok && name === 'goal_manage' && row.result === currentGoal
-          && currentGoal && currentGoal.status !== 'active';
+        // Only a transition out of an active focus releases its work.
+        // Annotating an older project must not collect a newer draft.
+        const release = activeId && row.ok && name === 'goal_manage' && row.result === currentGoal
+          && currentGoal.id === activeId && currentGoal.status !== 'active';
         if (privateWake && release && currentGoal.status === 'paused') {
           const prior = pausedBatches.get(currentGoal.id);
           const rows = results.slice(Math.max(projectStart, deliveredSteps));
@@ -812,11 +827,7 @@ export function createAgentToolbox({
           // A pause or completion ends the current project, not the tool budget.
           // Keep total counts, but never advance the next project's bookmarks.
           releasedAt = results.length;
-          const counts = ctx.reading.counts;
-          ctx.reading = createDeskReading(desk);
-          Object.assign(ctx.reading.counts, counts);
-          deliveredReading = [];
-          recentPages.clear();
+          resetReading();
           ctx.skillIds.clear();
           ctx.creativeProjectId = undefined;
           ctx.projectContext = '';

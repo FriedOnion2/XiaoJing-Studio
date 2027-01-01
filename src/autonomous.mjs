@@ -1099,8 +1099,14 @@ export function createAutonomousLoop({
           hasResults = true;
           // An explicit completion is already durable, even if a later segment
           // pauses, changes project, or loses its model connection.
-          if (row.ok && row.name === 'goal_manage' && row.result?.id && ['create', 'update', 'complete', 'abandon'].includes(row.action)) {
+          if (row.ok && row.name === 'goal_manage' && row.result?.id && ['create', 'update', 'checkpoint', 'complete', 'abandon'].includes(row.action)) {
             const { id, status } = row.result;
+            // A same-batch edit to the plan is known here. Only advance the
+            // comparison snapshot if it left the reading positions intact.
+            const before = pausedBefore.get(id);
+            if (before && ['active', 'paused'].includes(status) && row.result.checkpoint &&
+                isDeepStrictEqual(before.checkpoint?.reading || [], row.result.checkpoint.reading))
+              pausedBefore.set(id, row.result);
             if (status === 'completed') {
               if (!completedBefore.has(id)) closed.add(id);
             } else {

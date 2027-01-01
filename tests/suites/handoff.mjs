@@ -1073,4 +1073,79 @@ export async function registerHandoffTests(test) {
       assert.equal(persona.load().prospectiveIntents[0].status, 'done');
     });
   });
+
+  await test('项目已经暂停或完成，补旧稿备注不能抢回随后另起的稿件和书签', async () => {
+    for (const status of ['paused', 'completed']) for (const method of ['note', 'checkpoint', 'rename', 'read', 'limit']) {
+      await isolated(async ({ app, goals, desk, wake }) => {
+        desk.writeFile('book.md', '读到\n这里只是新起点');
+        const a = goals.createGoal({ title: '甲', checkpoint: { nextAction: '再看看' } });
+        const entries = [tool('goal_manage', { action: 'update', id: a.id, status }),
+          method === 'read' ? tool('desk_read', { path: 'book.md', startLine: 2 }) : tool('desk_write', { path: 'new.md', content: '新稿' }),
+          tool('goal_manage', { id: a.id, ...(method === 'checkpoint' ? { action: 'checkpoint', nextAction: '旧稿附记' }
+            : { action: 'update', ...(method === 'rename' ? { title: '改名' } : { progressNote: '旧稿附记' }) }) })];
+        const result = await wake([...(method === 'note' ? entries : [entries.join('\n')]), '[[PENDING]]'], a.id);
+        assert.equal(result.toolUsage.toolFailures, 0);
+        assert.equal(result.taskCompleted, false, method);
+        assert.equal(result.checkpointSaved, true);
+        assert.equal(result.toolUsage.explicitCompletions, Number(status === 'completed'));
+        const [old, next] = goals.listGoals();
+        assert.equal(old.status, status);
+        assert.deepEqual(old.checkpoint?.reading || [], []);
+        assert.deepEqual(app.taskLedger.getTask(old.id).artifacts, []);
+        assert.ok(next?.checkpoint, status + ' ' + method);
+        assert.equal(result.chosenGoal, next.title);
+        assert.equal(next.status, 'active');
+        if (method === 'read') assert.equal(next.checkpoint.reading[0].startLine, 2);
+        else {
+          assert.deepEqual(next.checkpoint.artifacts, ['new.md']);
+          assert.deepEqual(app.taskLedger.getTask(next.id).artifacts, ['new.md']);
+        }
+        if (method === 'limit') {
+          assert.equal(next.checkpoint.lastBatch.written, 1);
+          assert.equal(old.checkpoint?.lastBatch?.written || 0, 0);
+        }
+      }, method === 'limit' ? 3 : 8);
+    }
+  });
+
+  await test('同批恢复和改下一步只更新文字，保留已送达的书签，断线和额度用尽留下回执', async () => {
+    for (const mode of ['update', 'first', 'pauseAgain', 'failure', 'limit', 'separate']) await isolated(async ({ app, goals, desk }) => {
+      desk.writeFile('book.md', '页\n'.repeat(12));
+      const a = goals.createGoal({ title: '甲', checkpoint: { nextAction: '核对' } });
+      const update = opts => tool('goal_manage', { id: a.id, action: 'update', ...opts });
+      const read = n => tool('desk_read', { path: 'book.md', startLine: n, endLine: n });
+      const pause = update({ status: 'paused' });
+      const again = update({ status: 'active', checkpoint: { nextAction: '继续校对' } });
+      const batch = [read(7), pause, again];
+      if (mode === 'pauseAgain') batch.push(pause);
+      const replies = [...(mode === 'first' ? [] : [read(6)]),
+        ...(mode === 'separate' ? [batch.slice(0, 2).join('\n'), again] : [batch.join('\n')])];
+      app.llmEngine.chat = async () => !replies.length && mode === 'failure' ? { ok: false } : { ok: true, text: replies.shift() || '[[PENDING]]' };
+      const r = await app.autonomousLoop.runWakeOnce({ withLlm: true, projectId: a.id });
+      const cp = goals.listGoals()[0].checkpoint;
+      const seen = !['limit','failure'].includes(mode);
+      assert.equal(cp.nextAction, '继续校对');
+      assert.equal(cp.reading[0]?.startLine, seen ? 7 : 6, mode);
+      assert.equal(cp.lastBatch?.pages?.[0].startLine, seen ? undefined : 7, mode);
+      assert.equal(r.toolUsage.undeliveredReads, seen ? 0 : 1, mode);
+    }, mode === 'limit' ? 4 : 12);
+  });
+
+  await test('主动清空断点后，内存也不再沿用原书签或待确认页', async () => {
+    for (const mode of ['resume', 'next', 'active', 'middle', 'side']) await isolated(async ({ goals, desk, wake }) => {
+      desk.writeFile('book.md', '页\n'.repeat(12));
+      const a = goals.createGoal({ title: '甲', checkpoint: { nextAction: '看看' } });
+      const update = opts => tool('goal_manage', { id: a.id, action: 'update', ...opts });
+      const read = n => tool('desk_read', { path: 'book.md', ...(n ? { startLine: n, endLine: n } : {}) });
+      const batch = [read(7)];
+      if (mode !== 'active') batch.push(update({ status: 'paused' }));
+      if (mode === 'middle') batch.push(update({ checkpoint: null }), update({ status: 'active', checkpoint: { nextAction: '从头开始' } }));
+      else if (mode === 'side') batch.push(tool('goal_manage', { action: 'create', title: '乙', schedule: { nextRunAt: new Date(Date.now()+60000).toISOString() } }), update({ status: 'active' }));
+      else batch.push(update({ status: 'active', checkpoint: null }));
+      const replies = mode === 'next' ? [batch.join('\n'), read()] : [[...batch, read()].join('\n')];
+      const r = await wake([read(6), ...replies, '[[PENDING]]'], a.id);
+      assert.equal(r.toolUsage.toolFailures, 0);
+      assert.equal(goals.listGoals()[0].checkpoint.reading[0].startLine, mode === 'side' ? 8 : 1, mode);
+    });
+  });
 }
