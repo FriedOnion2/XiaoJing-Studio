@@ -732,4 +732,73 @@ export async function registerContinuityTests(test) {
     assert.match(row.summary, /重复阅读/);
     assert.doesNotMatch(JSON.stringify(row), /私人正文|隐私.txt/);
   });
+
+  await test('自主提示每次给出实际余量和本段进展，切换后不带旧计数，退出可选且不污染聊天', async () => {
+    const { dataDir, box, desk } = fixture();
+    const goals = createLifeGoals({ dataDir });
+    const a = goals.createGoal({ title: '甲', checkpoint: { nextAction: '再看' } });
+    const b = goals.createGoal({ title: '乙', checkpoint: { nextAction: '听雨' } });
+    desk.writeFile('a.txt', '风');
+    const replies = [
+      [tool({ path: 'a.txt' }), tool({ path: 'new.txt', content: '雨' }, 'desk_write'), tool({ path: 'missing' }),
+        tool({ id: a.id, action: 'checkpoint', nextAction: '再想一想' }, 'goal_manage')].join('\n'),
+      [tool({ id: a.id, action: 'update', status: 'paused' }, 'goal_manage'),
+        tool({ id: b.id, action: 'update', status: 'active' }, 'goal_manage')].join('\n'),
+      '[[PENDING]]',
+    ];
+    const prompts = [];
+    const result = await box.runToolLoop({ scope: 'autonomous', maxSteps: 48, lifeGoals: goals, currentGoal: a,
+      messages: [{ role: 'user', content: '自己决定' }], llmChat({ system, messages }) {
+        prompts.push({ system, latest: messages.at(-1).content, before: messages.slice(0, -1).map(m => m.content).join('\n') });
+        return replies.shift();
+      } });
+    assert.equal(result.steps, 6);
+    assert.equal(result.toolUsage.undeliveredResults, 0);
+    assert.equal(prompts.length, 3);
+    for (const [i, n] of [0, 4, 6].entries()) {
+      const { system, latest, before } = prompts[i];
+      assert.doesNotMatch(system, /无需刻意早停/);
+      assert.match(system, /无需用尽/);
+      assert.ok(latest.includes('已用 ' + n + ' 次，剩余 ' + (48 - n) + ' 次'));
+      assert.match(latest, /直接结束/);
+      assert.match(latest, /继续核实/);
+      assert.match(latest, /\[\[PENDING\]\]/);
+      assert.doesNotMatch(before, /已用 \d+ 次，剩余/);
+    }
+    assert.match(prompts[1].latest, /本段.*读取 1.*写入 1.*失败 1.*已存断点/);
+    assert.doesNotMatch(prompts[2].latest, /本段.*(?:读取 1|写入 1|失败 1|已存断点)/);
+    for (const options of [{ scope: 'qq_private', isOwner: true }, { scope: 'group', isGroup: true },
+      { scope: 'autonomous', isOwner: false }]) {
+      await box.runToolLoop({ ...options, messages: [{ role: 'user', content: '聊天' }],
+        llmChat({ messages, system }) {
+          assert.equal(messages.at(-1).content, '聊天');
+          assert.doesNotMatch(system, /无需用尽|\[\[PENDING\]\]/);
+          return '好了';
+        } });
+    }
+  });
+
+  await test('连续长查询的最新消息可完整放进 CLI，未执行的操作明确提示', async () => {
+    const { desk, box } = fixture();
+    const executed = [];
+    desk.listFiles = path => {
+      executed.push(path);
+      return [{ file: path, note: '正文'.repeat(2400) }];
+    };
+    const names = Array.from({ length: 16 }, (_, i) => 'item-' + i + '.md');
+    let n = 0;
+    const out = await box.runToolLoop({ scope: 'autonomous', maxSteps: 48, llmChat({ system, messages }) {
+      if (!n++) return names.map(path => tool({ path }, 'desk_list')).join('\n');
+      const prompt = buildAgyPrompt({ system, messages });
+      const latest = messages.at(-1).content;
+      assert.ok(prompt.includes(latest), '实际窗口 ' + latest.length);
+      for (const path of executed) assert.ok(latest.includes(path));
+      if (executed.length < names.length) assert.match(latest, /未执行/);
+      return '好了';
+    } });
+    assert.equal(out.steps, executed.length);
+    assert.deepEqual(executed, names.slice(0, out.steps));
+    assert.ok(out.steps > 0);
+    assert.equal(out.toolUsage.undeliveredResults, 0);
+  });
 }

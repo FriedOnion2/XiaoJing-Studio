@@ -1,4 +1,5 @@
 import { redactSensitiveText } from './trace.mjs';
+import { mergeBookmarks } from './desk-reading.mjs';
 
 export const defaultActivity = '继续上次自主活动';
 export const defaultDescription = '根据上次工具结果继续，避免重复执行。';
@@ -10,6 +11,33 @@ const clip = (s, n) => safe(s).slice(0, n).toWellFormed();
 const tail = (s, n) => safe(s).slice(-n).toWellFormed();
 const label = (s, n) => s.length <= n ? s : '…' + s.slice(1 - n).toWellFormed();
 
+// Keep only observable outcomes. A successful tool call is neither delivery of
+// the result to the model nor verification of the work itself.
+export function summarizeBatch(rows, bookmarks, previous) {
+  const batch = { written: 0, read: 0, other: 0, failed: 0 };
+  for (const key of Object.keys(batch)) batch[key] = previous?.[key] || 0;
+  const paths = new Set();
+  for (const row of rows) {
+    if (!row.ok) batch.failed++;
+    else if (row.page) { batch.read++; paths.add(row.page.path); }
+    else if (row.name === 'desk_write' || row.name === 'desk_edit') batch.written++;
+    else batch.other++;
+  }
+  if (!Object.values(batch).some(Boolean)) return;
+  const pages = mergeBookmarks(previous?.pages, bookmarks?.filter(b => paths.has(b.path)));
+  return { ...batch, ...(pages.length && { pages }) };
+}
+
+export function batchBrief(batch) {
+  if (!batch) return '';
+  const parts = [];
+  for (const [key, name] of Object.entries({ written: '写入成功', read: '读取成功', other: '其他成功', failed: '失败' })) {
+    const n = batch[key];
+    if (Number.isSafeInteger(n) && n > 0 && n <= 80) parts.push(name + ' ' + n);
+  }
+  return parts.length ? '上次末批结果未送达模型。工具报告' + parts.join('，') + '。先核对现状，避免重复执行。' : '';
+}
+
 function adjacentEdition(a, b) {
   const sequence = path => /^(.*?)(\d{1,4})(\.[^.\/]+)$/.exec(path);
   const first = sequence(a), next = sequence(b);
@@ -19,7 +47,8 @@ function adjacentEdition(a, b) {
 
 export function fileRelationship(left, right) {
   const outputs = cp => (cp?.artifacts || []).filter(Boolean).map(normalized);
-  const books = cp => (cp?.reading || []).map(x => x.path).filter(Boolean).map(normalized);
+  const books = cp => [...(cp?.reading || []), ...(cp?.lastBatch?.pages || [])]
+    .map(x => x.path).filter(Boolean).map(normalized);
   const a = outputs(left), b = outputs(right);
   // Two different products can cite the same reading material.
   if (a.length && b.length) {
@@ -28,7 +57,7 @@ export function fileRelationship(left, right) {
     return 0;
   }
   const first = [...a, ...books(left)], second = [...b, ...books(right)];
-  if (!first.length && !second.length) return 1;
+  if (!first.length && !second.length) return left?.lastBatch || right?.lastBatch ? 0 : 1;
   return second.some(file => first.includes(file)) ? 2 : 0;
 }
 
@@ -92,7 +121,7 @@ export function projectView(goal, ledger) {
   const cp = goal.checkpoint;
   const recent = recentFiles(goal, ledger);
   const reading = cp?.reading || [];
-  const reference = cp?.lastOutputs?.at(-1)?.path || reading.findLast(r => r.next)?.path || recent[0]?.path || reading.at(-1)?.path;
+  const reference = cp?.lastOutputs?.at(-1)?.path || reading.findLast(r => r.next)?.path || recent[0]?.path || reading.at(-1)?.path || cp?.lastBatch?.pages?.at(-1)?.path;
   const title = projectTitle(goal, reference);
   return { title, recent, step: writtenSummary(cp?.stepSummary), reference: safe(reference || ''),
     total: cp?.artifacts?.length || 0 };

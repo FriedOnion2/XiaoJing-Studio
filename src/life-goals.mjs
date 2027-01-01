@@ -124,6 +124,9 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
       ? [...paths.filter(file => !written.has(file)), ...written] : paths);
     const outputs = checkpoint && lastOutputs(taskLedger, old.checkpoint?.lastOutputs, round?.outputs, artifacts);
     const activity = round?.activity ?? old.checkpoint?.activity;
+    // Only the host can issue or clear a receipt. A model-supplied checkpoint
+    // or a simple metadata edit cannot claim that a tool ran.
+    const lastBatch = Object.hasOwn(round || {}, 'lastBatch') ? round.lastBatch : old.checkpoint?.lastBatch;
     return {
       id: old.id || randomUUID(), title: clip(title), description: clip(description, 1500),
       kind, status, priority, schedule, ...(intentId ? { intentId: clip(intentId) } : {}),
@@ -137,6 +140,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
         reading: mergeBookmarks(old.checkpoint?.reading, checkpoint.reading),
         artifacts,
         ...(outputs?.length && { lastOutputs: outputs }),
+        ...(lastBatch && { lastBatch }),
         ...(activity && { activity: clip(activity, 380) }),
         updatedAt: checkpoint === old.checkpoint ? checkpoint.updatedAt : stamp,
       } : null,
@@ -186,7 +190,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
         && g.title === input.title && g.description === input.description;
     });
     const matches = candidates.map(goal => ({ goal, strength: projectId || input.intentId
-      ? 4 : fileRelationship(goal.checkpoint, input.checkpoint) })).filter(row => row.strength > 0)
+      ? 4 : fileRelationship(goal.checkpoint, { ...input.checkpoint, lastBatch: round.lastBatch }) })).filter(row => row.strength > 0)
       .sort((a, b) => b.strength - a.strength);
     const existing = matches.length && matches[0].strength !== matches[1]?.strength && matches[0].goal;
     if (existing) {

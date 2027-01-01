@@ -290,7 +290,7 @@ export async function registerAgencyTests(test) {
     const window = { addEventListener() {}, XJCommon: { api: async (url, opts) => {
       if (url.endsWith('select-best')) sent = opts.body;
       return { projects: [project], entries: [{ at: '2026-10-01', summary: '校对', toolUsage: {
-        used: 8, limit: 48, deskReads: 6, repeatedPages: 2, changedFiles: 1, autoContinued: 3, resumedReads: 1, manualContinued: 2, manualResumed: 1, undeliveredReads: 1,
+        used: 8, limit: 48, deskReads: 6, repeatedPages: 2, changedFiles: 1, autoContinued: 3, resumedReads: 1, manualContinued: 2, manualResumed: 1, undeliveredReads: 1, undeliveredResults: 3, explicitCompletions: 2,
         explicitRereads: 1, repeatedInReview: 2, toolFailures: 4, malformedCalls: 1, restrictedTools: 1, unknownTools: 1,
         growth: { hints: 1, reads: 2, attempts: 1, rechecks: 1, duplicates: 1 } } },
         { at: '2026-10-01', summary: '过去的记录' }],
@@ -304,7 +304,7 @@ export async function registerAgencyTests(test) {
     assert.match(targets.growthReview.textContent, /未定 1/);
     assert.match(targets.growthReview.textContent, /复核 1/);
     const timeline = targets.lifeTimeline.textContent;
-    for (const expected of ['按坐标续读 2（含跨轮 1）', '未送达正文 1', '格式错误 1', '名称未知 1', '未开放 1',
+    for (const expected of ['按坐标续读 2（含跨轮 1）', '未送达正文 1', '未送达结果 3', '主动结项 2', '格式错误 1', '名称未知 1', '未开放 1',
       '执行失败 1', '提示 1', '查阅 2', '尝试 1', '复核 1', '重复未计 1', '过去的记录']) assert.ok(timeline.includes(expected), expected);
     assert.doesNotMatch(timeline, /undefined|NaN/);
     assert.match(targets.lifeTimeline.textContent, /重读 2/);

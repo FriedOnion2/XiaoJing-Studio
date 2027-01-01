@@ -425,7 +425,9 @@
       '重读 ' + u.repeatedPages, u.explicitRereads && '指定重读 ' + u.explicitRereads,
       u.repeatedInReview && '复核中再读同页 ' + u.repeatedInReview,
       u.unchangedViews && '同结果查询 ' + u.unchangedViews, '发现变更 ' + u.changedFiles,
-      u.undeliveredReads && '未送达正文 ' + u.undeliveredReads].filter(Boolean);
+      u.explicitCompletions && '主动结项 ' + u.explicitCompletions,
+      u.undeliveredResults && '未送达结果 ' + u.undeliveredResults,
+      u.undeliveredReads && (u.undeliveredResults ? '其中' : '') + '未送达正文 ' + u.undeliveredReads].filter(Boolean);
   }
   function renderLife({ entries }) {
     const today = new Date().toDateString();

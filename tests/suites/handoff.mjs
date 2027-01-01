@@ -849,4 +849,139 @@ export async function registerHandoffTests(test) {
       assert.doesNotMatch(JSON.stringify(readLifeJournal(dataDir, 1)), /新稿|启程|改看别的/);
     });
   });
+  await test('末批回执保留执行成败，醒来知道文件已写入或操作失败，不存参数和错误原文', async () => {
+    for (const mode of ['written','failed','both','switch']) await isolated(async ({ goals, app, dataDir, desk, requests, wake }) => {
+      const a = goals.createGoal({ title: '甲', checkpoint: { nextAction: '核对这份稿子' } });
+      const b = goals.createGoal({ title: '乙', checkpoint: { nextAction: '听听雨' } });
+      const ok = tool('desk_write', { path: 'note.txt', content: '不进手记的草稿' });
+      const bad = tool('desk_edit', { path: '不存在的文件.txt', target: '不进手记的原话', replacement: '还没写' });
+      const batch = mode === 'switch'
+        ? [ok, tool('goal_manage', { id: a.id, action: 'complete' }), tool('goal_manage', { id: b.id, action: 'update', status: 'active' }), bad]
+        : mode === 'both' ? [ok, bad] : [mode === 'written' ? ok : bad];
+      const result = await wake([batch.join('\n')], a.id);
+      assert.equal(requests.length, 1);
+      assert.equal(result.toolUsage.undeliveredResults, batch.length);
+      assert.equal(result.toolUsage.undeliveredReads, 0);
+      assert.equal(result.toolUsage.stopReason, 'budget');
+      assert.equal(readLifeJournal(dataDir, 1)[0].toolUsage.undeliveredResults, batch.length);
+      const g = goals.listGoals().find(g => g.id === (mode === 'switch' ? b.id : a.id));
+      const stored = JSON.stringify(g.checkpoint.lastBatch);
+      assert.ok(stored?.length > 0);
+      assert.doesNotMatch(stored, /还没写|不进手记|不存在的文件|note.txt/);
+      await wake(['[[REST]]'], g.id);
+      const last = requests[0];
+      assert.match(last, /上次末批.*未送达/);
+      if (mode === 'written' || mode === 'both') {
+        assert.match(last, /写入成功 1/);
+        assert.match(last, /note\.txt.*版本一致/);
+        assert.equal(desk.readFile('note.txt'), '不进手记的草稿');
+      } else assert.doesNotMatch(last, /写入成功|note\.txt/);
+      if (mode !== 'written') assert.match(last, /失败 1/);
+      assert.doesNotMatch(last, /还没写|不进手记|不存在的文件/);
+      assert.deepEqual(goals.listGoals().find(x => x.id === g.id).checkpoint, g.checkpoint);
+      app.configStore.save({ autonomous: { maxSteps: 5 } });
+      await wake([tool('desk_list', {}), '[[PENDING]]'], g.id);
+      assert.equal(goals.listGoals().find(x => x.id === g.id).checkpoint.lastBatch, undefined);
+    }, mode === 'switch' ? 4 : mode === 'both' ? 2 : 1);
+  });
+
+  await test('末批单独指定第十七行未送达时只提示原处，未推进书签，换稿则作废', async () =>
+    isolated(async ({ goals, dataDir, app, desk, requests, wake }) => {
+      const g = goals.createGoal({ title: '翻页', checkpoint: { nextAction: '再看' } });
+      desk.writeFile('文稿.md', '机密正文\n'.repeat(20));
+      const read = n => tool('desk_read', { path: '文稿.md', startLine: n, endLine: n, reread: true, extra: '机密参数' });
+      const r = await wake([read(6), read(17)], g.id);
+      assert.equal(r.toolUsage.undeliveredReads, 1);
+      assert.equal(r.toolUsage.undeliveredResults, 1);
+      const first = goals.listGoals()[0].checkpoint;
+      assert.equal(first.reading[0].next.startLine, 7);
+      assert.doesNotMatch(JSON.stringify(first), /机密/);
+      assert.doesNotMatch(JSON.stringify(readLifeJournal(dataDir, 1)), /文稿|机密/);
+      await wake(['[[REST]]'], g.id);
+      assert.match(requests[0], /未送达.*17行1列/);
+      assert.match(requests[0], /"startLine":7/);
+      assert.doesNotMatch(requests[0], /机密参数|机密正文/);
+      desk.writeFile('文稿.md', '新稿\n'.repeat(20));
+      await wake(['[[REST]]'], g.id);
+      assert.match(requests[0], /已变更/);
+      assert.doesNotMatch(requests[0], /17行1列|"startLine":7/);
+      assert.equal(app.taskLedger.getTask(g.id).stepsDone, 2);
+    }, 2));
+
+  await test('暂停和休息标记不能变成内心念头，也不覆盖她自己留下的问题', async () =>
+    isolated(async ({ goals, app, wake }) => {
+      const a = goals.createGoal({ title: '落日', checkpoint: { nextAction: '看明暗' } });
+      const thoughts = () => app.autonomousLoop.innerThoughts.listActive().filter(t => t.source === 'agent').map(t => t.thought);
+      const ask = '日落前的云为什么更亮？';
+      await wake([ask + '\n[[PENDING]]'], a.id);
+      assert.deepEqual(thoughts(), [ask]);
+      for (const reply of ['[[PENDING]]', '[[REST]]']) {
+        const result = await wake([tool('desk_list', {}), reply], a.id);
+        assert.equal(result.taskCompleted, false);
+        assert.equal(goals.listGoals()[0].status, 'active');
+        assert.deepEqual(thoughts(), [ask]);
+      }
+    }));
+
+  await test('匿名探索最后只看了不同文件时，未到达的阅读位置分开保留', async () =>
+    isolated(async ({ goals, desk, wake }) => {
+      for (const path of ['alpha.txt','beta.txt']) {
+        desk.writeFile(path, '一\n二');
+        await wake([tool('desk_read', { path, startLine: 2 })]);
+      }
+      const list = goals.listGoals();
+      assert.equal(list.length, 2);
+      assert.deepEqual(list.map(g => g.checkpoint.reading), [[], []]);
+      assert.deepEqual(list.map(g => g.checkpoint.lastBatch.pages[0].path), ['alpha.txt', 'beta.txt']);
+    }, 1));
+
+  await test('回执由宿主生成，改题、开局断线和伪造断点不替换回执，换稿后重验', async () =>
+    isolated(async ({ app, goals, desk, wake, requests }) => {
+      const fake = { written: 75, other: 2, failed: 0, untrusted: '不可信' };
+      const a = goals.createGoal({ title: '水色', checkpoint: { nextAction: '核稿', lastBatch: fake } });
+      assert.equal(a.checkpoint.lastBatch, undefined);
+      await wake([tool('desk_write', { path: 'a.md', content: '湛蓝' })], a.id);
+      const receipt = goals.listGoals()[0].checkpoint.lastBatch;
+      assert.equal(receipt.written, 1);
+      goals.updateGoal(a.id, { title: '再看水色', checkpoint: { lastBatch: fake } });
+      app.llmEngine.chat = async () => ({ ok: false });
+      await app.autonomousLoop.runWakeOnce({ withLlm: true, projectId: a.id });
+      assert.deepEqual(goals.listGoals()[0].checkpoint.lastBatch, receipt);
+      desk.writeFile('a.md', '深蓝');
+      await wake(['[[REST]]'], a.id);
+      assert.match(requests[0], /上次末批.*写入成功 1/);
+      assert.match(requests[0], /a\.md.*已变更/);
+      assert.doesNotMatch(requests[0], /不可信|湛蓝|深蓝|写入成功 75/);
+      goals.updateGoal(a.id, { checkpoint: null });
+      assert.equal(goals.listGoals()[0].checkpoint, null);
+    }, 1));
+
+  await test('同批暂停后回执跟随原项目，同批恢复合计，模型正常收到则不留下回执', async () => {
+    for (const mode of ['pause', 'other', 'same', 'seen']) await isolated(async ({ goals, wake, desk }) => {
+      const a = goals.createGoal({ title: '甲', checkpoint: { nextAction: '看看' } });
+      const b = goals.createGoal({ title: '乙', checkpoint: { nextAction: '再看看' } });
+      desk.writeFile('book.md', '一\n二');
+      const change = (goal, status) => tool('goal_manage', { id: goal.id, action: 'update', status });
+      const batch = [tool('desk_read', { path: 'book.md', startLine: 2 }), change(a, 'paused')];
+      if (mode !== 'pause') batch.push(change(mode === 'same' ? a : b, 'active'), tool('desk_write', { path: 'b.md', content: '乙' }));
+      const result = await wake([batch.join('\n'), '[[PENDING]]'], a.id);
+      const [first, second] = goals.listGoals().map(g => g.checkpoint);
+      if (mode === 'seen') {
+        assert.equal(result.toolUsage.undeliveredResults, 0);
+        assert.equal(first.lastBatch, undefined);
+        assert.equal(second.lastBatch, undefined);
+        assert.equal(first.reading[0].startLine, 2);
+      } else {
+        assert.equal(result.toolUsage.undeliveredResults, batch.length);
+        assert.equal(first.lastBatch.written, Number(mode === 'same'));
+        assert.equal(first.lastBatch.pages[0].startLine, 2);
+        assert.deepEqual(first.reading, []);
+        if (mode === 'other') {
+          assert.equal(second.lastBatch.written, 1);
+          assert.equal(second.lastBatch.read, 0);
+          assert.equal(second.lastBatch.pages, undefined);
+        } else assert.equal(second.lastBatch, undefined);
+      }
+    }, mode === 'pause' ? 2 : mode === 'seen' ? 5 : 4);
+  });
 }
