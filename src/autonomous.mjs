@@ -17,6 +17,7 @@ import { appendLifeJournal } from './life-journal.mjs';
  *   ④ 自主行动与记录成果，只有明确请求分享时才进入外发审核
  */
 import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { stripBubbleMarkers } from './conversation-turn.mjs';
@@ -1008,7 +1009,7 @@ export function createAutonomousLoop({
         outbound.attachment.projectId = taskLedger?.getTask(goal.id)?.creativeProjectId || goal.id;
     }
     const written = new Set();
-    const pausedSaves = new Set(), closed = new Set();
+    const pausedSaves = new Set(), closed = new Set(), pausedBefore = new Map();
     let focus = chosen, countedSteps = false, detached = false;
     const segment = [];
     let llmRes;
@@ -1069,7 +1070,16 @@ export function createAutonomousLoop({
             return { ok: false };
           }
         },
-        onToolResult(row, { currentGoal, release, deliveredReading } = {}) {
+        onPausedReading(id, reading) {
+          const previous = pausedBefore.get(id);
+          pausedBefore.delete(id);
+          const goal = lifeGoals.listGoals().find(g => g.id === id);
+          if (!previous || !['active', 'paused'].includes(goal?.status)
+            || !isDeepStrictEqual(goal.checkpoint, previous.checkpoint)) return;
+          lifeGoals.saveCheckpoint(id, { reading });
+          pausedSaves.add(id);
+        },
+        onToolResult(row, { currentGoal, release, deliveredReading, hasPendingReading } = {}) {
           signal.throwIfAborted();
           hasResults = true;
           // An explicit completion is already durable, even if a later segment
@@ -1110,10 +1120,11 @@ export function createAutonomousLoop({
             if (currentGoal.status === 'paused') {
               const outputs = segment.flatMap(outputFiles).filter(file => !taskLedger || taskLedger.verify(file).ok);
               if (outputs.length || deliveredReading?.length) {
-                lifeGoals.saveCheckpoint(currentGoal.id, { reading: deliveredReading,
+                currentGoal = lifeGoals.saveCheckpoint(currentGoal.id, { reading: deliveredReading,
                   artifacts: [...new Set([...(currentGoal.checkpoint?.artifacts || []), ...outputs])] }, { outputs });
                 pausedSaves.add(currentGoal.id);
               }
+              if (hasPendingReading) pausedBefore.set(currentGoal.id, currentGoal);
             }
             segmentNumber++;
             project = null;
@@ -1174,8 +1185,8 @@ export function createAutonomousLoop({
     // not redirect this round's reading positions, work or progress summary.
     let target = focus || saves.find(r => r.result?.status === 'active')?.result;
     if (detached && segment.some(r => r.ok && (r.page || outputFiles(r).length))) target = null;
-    const saved = pausedSaves.has(target?.id) || saves.some(r => r.result?.id === target?.id);
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
+    const saved = (current?.status === 'paused' && pausedSaves.has(current.id)) || saves.some(r => r.result?.id === target?.id);
     // An update can rename or postpone the project without supplying a new checkpoint.
     const rescheduled = current?.status === 'active' && (current.schedule.nextRunAt !== target.schedule.nextRunAt
       || Date.parse(current.schedule.nextRunAt) > +clock());

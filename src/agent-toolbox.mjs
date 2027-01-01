@@ -37,7 +37,7 @@ function toolFailure(row, args, selfSkills) {
 
 import { registerLearning } from './learning-tools.mjs';
 import { createGrowthJournal } from './growth-journal.mjs';
-import { createDeskReading, readingBrief } from './desk-reading.mjs';
+import { createDeskReading, readingBrief, mergeBookmarks } from './desk-reading.mjs';
 const PRIVATE = 'private_or_autonomous';
 const SAFE = 'all_safe';
 const budgets = new Map([['free', 10], ['balanced', 6], ['conservative', 3]]);
@@ -461,6 +461,9 @@ export function createAgentToolbox({
     let projectStart = 0, releasedAt = 0;
     ctx.reading = createDeskReading(desk, currentGoal?.status === 'active' ? currentGoal.checkpoint?.reading : []);
     const recentPages = new Map();
+    // A single batch can pause A and resume B. Keep A's last pages provisional
+    // until the next successful model turn, just like the active bookmark.
+    const pausedPages = new Map();
     ctx.produced = new Map();
     const interestUsage = { reads: 0, written: 0, duplicates: 0, rejected: 0, hints: 0 };
     const hinted = new Set();
@@ -587,6 +590,8 @@ export function createAgentToolbox({
         if (interest) { interest.delivered(); interestUsage.hints++; }
         deliveredReading = ctx.reading.bookmarks();
         deliveredSteps = results.length;
+        for (const [id, pages] of pausedPages) options.onPausedReading?.(id, pages);
+        pausedPages.clear();
         if (hint) {
           hinted.add(hint.basis);
           growthUsage.hints = hinted.size;
@@ -693,6 +698,7 @@ export function createAgentToolbox({
             if (currentGoal?.status !== 'active' && result.status === 'active') {
               ctx.creativeProjectId = taskLedger?.getTask(result.id)?.creativeProjectId || ctx.creativeProjectId || result.id;
               ctx.reading.restore(result.checkpoint?.reading);
+              ctx.reading.restore(pausedPages.get(result.id));
             }
             ctx.currentGoal = currentGoal = result;
             ctx.creativeTitle = result.status === 'active' ? result.title : '';
@@ -771,7 +777,10 @@ export function createAgentToolbox({
         if (failure) await (options.onToolError || onToolError)?.(failure);
         const release = ctx.autonomous && row.ok && name === 'goal_manage' && row.result === currentGoal
           && currentGoal && currentGoal.status !== 'active';
-        await onToolResult?.(row, { currentGoal, release, deliveredReading });
+        if (release && currentGoal.status === 'paused' && results.slice(Math.max(projectStart, deliveredSteps)).some(r => r.page)) {
+          pausedPages.set(currentGoal.id, mergeBookmarks(pausedPages.get(currentGoal.id), ctx.reading.bookmarks()));
+        }
+        await onToolResult?.(row, { currentGoal, release, deliveredReading, hasPendingReading: release && pausedPages.has(currentGoal.id) });
         if (release) {
           // A pause or completion ends the current project, not the tool budget.
           // Keep total counts, but never advance the next project's bookmarks.

@@ -761,4 +761,92 @@ export async function registerHandoffTests(test) {
       assert.equal(readLifeJournal(dataDir, 1)[0].checkpointSaved, method !== 'pause');
     });
   });
+  await test('读完一页同批暂停，收到结果后保留已读位置，下一轮不漏读也不重读', async () => {
+    for (const mode of ['pause', 'same', 'other', 'return', 'budget', 'error', 'pauseFirst', 'differentFile']) {
+      await isolated(async ({ goals, app, dataDir, desk }) => {
+        const a = goals.createGoal({ title: '甲', checkpoint: { nextAction: '看后文' } });
+        const b = goals.createGoal({ title: '乙', checkpoint: { nextAction: '复核' } });
+        const lines = Array.from({ length: 15 }, (_, i) => '句子' + (i + 1) + '。');
+        desk.writeFile('book.md', lines.join('\n'));
+        desk.writeFile('new.md', lines.join('\n'));
+        const read = (n, path = 'book.md') => tool('desk_read', { path, ...(n ? { startLine: n, endLine: n } : {}) });
+        const change = (g, status) => tool('goal_manage', { action: 'update', id: g.id, status });
+        const second = [read(7), change(a, 'paused')];
+        if (mode === 'other' || mode === 'budget' || mode === 'error') second.push(change(b, 'active'), read(13));
+        if (mode === 'same' || mode === 'differentFile') second.push(change(a, 'active'));
+        if (mode === 'differentFile') second.push(read(3, 'new.md'));
+        const queue = [...(mode === 'pauseFirst' ? [] : [read(6)]), second.join('\n')];
+        if (mode === 'return') queue.push(change(a, 'active'), read());
+        queue.push('[[PENDING]]');
+        const latest = [];
+        app.autonomousLoop.decisions.decide = () => ({ activity: 'continue_project', targetTaskId: a.id });
+        app.llmEngine.chat = async ({ messages }) => {
+          if (mode === 'error' && !latest.length && messages.length >= 5) return { ok: false };
+          if (messages.at(-1).content.includes('句子7。')) latest.push(true);
+          return { ok: true, text: queue.shift() || '[[PENDING]]' };
+        };
+        const result = await app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
+        const [first, next] = goals.listGoals();
+        const delivered = !['budget', 'error'].includes(mode);
+        assert.equal(latest.length > 0, delivered, mode);
+        assert.equal(result.toolUsage.undeliveredReads, delivered ? 0 : 2, mode);
+        assert.equal(first.checkpoint.reading.find(m => m.path === 'book.md')?.startLine,
+          mode === 'return' ? 8 : delivered ? 7 : 6, mode);
+        if (mode === 'differentFile') assert.equal(first.checkpoint.reading.at(-1).path, 'new.md');
+        if (mode === 'return') {
+          assert.equal(first.checkpoint.reading.at(-1).next, null);
+          return;
+        }
+        if (mode === 'pauseFirst') assert.ok(readLifeJournal(dataDir, 1)[0].checkpointSaved);
+        assert.deepEqual(next.checkpoint.reading.map(m => m.startLine), mode === 'other' ? [13] : [], mode);
+        if (first.status === 'paused') goals.updateGoal(first.id, { status: 'active' });
+        const seen = [];
+        app.llmEngine.chat = async ({ messages }) => {
+          if (messages.length === 1) return { ok: true, text: read() };
+          seen.push(JSON.parse(messages.at(-1).content.split('\n')[1]).result);
+          return { ok: true, text: '[[PENDING]]' };
+        };
+        await app.autonomousLoop.runWakeOnce({ withLlm: true, projectId: first.id });
+        assert.deepEqual(seen, [lines.slice(delivered ? 7 : 6).join('\n')], mode);
+      }, mode === 'budget' ? 5 : 12);
+    }
+  });
+  await test('暂停后等待模型时另行清空断点、改稿或终止，不恢复旧计划也不跳页', async () => {
+    for (const mode of ['clear', 'changed', 'stop', 'clearAndWrite']) await isolated(async ({ app, dataDir, goals, desk }) => {
+      const g = goals.createGoal({ title: '试读', checkpoint: { nextAction: '看看' } });
+      desk.writeFile('pad.md', '一\n二\n三');
+      const first = tool('desk_read', { path: 'pad.md', endLine: 1 }) +
+        tool('goal_manage', { id: g.id, action: 'update', status: 'paused' });
+      let n = 0;
+      app.autonomousLoop.decisions.decide = () => ({ activity: 'continue_project', targetTaskId: g.id });
+      app.llmEngine.chat = async () => {
+        if (!n++) return { ok: true, text: first };
+        if (mode === 'clear') goals.updateGoal(g.id, { checkpoint: null });
+        if (mode === 'clearAndWrite') goals.updateGoal(g.id, { checkpoint: { nextAction: '改看别的', reading: [] } });
+        if (mode === 'changed') desk.writeFile('pad.md', '新稿\n启程');
+        if (mode === 'stop') goals.updateGoal(g.id, { status: 'abandoned' });
+        return { ok: true, text: '[[PENDING]]' };
+      };
+      await app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
+      const current = goals.listGoals()[0];
+      if (mode === 'clear') assert.equal(current.checkpoint, null);
+      if (mode === 'clearAndWrite') {
+        assert.equal(current.checkpoint.nextAction, '改看别的');
+        assert.deepEqual(current.checkpoint.reading, []);
+      }
+      if (mode === 'stop') {
+        assert.equal(current.status, 'abandoned');
+        assert.deepEqual(current.checkpoint.reading, []);
+      }
+      if (mode === 'changed') {
+        assert.match(app.agentToolbox.readingBrief(current.checkpoint.reading), /旧书签作废/);
+        goals.updateGoal(g.id, { status: 'active' });
+        const replies = [tool('desk_read', { path: 'pad.md' }), '[[PENDING]]'];
+        app.llmEngine.chat = async () => ({ ok: true, text: replies.shift() });
+        await app.autonomousLoop.runWakeOnce({ withLlm: true, projectId: g.id });
+        assert.equal(goals.listGoals()[0].checkpoint.reading[0].startLine, 1);
+      }
+      assert.doesNotMatch(JSON.stringify(readLifeJournal(dataDir, 1)), /新稿|启程|改看别的/);
+    });
+  });
 }
