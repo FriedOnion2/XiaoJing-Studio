@@ -46,7 +46,7 @@ export function appendLifeJournal(dataDir, result, reason, at) {
   const usage = result.toolUsage;
   const toolUsage = usage && Object.fromEntries(['limit', 'used', 'deskReads', 'repeatedPages', 'changedFiles', 'autoContinued', 'resumedReads',
     'manualContinued', 'manualResumed', 'undeliveredReads', 'explicitRereads', 'repeatedInReview',
-    'unchangedViews', 'toolFailures', 'malformedCalls', 'incompleteCalls', 'unknownTools', 'restrictedTools', 'invalidArguments']
+    'explicitCompletions', 'unchangedViews', 'toolFailures', 'malformedCalls', 'incompleteCalls', 'unknownTools', 'restrictedTools', 'invalidArguments']
     .filter(k => Number.isSafeInteger(usage[k]) && usage[k] >= 0 && usage[k] <= 80).map(k => [k, usage[k]]));
   if (usage && ['budget', 'repeated_read', 'repeated_tool', 'tool_error', 'model_error', 'returned'].includes(usage.stopReason))
     toolUsage.stopReason = usage.stopReason;
@@ -60,12 +60,14 @@ export function appendLifeJournal(dataDir, result, reason, at) {
       return Number.isSafeInteger(n) && n >= 0 && n <= 80 ? [[k, n]] : [];
     }));
   }
-  const status = toolUsage?.stopReason === 'repeated_read' ? '重复阅读，已暂停'
+  const stopped = toolUsage?.stopReason === 'repeated_read' ? '重复阅读，已暂停'
     : toolUsage?.stopReason === 'repeated_tool' ? '工具结果重复，已暂停'
     : toolUsage?.stopReason === 'tool_error' ? '工具连续报错'
     : toolUsage?.stopReason === 'model_error' ? '模型未正常返回'
     : result.mode === 'idle_rest_skip' ? '这次选择休息'
     : result.budgetExhausted ? (result.checkpointSaved ? '工具额度用尽，已保存断点' : '工具额度用尽')
+    : '';
+  const status = stopped ? (taskCompleted ? '已完成，' + stopped : stopped)
     : taskCompleted ? '已完成' : result.checkpointSaved ? '进度已保存'
     : shareSucceeded ? '已分享，未结项'
     : result.mode === 'error' ? '唤醒异常' : '未完成或休息';

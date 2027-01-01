@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeTempDir, testConfig } from '../helpers/isolated-env.mjs';
+import { readLifeJournal } from '../../src/life-journal.mjs';
 import { createLifeGoals } from '../../src/life-goals.mjs';
 import { createPersonaAutonomy } from '../../src/persona-autonomy.mjs';
 import { createXiaoJingApp } from '../../src/server.mjs';
@@ -654,4 +655,110 @@ export async function registerHandoffTests(test) {
       assert.equal(out.taskCompleted, false);
       assert.deepEqual(goals.listGoals()[1].checkpoint.artifacts, ['b.md']);
     }));
+  await test('延期后保留待办、书签和新时间，切换项目后延期同样有效', async () => {
+    for (const opening of ['延期', 'paused', 'completed']) await isolated(async ({ dataDir, goals, wake, desk, app }) => {
+      const persona = createPersonaAutonomy({ dataDir });
+      const intent = persona.addProspectiveIntent({ action: '校对海浪', triggerValue: '海浪' });
+      const first = opening !== '延期' && goals.createGoal({ title: '一号', checkpoint: { nextAction: '核对' } });
+      const g = goals.createGoal({ title: '二号', intentId: intent.id, checkpoint: { nextAction: '选一段' } });
+      desk.writeFile('book.md', '甲\n乙\n丙');
+      const future = new Date(Date.now() + 86400000).toISOString();
+      const result = await wake([
+        ...(first ? [tool('goal_manage', { action: 'update', id: first.id, status: opening }),
+          tool('goal_manage', { action: 'update', id: g.id, status: 'active' })] : []),
+        tool('desk_read', { path: 'book.md', startLine: 2, endLine: 2 }),
+        tool('goal_manage', { action: 'update', id: g.id, title: '海潮', schedule: { nextRunAt: future } }),
+        '明天再看。',
+      ], first?.id || g.id);
+      assert.equal(result.taskCompleted, false);
+      assert.equal(result.checkpointSaved, true);
+      assert.equal(result.chosenGoal, '海潮');
+      assert.equal(persona.load().prospectiveIntents.find(x => x.id === intent.id).status, 'pending');
+      const current = goals.listGoals().find(x => x.id === g.id);
+      assert.equal(current.status, 'active');
+      assert.equal(current.schedule.nextRunAt, future);
+      assert.equal(current.checkpoint.reading[0].next.startLine, 3);
+      assert.equal(goals.pickDueGoals().length, 0);
+      assert.equal(app.taskLedger.getTask(g.id).status, 'checkpointed');
+      assert.equal(app.autonomousLoop.decisions.list().at(-1).projectPending, true);
+      assert.equal(readLifeJournal(dataDir, 1)[0].taskCompleted, false);
+    });
+  });
+
+  await test('最后一次工具明确结项后单独记录额度用尽，待办与决策同步', async () => {
+    for (const action of ['complete', 'update']) await isolated(async ({ dataDir, goals, wake, app }) => {
+      const persona = createPersonaAutonomy({ dataDir });
+      const intent = persona.addProspectiveIntent({ action: '回想昨天', triggerValue: '昨天' });
+      const g = goals.createGoal({ title: '回想', intentId: intent.id, checkpoint: { nextAction: '核对' } });
+      const result = await wake([tool('goal_manage', { id: g.id, action, status: 'completed' })], g.id);
+      assert.equal(goals.listGoals()[0].status, 'completed');
+      assert.equal(app.taskLedger.getTask(g.id).status, 'completed');
+      assert.equal(persona.load().prospectiveIntents.find(x => x.id === intent.id).status, 'done');
+      assert.equal(result.budgetExhausted, true);
+      assert.equal(result.taskCompleted, true);
+      assert.equal(result.checkpointSaved, false);
+      const record = readLifeJournal(dataDir, 1)[0];
+      assert.equal(record.taskCompleted, true);
+      assert.equal(record.toolUsage.stopReason, 'budget');
+      assert.match(record.status, /已完成/);
+      assert.match(record.status, /额度用尽/);
+      const decision = app.autonomousLoop.decisions.list().at(-1);
+      assert.equal(decision.outcome, 'completed');
+      assert.ok(!decision.projectPending);
+    }, 1);
+  });
+  await test('结项后模型断线仍保留已完成和故障两项事实，不重开项目', async () =>
+    isolated(async ({ app, dataDir, goals }) => {
+      const g = goals.createGoal({ title: '潮声', checkpoint: { nextAction: '看末页' } });
+      app.autonomousLoop.decisions.decide = () => ({ activity: 'continue_project', targetTaskId: g.id });
+      let n = 0;
+      app.llmEngine.chat = async () => n++ ? { ok: false } :
+        { ok: true, text: tool('goal_manage', { id: g.id, action: 'complete' }) };
+      const result = await app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
+      assert.equal(result.ok, false);
+      assert.equal(result.taskCompleted, true);
+      const record = readLifeJournal(dataDir, 1)[0];
+      assert.equal(record.toolUsage.stopReason, 'model_error');
+      assert.match(record.status, /已完成/);
+      assert.match(record.status, /模型未正常返回/);
+      assert.equal(goals.listGoals().length, 1);
+      assert.equal(goals.listGoals()[0].status, 'completed');
+      const decision = app.autonomousLoop.decisions.list().at(-1);
+      assert.equal(decision.outcome, 'failed');
+      assert.ok(!decision.projectPending);
+    }));
+
+  await test('明确结项再继续别的项目，整轮记录与最后一个项目分开', async () => {
+    for (const finish of [false, true]) await isolated(async ({ goals, app, dataDir, wake }) => {
+      const a = goals.createGoal({ title: '甲', checkpoint: { nextAction: '看' } });
+      const b = goals.createGoal({ title: '乙', checkpoint: { nextAction: '听' } });
+      const result = await wake([
+        tool('goal_manage', { action: 'complete', id: a.id }),
+        tool('goal_manage', { action: 'update', id: b.id, status: 'active' }),
+        tool('goal_manage', { action: finish ? 'complete' : 'checkpoint', id: b.id, nextAction: '再听' }),
+      ], a.id);
+      assert.equal(result.chosenGoal, '乙');
+      assert.equal(result.taskCompleted, finish);
+      const record = readLifeJournal(dataDir, 1)[0];
+      assert.equal(record.toolUsage.explicitCompletions, finish ? 2 : 1);
+      assert.equal(record.checkpointSaved, !finish);
+      assert.equal(!!app.autonomousLoop.decisions.list().at(-1).projectPending, !finish);
+    }, 3);
+  });
+
+  await test('暂停时确实保存了书签或新稿才记为本轮已保存', async () => {
+    for (const method of ['read', 'write', 'pause']) await isolated(async ({ app, dataDir, goals, desk, wake }) => {
+      const g = goals.createGoal({ title: '树影', checkpoint: { nextAction: '看看' } });
+      desk.writeFile('book.md', '晴\n雨');
+      const result = await wake([
+        ...(method === 'read' ? [tool('desk_read', { path: 'book.md', endLine: 1 })]
+          : method === 'write' ? [tool('desk_write', { path: 'note.txt', content: '晴' })] : []),
+        tool('goal_manage', { action: 'update', id: g.id, status: 'paused' }), '[[PENDING]]',
+      ], g.id);
+      assert.equal(goals.listGoals()[0].status, 'paused');
+      assert.equal(app.taskLedger.getTask(g.id).projectPaused, true);
+      assert.equal(result.taskCompleted, false);
+      assert.equal(readLifeJournal(dataDir, 1)[0].checkpointSaved, method !== 'pause');
+    });
+  });
 }

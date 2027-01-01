@@ -334,6 +334,7 @@ export function createAutonomousLoop({
     else if (result.mode === 'error' || result.ok === false) outcome = 'failed';
     else if (activity === 'share_with_owner' && result.shareSucceeded) outcome = 'completed';
     else if (wake.failed) outcome = 'failed';
+    else if (result.taskCompleted && result.budgetExhausted) outcome = 'completed';
     else if (result.budgetExhausted || wake.pending) outcome = 'interrupted';
     else if (resting || result.skipped || result.mode === 'local_snapshot_only') outcome = 'skipped';
     else if (activity === 'share_with_owner') outcome = result.shareAllowed ? 'failed' : 'skipped';
@@ -1007,6 +1008,7 @@ export function createAutonomousLoop({
         outbound.attachment.projectId = taskLedger?.getTask(goal.id)?.creativeProjectId || goal.id;
     }
     const written = new Set();
+    const pausedSaves = new Set(), closed = new Set();
     let focus = chosen, countedSteps = false, detached = false;
     const segment = [];
     let llmRes;
@@ -1016,6 +1018,7 @@ export function createAutonomousLoop({
         wake.targetTaskId = chosen.id;
       }
       const previous = chosen;
+      const completedBefore = new Set(lifeGoals.listGoals().filter(g => g.status === 'completed').map(g => g.id));
       let project = chosen && taskLedger?.getTask(chosen.id);
       const creativeProjectId = project?.creativeProjectId || chosen?.id;
       function startProject() {
@@ -1071,9 +1074,15 @@ export function createAutonomousLoop({
           hasResults = true;
           // An explicit completion is already durable, even if a later segment
           // pauses, changes project, or loses its model connection.
-          if (row.ok && row.name === 'goal_manage' && ['complete', 'update'].includes(row.action)
-              && row.result?.status === 'completed' && row.result.intentId) {
-            personaAutonomy?.markIntentFired?.([row.result.intentId], +clock());
+          if (row.ok && row.name === 'goal_manage' && row.result?.id && ['create', 'update', 'complete', 'abandon'].includes(row.action)) {
+            const { id, status, intentId } = row.result;
+            if (status === 'completed') {
+              if (!completedBefore.has(id)) closed.add(id);
+              if (intentId) personaAutonomy?.markIntentFired?.([intentId], +clock());
+            } else {
+              closed.delete(id);
+              completedBefore.delete(id);
+            }
           }
           if (currentGoal?.status === 'active' && (detached || currentGoal.id !== focus?.id)) {
             detached = false;
@@ -1103,6 +1112,7 @@ export function createAutonomousLoop({
               if (outputs.length || deliveredReading?.length) {
                 lifeGoals.saveCheckpoint(currentGoal.id, { reading: deliveredReading,
                   artifacts: [...new Set([...(currentGoal.checkpoint?.artifacts || []), ...outputs])] }, { outputs });
+                pausedSaves.add(currentGoal.id);
               }
             }
             segmentNumber++;
@@ -1132,6 +1142,7 @@ export function createAutonomousLoop({
         },
       });
       if (stopped()) return;
+      if (llmRes.toolUsage) llmRes.toolUsage = { ...llmRes.toolUsage, explicitCompletions: closed.size };
       if (!outbound && !llmRes.results?.length && llmRes.text?.trim() === '[[REST]]') {
         if (project && taskLedger.getTask(project.id)?.status === 'running') {
           taskLedger.updateTask(project.id, { status: 'checkpointed', stage: '这次先休息' });
@@ -1163,8 +1174,12 @@ export function createAutonomousLoop({
     // not redirect this round's reading positions, work or progress summary.
     let target = focus || saves.find(r => r.result?.status === 'active')?.result;
     if (detached && segment.some(r => r.ok && (r.page || outputFiles(r).length))) target = null;
-    const saved = saves.some(r => r.result?.id === target?.id);
+    const saved = pausedSaves.has(target?.id) || saves.some(r => r.result?.id === target?.id);
     const current = target && lifeGoals.listGoals().find(g => g.id === target.id);
+    // An update can rename or postpone the project without supplying a new checkpoint.
+    const rescheduled = current?.status === 'active' && (current.schedule.nextRunAt !== target.schedule.nextRunAt
+      || Date.parse(current.schedule.nextRunAt) > +clock());
+    if (current) target = current;
     let checkpointSaved = saved && Boolean(current?.checkpoint);
     const pending = /\[\[(?:PENDING|REST)\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
     const followup = !target && !llmRes.projectStart ? prospective : null;
@@ -1180,12 +1195,16 @@ export function createAutonomousLoop({
     const intendedStep = current?.checkpoint?.nextAction;
     // Looking things up, changing notes and sending a message are not new work on a file.
     // An explicit completion remains possible after verifying a prior draft.
-    const needsConfirmation = current?.status === 'active' && (
+    const needsConfirmation = current?.status === 'active' && (rescheduled ||
       (!artifacts.length && current.title === defaultActivity && intendedStep === defaultNext) ||
       !acceptsGoalWork(current, artifacts, taskLedger, { currentOnly: true, intent }));
-    const taskCompleted = !needsConfirmation && llmRes.ok !== false && verified && !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0)) && (current?.status === 'completed' ||
-      (!pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
-        && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning)));
+    // A successful, verified close is durable even if the tool happened to be
+    // the last allowed call or the following model request disconnected.
+    const explicitlyClosed = current?.status === 'completed' && closed.has(current.id);
+    const taskCompleted = explicitlyClosed || (!needsConfirmation && llmRes.ok !== false && verified &&
+      !budgetExhausted && !llmRes.stalled && (!needsTools || rows.length > 0 || (Boolean(taskLedger) && evidence.length > 0))
+      && !pending && !saved && !rows.some(r => !r.ok) && Boolean(llmRes.text?.trim())
+      && (!current || current.status === 'active') && Boolean(target || executedIntentId || rows.length || !planning));
     const repeatPause = ['repeated_read', 'repeated_tool'].includes(llmRes.toolUsage?.stopReason);
     wake.pending = !taskCompleted && Boolean(pending || saved || repeatPause || needsConfirmation);
     wake.failed = llmRes.ok === false || (llmRes.stalled && !repeatPause) || (!taskCompleted &&
@@ -1216,7 +1235,7 @@ export function createAutonomousLoop({
           lifeGoals.saveCheckpoint(target.id, checkpoint, round);
           checkpointSaved = true;
         }
-      } else if (target && taskCompleted && current?.schedule.nextRunAt === target.schedule.nextRunAt) {
+      } else if (current?.status === 'active' && taskCompleted) {
         lifeGoals.completeRun(target.id, clock());
       }
       if (target && taskLedger?.getTask(target.id)?.status === 'running') {
@@ -1230,7 +1249,7 @@ export function createAutonomousLoop({
       // Keep verified work, but never send or defer a draft from an incomplete turn.
       return { ok: false, mode: 'agent_wake', at: lastWakeAt, steps: llmRes.steps,
         toolUsage: llmRes.toolUsage, toolsUsed: allRows.map(row => row.name), chosenGoal: target?.title || '',
-        artifacts, artifactsCreated: artifacts.length > 0, checkpointSaved, wantsToShare: Boolean(outbound),
+        artifacts, artifactsCreated: artifacts.length > 0, taskCompleted, checkpointSaved, wantsToShare: Boolean(outbound),
         reason: '模型未正常返回', entry: { pushSkipReason: '模型未正常返回' } };
     }
     if (taskCompleted && executedIntentId && current?.status !== 'completed')
