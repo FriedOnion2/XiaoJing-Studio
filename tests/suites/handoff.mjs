@@ -1289,4 +1289,49 @@ export async function registerHandoffTests(test) {
       }
     });
   });
+
+  await test('末批读同书不同位置或五本书时，重启后分别提示所有有效起点，已确认书签不动', async () => {
+    for (const mode of ['pair','identical','five','changed','damaged']) {
+      const dataDir = makeTempDir();
+      const paths = Array.from({ length: 5 }, (_, i) => mode === 'five' ? 'book-' + i + '.md' : 'a.md');
+      const reads = mode === 'identical' ? [6,6] : mode === 'five' ? [2,3,4,5,6] : [6,17];
+      testConfig(dataDir, { explore:{ enabled:false }, autonomous:{ enabled:false, pushToOwnerQQ:false, maxSteps: reads.length+1 } });
+      const open = () => createXiaoJingApp({ dataDir, fetchImpl: async () => { throw Error('offline'); } });
+      let app = open();
+      try {
+        for (const path of new Set(paths)) app.xiaojingDesk.writeFile(path, '不能进入提示的内容\n'.repeat(25));
+        const goals = createLifeGoals({ dataDir, taskLedger: app.taskLedger });
+        const g = goals.createGoal({ title: '比较片段', checkpoint: { nextAction: '核对' } });
+        const read = (n, i) => tool('desk_read', { path: paths[i], startLine:n, endLine:n, reread:true });
+        const replies = [read(1,0), reads.map(read).join('\n')];
+        app.llmEngine.chat = async () => ({ ok:true, text:replies.shift() || '[[PENDING]]' });
+        const result = await app.autonomousLoop.runWakeOnce({ withLlm:true, projectId:g.id });
+        assert.equal(result.toolUsage.undeliveredReads, reads.length);
+        await app.close();
+        app = open();
+        const cp = createLifeGoals({ dataDir }).listGoals()[0].checkpoint;
+        const expected = [...new Set(reads)];
+        assert.deepEqual(cp.lastBatch.pages.map(p => p.startLine), expected, mode);
+        assert.equal(cp.reading.length, 1);
+        assert.equal(cp.reading[0].next.startLine, 2);
+        if (mode === 'changed') app.xiaojingDesk.writeFile('a.md', '另起一稿');
+        if (mode === 'damaged') {
+          const [a] = cp.lastBatch.pages;
+          const shown = app.agentToolbox.readingBrief([], [{ ...a, startLine: 3 }, { ...a, stamp: undefined }]);
+          assert.equal(shown, '');
+        }
+        let latest;
+        app.llmEngine.chat = async ({ messages }) => { latest = messages.at(-1).content; return { ok:true,text:'[[REST]]' }; };
+        await app.autonomousLoop.runWakeOnce({ withLlm:true, projectId:g.id });
+        assert.doesNotMatch(latest, /不能进入提示的内容/);
+        if (mode === 'changed') {
+          assert.equal(latest.match(/已变更，旧书签作废/g)?.length, 1);
+          assert.doesNotMatch(latest, /17行1列|6行1列/);
+        } else {
+          assert.deepEqual([...latest.matchAll(/正文未送达，从(\d+)行1列/g)].map(m => Number(m[1])), expected);
+          assert.match(latest, /"startLine":2/);
+        }
+      } finally { await app.close(); }
+    }
+  });
 }

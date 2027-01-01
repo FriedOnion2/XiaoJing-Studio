@@ -476,6 +476,7 @@ export function createAgentToolbox({
     // A single batch can pause A and resume B. Keep A's last pages provisional
     // until the next successful model turn, just like the active bookmark.
     const pausedBatches = new Map();
+    const pendingMarks = new Map();
     ctx.produced = new Map();
     const interestUsage = { reads: 0, written: 0, duplicates: 0, rejected: 0, hints: 0 };
     const hinted = new Set();
@@ -568,7 +569,7 @@ export function createAgentToolbox({
       let lastBatch;
       if (privateWake && results.length > releasedAt) {
         const id = currentGoal?.status === 'active' && currentGoal.id;
-        lastBatch = summarizeBatch(results.slice(Math.max(projectStart, deliveredSteps)), ctx.reading.bookmarks(), pending.get(id)?.receipt);
+        lastBatch = summarizeBatch(results.slice(Math.max(projectStart, deliveredSteps)), pendingMarks, pending.get(id)?.receipt);
         pending.delete(id);
       }
       const toolUsage = { ...ctx.reading.counts, ...failures, unchangedViews, limit, used: results.length,
@@ -627,6 +628,7 @@ export function createAgentToolbox({
         deliveredSteps = results.length;
         for (const [id, batch] of pausedBatches) options.onPausedReading?.(id, batch.pages);
         pausedBatches.clear();
+        pendingMarks.clear();
         if (hint) {
           hinted.add(hint.basis);
           growthUsage.hints = hinted.size;
@@ -743,7 +745,10 @@ export function createAgentToolbox({
           const cleared = args.action === 'update' && args.checkpoint === null;
           if (changedGoal && (cleared || ['completed', 'abandoned'].includes(result.status))) {
             pausedBatches.delete(result.id);
-            if (cleared && result.id === activeId) resetReading();
+            if (cleared && result.id === activeId) {
+              resetReading();
+              pendingMarks.clear();
+            }
           }
           if (changedGoal && (result.id === activeId || (!activeId && selectsGoal && result.status === 'active'))) {
             if (currentGoal?.status !== 'active' && result.status === 'active') {
@@ -794,6 +799,10 @@ export function createAgentToolbox({
           recentPages.clear();
           ctx.reading.advance();
         } else if (row.page) {
+          if (privateWake) {
+            const mark = ctx.reading.bookmarks().at(-1);
+            if (mark?.path === row.page.path) pendingMarks.set(row, mark);
+          }
           recentPages.delete(row.page.path);
           recentPages.set(row.page.path, row.page);
           const repeats = ctx.reading.repeatStreak;
@@ -835,7 +844,7 @@ export function createAgentToolbox({
         if (privateWake && release && currentGoal.status === 'paused') {
           const prior = pausedBatches.get(currentGoal.id);
           const rows = results.slice(Math.max(projectStart, deliveredSteps));
-          const receipt = summarizeBatch(rows, ctx.reading.bookmarks(), prior?.receipt);
+          const receipt = summarizeBatch(rows, pendingMarks, prior?.receipt);
           pausedBatches.set(currentGoal.id, { receipt, pages: receipt.pages || [] });
         }
         await onToolResult?.(row, { currentGoal, release, deliveredReading, hasPendingBatch: release && pausedBatches.has(currentGoal.id) });

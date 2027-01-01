@@ -1,5 +1,5 @@
 import { redactSensitiveText } from './trace.mjs';
-import { mergeBookmarks } from './desk-reading.mjs';
+import { unseenStarts } from './desk-reading.mjs';
 
 export const defaultActivity = '继续上次自主活动';
 export const defaultDescription = '根据上次工具结果继续，避免重复执行。';
@@ -13,18 +13,18 @@ const label = (s, n) => s.length <= n ? s : '…' + s.slice(1 - n).toWellFormed(
 
 // Keep only observable outcomes. A successful tool call is neither delivery of
 // the result to the model nor verification of the work itself.
-export function summarizeBatch(rows, bookmarks, previous) {
+export function summarizeBatch(rows, marks, previous) {
   const batch = { written: 0, read: 0, other: 0, failed: 0 };
   for (const key of Object.keys(batch)) batch[key] = previous?.[key] || 0;
-  const paths = new Set();
+  const starts = [];
   for (const row of rows) {
     if (!row.ok) batch.failed++;
-    else if (row.page) { batch.read++; paths.add(row.page.path); }
+    else if (row.page) { batch.read++; if (marks?.has(row)) starts.push(marks.get(row)); }
     else if (row.name === 'desk_write' || row.name === 'desk_edit') batch.written++;
     else batch.other++;
   }
   if (!Object.values(batch).some(Boolean)) return;
-  const pages = mergeBookmarks(previous?.pages, bookmarks?.filter(b => paths.has(b.path)));
+  const pages = unseenStarts(previous?.pages, starts);
   return { ...batch, ...(pages.length && { pages }) };
 }
 

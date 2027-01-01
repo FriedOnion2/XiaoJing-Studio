@@ -164,9 +164,22 @@ export function mergeBookmarks(...groups) {
   return [...pages.values()].slice(-4);
 }
 
+// One batch may jump to several places in one file. Unseen starts are
+// separate from the latest confirmed bookmark kept for automatic continuation.
+export function unseenStarts(...groups) {
+  const pages = new Map();
+  for (const group of groups.filter(Array.isArray)) {
+    for (const item of group.slice(-5)) {
+      const [b] = mergeBookmarks([item]);
+      if (b?.stamp) pages.set(JSON.stringify([b.path, b.version, b.startLine, b.startColumn]), b);
+    }
+  }
+  return [...pages.values()].slice(-5);
+}
+
 export function readingBrief(desk, items, unseen) {
   const confirmed = mergeBookmarks(items);
-  const pending = mergeBookmarks(unseen).filter(b => b.stamp);
+  const pending = unseenStarts(unseen);
   const versions = new Map();
   const lines = [...confirmed, ...pending].map(({ path, version, next, startLine, startColumn }, index) => {
     const file = JSON.stringify(path);
