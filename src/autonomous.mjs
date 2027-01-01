@@ -346,7 +346,8 @@ export function createAutonomousLoop({
     const energySpent = Math.max(0, wake.energyBefore - energyAfter) || 0;
     decisions.recordOutcome({ activity, outcome, energySpent, decisionAt: wake.decisionAt,
       targetTaskId: wake.targetTaskId, selfSatisfaction: wake.selfSatisfaction,
-      projectPending: Boolean(wake.targetTaskId && !result.taskCompleted && result.mode === 'agent_wake'),
+      projectPending: Boolean(wake.targetTaskId && !result.taskCompleted && result.mode === 'agent_wake' &&
+        lifeGoals.listGoals().some(g => g.id === wake.targetTaskId && ['active', 'paused'].includes(g.status))),
       note: result.reason || result.note || result.mode, nowMs: +clock() });
   }
 

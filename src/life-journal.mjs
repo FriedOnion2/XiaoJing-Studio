@@ -15,6 +15,7 @@ const shareLabels = {
   no_channel: '通道未开放', filtered: '内容已过滤', blocked: '分享受限',
   attachment_changed: '所选附件已变化或无法核验',
   model_error: '模型未正常返回，未发送',
+  project_changed: '项目已在别处更新，未发送',
 };
 
 function shareOutcome(result) {
@@ -23,6 +24,7 @@ function shareOutcome(result) {
   if (result.shareAllowed) return 'delivery_failed';
   const reason = result.entry?.pushSkipReason || '';
   if (result.toolUsage?.stopReason === 'model_error') return 'model_error';
+  if (result.toolUsage?.stopReason === 'project_changed') return 'project_changed';
   if (/所选附件/.test(reason)) return 'attachment_changed';
   if (/静默/.test(reason)) return 'quiet';
   if (/想静静/.test(reason)) return 'privacy';

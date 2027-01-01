@@ -595,6 +595,10 @@ export function createAgentToolbox({
       });
     }
     let reply, deliveredReading = [], deliveredSteps = 0;
+    function stopForProjectChange() {
+      stopReason = 'project_changed';
+      return { ...reply, ...progress(false), text: '' };
+    }
     function resetReading() {
       const counts = ctx.reading.counts;
       ctx.reading = createDeskReading(desk);
@@ -634,10 +638,7 @@ export function createAgentToolbox({
           growthUsage.hints = hinted.size;
         }
       }
-      if (privateWake && options.planChanged?.()) {
-        stopReason = 'project_changed';
-        return { ...reply, ...progress(false), text: '' };
-      }
+      if (privateWake && options.planChanged?.()) return stopForProjectChange();
       const requestedCalls = parseCalls(reply.text || '', limit - results.length);
       // Leave room for next-page coordinates and hints in the CLI's latest-message window.
       const calls = requestedCalls.some(c => c.name === 'desk_read') ? requestedCalls.slice(0, 5) : requestedCalls;
@@ -857,6 +858,9 @@ export function createAgentToolbox({
           ctx.creativeProjectId = undefined;
           ctx.projectContext = '';
         }
+        // An async tool may have outlived the plan it started under. Count
+        // its result, but do not run another action or request on stale work.
+        if (privateWake && options.planChanged?.()) return stopForProjectChange();
         if (stalled) break;
       }
       const processed = results.length - batchStart;

@@ -1334,4 +1334,58 @@ export async function registerHandoffTests(test) {
       } finally { await app.close(); }
     }
   });
+
+  await test('等待批内异步工具期间项目更新，保留已执行计数，停止后续写入、结项和模型请求', async () => {
+    for (const mode of ['clear', 'pause', 'replace', 'complete', 'last', 'note']) await isolated(async ({ goals, wake, desk, requests }) => {
+      const a = goals.createGoal({ title: '纸船', checkpoint: { nextAction: '核对折法' } });
+      let latest;
+      const list = desk.listFiles;
+      desk.listFiles = async path => {
+        if (path !== 'wait') return list(path);
+        await Promise.resolve();
+        latest = goals.updateGoal(a.id, mode === 'note' ? { progressNote: '纸张颜色' }
+          : mode === 'pause' ? { status: 'paused' } : mode === 'complete' ? { status: 'completed' }
+          : { checkpoint: mode === 'replace' ? { nextAction: '换一张纸' } : null });
+        return [];
+      };
+      const batch = [tool('desk_list', { path:'wait' })];
+      if (mode !== 'last') batch.push(tool('desk_write', { path:'fold.md', content:'原折法' }),
+        tool('goal_manage', { action:'complete', id:a.id }));
+      const r = await wake([batch.join('\n'), '核对过了。'], a.id);
+      assert.ok(latest);
+      if (mode === 'note') {
+        assert.equal(r.taskCompleted, true);
+        assert.equal(r.steps, 3);
+        assert.equal(requests.length, 2);
+        assert.equal(goals.listGoals()[0].progressNotes.at(-1), '纸张颜色');
+      } else {
+        assert.equal(r.steps, 1, mode);
+        assert.equal(r.toolUsage.stopReason, 'project_changed', mode);
+        assert.equal(r.toolUsage.undeliveredResults, 1, mode);
+        assert.equal(r.taskCompleted, false);
+        assert.equal(requests.length, 1);
+        assert.deepEqual(goals.listGoals()[0], latest);
+        assert.throws(() => desk.readFile('fold.md'));
+      }
+    });
+  });
+
+  await test('外部结项或取消后不再标记待续，旧计划的分享准确显示拦下的原因', async () => {
+    for (const status of ['completed','abandoned','paused','active']) await isolated(async ({ goals, wake, app, dataDir }) => {
+      const a = goals.createGoal({ title: '纸船', checkpoint: { nextAction: '核对' } });
+      const r = await wake([tool('send_owner_message', { text:'旧想法' }), () => {
+        goals.updateGoal(a.id, { status, title: '另有安排' });
+        return '[[PENDING]]';
+      }], a.id);
+      assert.equal(r.toolUsage.stopReason, 'project_changed');
+      assert.equal(r.taskCompleted, false);
+      assert.equal(r.shareSucceeded, false);
+      assert.equal(app.outboxDrafts.listDrafts().length, 0);
+      const decision = app.autonomousLoop.decisions.list().at(-1);
+      assert.equal(!!decision.projectPending, ['active','paused'].includes(status), status);
+      const row = readLifeJournal(dataDir, 1)[0];
+      assert.equal(row.shareCode, 'project_changed');
+      assert.match(row.shareReason, /项目已在别处更新，未发送/);
+    });
+  });
 }
