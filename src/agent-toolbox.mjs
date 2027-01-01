@@ -441,7 +441,16 @@ export function createAgentToolbox({
     return '';
   }
 
-  async function runToolLoop({ messages = [], systemPrompt = '', llmChat, maxSteps, mode, onToolResult, onProgressText, ...options }) {
+  async function runToolLoop(input) {
+    const ownerCompletions = new Set();
+    try { return await executeToolLoop(input, ownerCompletions); }
+    finally {
+      if (ownerCompletions.size)
+        (input.lifeGoals || lifeGoals).settleCompletions?.(ownerCompletions, personaAutonomy, traceHub);
+    }
+  }
+
+  async function executeToolLoop({ messages = [], systemPrompt = '', llmChat, maxSteps, mode, onToolResult, onProgressText, ...options }, ownerCompletions) {
     const ctx = { ...options, reviewRounds: new Map(), skillIds: new Set(), ...available(options), signal: options.signal ?? options.turnSignal };
     ctx.recallUsage ??= createRecallUsage();
     async function generate(request) {
@@ -623,6 +632,10 @@ export function createAgentToolbox({
           growthUsage.hints = hinted.size;
         }
       }
+      if (privateWake && options.planChanged?.()) {
+        stopReason = 'project_changed';
+        return { ...reply, ...progress(false), text: '' };
+      }
       const requestedCalls = parseCalls(reply.text || '', limit - results.length);
       // Leave room for next-page coordinates and hints in the CLI's latest-message window.
       const calls = requestedCalls.some(c => c.name === 'desk_read') ? requestedCalls.slice(0, 5) : requestedCalls;
@@ -723,6 +736,9 @@ export function createAgentToolbox({
           // goal is enough to select it. A side note cannot steal an active goal.
           const selectsGoal = row.savedCheckpoint || (!args.schedule &&
             (args.action === 'create' || (args.action === 'update' && args.status === 'active')));
+          if (!ctx.autonomous && ctx.privateAccess && row.ok && name === 'goal_manage' && result?.intentId
+              && result.status === 'completed' && (args.action === 'complete' || (args.action === 'update' && args.status === 'completed')))
+            ownerCompletions.add(result.id);
           const changedGoal = row.ok && ctx.autonomous && name === 'goal_manage' && !readOnlyActions.has(args.action) && result?.id;
           const cleared = args.action === 'update' && args.checkpoint === null;
           if (changedGoal && (cleared || ['completed', 'abandoned'].includes(result.status))) {

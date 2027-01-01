@@ -197,12 +197,11 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     const normType = ['time', 'topic', 'any'].includes(triggerType) ? triggerType : 'topic';
     const cleanTrigger = String(triggerValue || '').trim().slice(0, 60);
     const st = load();
-    const dup = st.prospectiveIntents.find((x) => {
-      if (x.status !== 'pending') return false;
-      if (x.action === cleanAction) return true;
-      if (normType === 'topic' && x.triggerType === 'topic' && cleanTrigger && x.triggerValue.toLowerCase() === cleanTrigger.toLowerCase()) return true;
-      return false;
-    });
+    const reserved = projectIntents(st);
+    const pending = st.prospectiveIntents.filter(x => x.status === 'pending');
+    const dup = pending.find(x => x.action === cleanAction) || pending.find(x =>
+      !reserved.has(x.id) && normType === 'topic' && x.triggerType === 'topic'
+        && cleanTrigger && x.triggerValue.toLowerCase() === cleanTrigger.toLowerCase());
     if (dup) {
       if (cleanAction.length >= dup.action.length) dup.action = cleanAction;
       dup.updatedAt = new Date().toISOString();

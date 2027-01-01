@@ -223,6 +223,18 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
       : { schedule: { nextRunAt: nextSlot(goal.schedule, +now) } };
     return updateGoal(id, { ...patch, checkpoint: null, progressNote: iso(now) + ' 完成本次任务' });
   }
+  // Explicit completion can happen in a private conversation or a wake.
+  // A later disconnect does not undo it, but reopening the project does.
+  function settleCompletions(closed, personaAutonomy, traceHub) {
+    if (!closed?.size) return;
+    try {
+      const ids = listGoals().filter(g => closed.has(g.id) && g.status === 'completed' && g.intentId)
+        .map(g => g.intentId);
+      if (ids.length) personaAutonomy?.markIntentFired?.(ids, time(), { projectCompleted: true });
+    } catch {
+      traceHub?.record?.({ channel: 'system', stage: 'info', level: 'warn', summary: '已结项待办的状态未能同步' });
+    }
+  }
   function pickDueGoals(now = time()) {
     return listGoals().filter(g => g.status === 'active' && Date.parse(g.schedule.nextRunAt) <= +new Date(now))
       .sort((a, b) => b.priority - a.priority || a.schedule.nextRunAt.localeCompare(b.schedule.nextRunAt));
@@ -233,5 +245,5 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
   function displayGoal(goal) {
     return projectView(goal, taskLedger);
   }
-  return { displayGoal, restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, upsertCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun };
+  return { displayGoal, restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, upsertCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun, settleCompletions };
 }

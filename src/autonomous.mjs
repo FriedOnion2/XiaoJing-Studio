@@ -366,17 +366,7 @@ export function createAutonomousLoop({
       lastResult = outcome;
       return outcome;
     }).finally(() => {
-      // Settle only the final state. A goal may be reopened in this very
-      // wake, and a later model failure does not undo a persisted completion.
-      if (wake.closed.size) {
-        try {
-          const ids = lifeGoals.listGoals().filter(g => wake.closed.has(g.id) && g.status === 'completed' && g.intentId)
-            .map(g => g.intentId);
-          if (ids.length) personaAutonomy?.markIntentFired?.(ids, +clock(), { projectCompleted: true });
-        } catch {
-          traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '已结项待办的状态未能同步' });
-        }
-      }
+      lifeGoals.settleCompletions(wake.closed, personaAutonomy, traceHub);
       try { recordWakeOutcome(wake, outcome); }
       catch (error) {
         traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '生活决策结果写入失败 ' + error.message });
@@ -1021,7 +1011,14 @@ export function createAutonomousLoop({
     }
     const written = new Set();
     const pausedSaves = new Set(), closed = wake.closed, pausedBefore = new Map();
-    let focus = chosen, countedSteps = false, detached = false;
+    let focus = chosen, expectedGoal = chosen, countedSteps = false, detached = false;
+    function planChanged(current) {
+      if (detached || !expectedGoal) return false;
+      const goal = current || lifeGoals.listGoals().find(g => g.id === expectedGoal.id);
+      return !goal || goal.status !== expectedGoal.status || goal.title !== expectedGoal.title ||
+        goal.description !== expectedGoal.description || !isDeepStrictEqual(goal.schedule, expectedGoal.schedule) ||
+        !isDeepStrictEqual(goal.checkpoint, expectedGoal.checkpoint);
+    }
     const segment = [];
     let llmRes;
     if (planning) {
@@ -1073,7 +1070,8 @@ export function createAutonomousLoop({
         if (!before || !['active', 'paused'].includes(goal?.status)
             || !isDeepStrictEqual(goal.checkpoint, before.checkpoint)) return;
         if (!reading?.length && !lastBatch && !goal.checkpoint?.lastBatch) return;
-        lifeGoals.saveCheckpoint(id, { reading }, { lastBatch });
+        const updated = lifeGoals.saveCheckpoint(id, { reading }, { lastBatch });
+        if (!detached && id === focus?.id) expectedGoal = updated;
         pausedSaves.add(id);
       }
       let hasResults = false;
@@ -1093,6 +1091,7 @@ export function createAutonomousLoop({
             return { ok: false };
           }
         },
+        planChanged: () => planChanged(),
         onPausedReading: finishPause,
         onToolResult(row, { currentGoal, release, deliveredReading, hasPendingBatch } = {}) {
           signal.throwIfAborted();
@@ -1101,6 +1100,7 @@ export function createAutonomousLoop({
           // pauses, changes project, or loses its model connection.
           if (row.ok && row.name === 'goal_manage' && row.result?.id && ['create', 'update', 'checkpoint', 'complete', 'abandon'].includes(row.action)) {
             const { id, status } = row.result;
+            if (!detached && id === focus?.id) expectedGoal = row.result;
             // A same-batch edit to the plan is known here. Only advance the
             // comparison snapshot if it left the reading positions intact.
             const before = pausedBefore.get(id);
@@ -1117,6 +1117,7 @@ export function createAutonomousLoop({
           if (currentGoal?.status === 'active' && (detached || currentGoal.id !== focus?.id)) {
             detached = false;
             focus = currentGoal;
+            expectedGoal = focus;
             project = taskLedger?.getTask(focus.id);
             if (project) {
               startProject();
@@ -1213,7 +1214,10 @@ export function createAutonomousLoop({
     const rescheduled = current?.status === 'active' && (current.schedule.nextRunAt !== target.schedule.nextRunAt
       || Date.parse(current.schedule.nextRunAt) > +clock());
     if (current) target = current;
-    let checkpointSaved = saved && Boolean(current?.checkpoint);
+    // The owner may clear or replace a plan during an outstanding model
+    // request. Do not overwrite or close the newer version with that reply.
+    const changedElsewhere = planning && (llmRes.toolUsage?.stopReason === 'project_changed' || planChanged(current));
+    let checkpointSaved = !changedElsewhere && saved && Boolean(current?.checkpoint);
     const pending = /\[\[(?:PENDING|REST)\]\]|未完成|还没做完|下次继续|先休息/.test(llmRes.text || '');
     const followup = !target && !llmRes.projectStart ? prospective : null;
     const intent = followup?.action || '';
@@ -1228,7 +1232,7 @@ export function createAutonomousLoop({
     const intendedStep = current?.checkpoint?.nextAction;
     // Looking things up, changing notes and sending a message are not new work on a file.
     // An explicit completion remains possible after verifying a prior draft.
-    const needsConfirmation = current?.status === 'active' && (rescheduled ||
+    const needsConfirmation = current?.status === 'active' && (changedElsewhere || rescheduled ||
       (!artifacts.length && current.title === defaultActivity && intendedStep === defaultNext) ||
       !acceptsGoalWork(current, artifacts, taskLedger, { currentOnly: true, intent }));
     // A successful, verified close is durable even if the tool happened to be
@@ -1266,7 +1270,7 @@ export function createAutonomousLoop({
             intentId: executedIntentId, description: defaultDescription, checkpoint };
           target = lifeGoals.upsertCheckpoint(input, round);
           checkpointSaved = true;
-        } else if (current?.status === 'active') {
+        } else if (current?.status === 'active' && !changedElsewhere) {
           lifeGoals.saveCheckpoint(target.id, checkpoint, round);
           checkpointSaved = true;
         }
@@ -1280,12 +1284,13 @@ export function createAutonomousLoop({
       syncPlan();
     }
     if (target) wake.targetTaskId = target.id;
-    if (planning && llmRes.ok === false) {
+    if (planning && (llmRes.ok === false || changedElsewhere)) {
       // Keep verified work, but never send or defer a draft from an incomplete turn.
-      return { ok: false, mode: 'agent_wake', at: lastWakeAt, steps: llmRes.steps,
+      const reason = llmRes.ok === false ? '模型未正常返回' : '项目已在别处更新';
+      return { ok: llmRes.ok !== false, mode: 'agent_wake', at: lastWakeAt, steps: llmRes.steps,
         toolUsage: llmRes.toolUsage, toolsUsed: allRows.map(row => row.name), chosenGoal: target?.title || '',
         artifacts, artifactsCreated: artifacts.length > 0, taskCompleted, checkpointSaved, wantsToShare: Boolean(outbound),
-        reason: '模型未正常返回', entry: { pushSkipReason: '模型未正常返回' } };
+        reason, entry: { pushSkipReason: reason } };
     }
     if (taskCompleted && executedIntentId && current?.status !== 'completed')
       personaAutonomy?.markIntentFired?.([executedIntentId], +clock(), { projectCompleted: current?.intentId === executedIntentId });

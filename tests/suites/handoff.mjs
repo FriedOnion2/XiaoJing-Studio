@@ -1207,4 +1207,86 @@ export async function registerHandoffTests(test) {
       else assert.deepEqual(list[1].checkpoint.artifacts, ['draft.md']);
     });
   });
+
+  await test('项目待办与同一话题下的新问题区分，原动作重复可识别，两项分别核销', async () => {
+    for (const second of ['问问纸船', '问老爹小时候喜欢在哪里放纸船']) await isolated(async ({ dataDir, goals, wake }) => {
+      const pa = createPersonaAutonomy({ dataDir });
+      const add = action => pa.addProspectiveIntent({ action, triggerType: 'topic', triggerValue: '纸船' });
+      const i = add('整理纸船绘画底稿');
+      const a = goals.createGoal({ title: '甲稿', intentId: i.id, checkpoint: { nextAction: '确认' } });
+      const other = add(second);
+      assert.notEqual(other.id, i.id);
+      assert.equal(add(i.action).id, i.id);
+      const get = id => pa.load().prospectiveIntents.find(x => x.id === id);
+      assert.equal(get(i.id).action, '整理纸船绘画底稿');
+      assert.equal(get(other.id).action, second);
+      assert.deepEqual(pa.matchTriggeredIntents({ queryText: '纸船' }).map(i => i.id), [other.id]);
+      await wake([tool('goal_manage', { id: a.id, action: 'complete' }), '整理好了。'], a.id);
+      assert.equal(get(i.id).status, 'done');
+      assert.equal(get(other.id).status, 'pending');
+    });
+  });
+
+  await test('主人私聊通过工具明确结项才核销，暂停、同轮重开和无权调用保留原待办', async () => {
+    for (const mode of ['complete','update','later','reopen','pause','group','guest','disconnect','throw']) await isolated(async ({ app, goals, dataDir }) => {
+      const pa = createPersonaAutonomy({ dataDir });
+      const i = pa.addProspectiveIntent({ action: '看看纸船', triggerType: 'any' });
+      const g = goals.createGoal({ title: '船', intentId: i.id, checkpoint: { nextAction: '看看' } });
+      const call = fields => tool('goal_manage', { id: g.id, action: 'update', ...fields });
+      const input = [mode === 'later' ? call({schedule:{nextRunAt:new Date(Date.now()+86400000).toISOString()}})
+        : mode === 'pause' ? call({status:'paused'}) : mode === 'update' ? call({status:'completed'}) : call({action:'complete'})];
+      if (mode === 'reopen') input.push(call({status:'active'}));
+      const run = () => app.agentToolbox.runToolLoop({ scope: mode === 'group' ? 'group' : 'qq_private',
+        isOwner: mode !== 'guest', isGroup: mode === 'group', maxSteps: 5, llmChat: () => {
+          if (input.length) return input.shift();
+          if (mode === 'throw') throw Error('已离线');
+          return mode === 'disconnect' ? {ok:false} : '好了';
+        } });
+      if (mode === 'throw') await assert.rejects(run(), /已离线/);
+      else await run();
+      const closed = ['complete','update','disconnect','throw'].includes(mode);
+      assert.equal(goals.listGoals()[0].status === 'completed', closed, mode);
+      assert.equal(pa.load().prospectiveIntents[0].status, closed ? 'done' : 'pending', mode);
+    });
+  });
+
+  await test('自主项目等模型期间另一条渠道清空或替换断点，旧回复不能恢复或结项', async () => {
+    for (const mode of ['clear', 'failure', 'replaced', 'finish', 'metadata', 'oldClose', 'oldCheckpoint', 'oldWrite', 'delay']) await isolated(async ({ app, goals, desk, dataDir }) => {
+      const a = goals.createGoal({ title: '甲稿', checkpoint: { nextAction: '核对' } });
+      desk.writeFile('a.md', '风\n'.repeat(12));
+      const read = n => tool('desk_read', { path: 'a.md', startLine:n, endLine:n });
+      let n = 0, latest;
+      app.llmEngine.chat = async () => {
+        if (n++ < 2) return {ok:true,text:read(n+5)};
+        const change = mode === 'metadata' ? { progressNote: '无关补记' }
+          : mode === 'delay' ? { schedule: { nextRunAt: new Date(Date.now() + 86400000).toISOString() } }
+          : { checkpoint: mode === 'replaced' ? { nextAction: '先等一等' } : null };
+        const replies = [tool('goal_manage', { id: a.id, action: 'update', ...change }), '好了'];
+        const changed = await app.agentToolbox.runToolLoop({ scope: 'owner', isOwner: true, maxSteps: 3, llmChat: () => replies.shift() });
+        assert.equal(changed.results[0].ok, true);
+        latest = goals.listGoals()[0];
+        if (n > 3) return {ok:true, text:'[[PENDING]]'};
+        if (mode === 'oldWrite') return {ok:true, text:tool('desk_write', {path:'stale.txt', content:'过期'})};
+        if (mode === 'oldClose' || mode === 'delay') return {ok:true, text:tool('goal_manage', {id:a.id, action:'complete'})};
+        if (mode === 'oldCheckpoint') return {ok:true, text:tool('goal_manage', {id:a.id, action:'checkpoint', nextAction:'过期'})};
+        return mode === 'failure' ? {ok:false} : {ok:true,text:mode === 'finish' ? '看完了。' : '[[PENDING]]'};
+      };
+      const r = await app.autonomousLoop.runWakeOnce({ withLlm: true, projectId: a.id });
+      assert.ok(latest);
+      assert.equal(n, 3, mode);
+      assert.equal(r.toolUsage.stopReason, mode === 'metadata' ? 'returned' : mode === 'failure' ? 'model_error' : 'project_changed');
+      if (mode === 'oldWrite') assert.match(readLifeJournal(dataDir, 1)[0].status, /项目已在别处更新/);
+      assert.throws(() => desk.readFile('stale.txt'));
+      const saved = goals.listGoals()[0];
+      assert.equal(saved.status, 'active', mode);
+      assert.equal(r.taskCompleted, false, mode);
+      if (mode === 'metadata') {
+        assert.equal(saved.progressNotes.at(-1),'无关补记');
+        assert.equal(saved.checkpoint.reading[0].startLine, 7);
+      } else {
+        assert.deepEqual(saved, latest, mode);
+        assert.equal(r.checkpointSaved, false);
+      }
+    });
+  });
 }
