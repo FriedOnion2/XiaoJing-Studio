@@ -984,4 +984,93 @@ export async function registerHandoffTests(test) {
       }
     }, mode === 'pause' ? 2 : mode === 'seen' ? 5 : 4);
   });
+
+  await test('延期或暂停后下一轮不能借前瞻提醒提前核销和覆盖书签，独立待办仍可触发', async () => {
+    for (const mode of ['later', 'paused', 'other', 'any', 'unbound']) await isolated(async ({ goals, app, dataDir, wake, desk }) => {
+      const persona = createPersonaAutonomy({ dataDir });
+      const add = action => persona.addProspectiveIntent({ action, triggerType: mode === 'any' ? 'any' : 'time',
+        dueAt: new Date(Date.now() - 60000).toISOString() });
+      const task = add('校对纸船ZK');
+      const other = mode === 'other' && add('整理小舟RZ');
+      const a = goals.createGoal({ title: '甲稿', intentId: mode === 'unbound' ? '' : task.id, checkpoint: { nextAction: '核对' } });
+      desk.writeFile('a.md', '纸船\n'.repeat(15));
+      const real = app.autonomousLoop.decisions.decide;
+      const read = n => tool('desk_read', { path: 'a.md', startLine: n, endLine: n });
+      const change = mode === 'paused' ? { status: 'paused' } : { schedule: { nextRunAt: new Date(Date.now() + 86400000).toISOString() } };
+      await wake([read(8), tool('goal_manage', { action: 'update', id: a.id, ...change }), '明天再看。'], a.id);
+      const saved = goals.listGoals()[0];
+      assert.equal(saved.checkpoint.reading[0].startLine, 8);
+      assert.deepEqual(goals.pickDueGoals(), []);
+      app.autonomousLoop.decisions.decide = real;
+      const requests = [];
+      app.llmEngine.chat = async ({ system, messages }) => {
+        requests.push([system, ...messages.map(m => m.content)].join('\n'));
+        return { ok: true, text: mode === 'later' ? (requests.length === 1 ? read(12) : '[[PENDING]]') : '今天先去看云。' };
+      };
+      await app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
+      assert.ok(requests.length);
+      assert.equal(requests[0].includes(task.action), mode === 'unbound', mode);
+      const state = id => persona.load().prospectiveIntents.find(t => t.id === id).status;
+      assert.equal(state(task.id), mode === 'unbound' ? 'done' : 'pending', mode);
+      if (other) {
+        assert.ok(requests[0].includes('待办：' + other.action));
+        assert.equal(state(other.id), 'done');
+      }
+      assert.deepEqual(goals.listGoals().find(g => g.id === a.id), saved, mode);
+    });
+  });
+
+  await test('项目绑定的提醒由项目处理，聊天、到期、主动话题和旧的聊天回执不能再核销', async () =>
+    isolated(async ({ dataDir, goals, wake }) => {
+      const persona = createPersonaAutonomy({ dataDir });
+      const task = persona.addProspectiveIntent({ action: '校对纸船ZK', triggerType: 'topic', triggerValue: '纸船' });
+      const matched = () => persona.matchTriggeredIntents({ queryText: '纸船' }).map(t => t.id);
+      const queued = matched();
+      assert.deepEqual(queued, [task.id]);
+      const a = goals.createGoal({ title: '甲稿', intentId: task.id, checkpoint: { nextAction: '核对' } });
+      const next = persona.addProspectiveIntent({ action: '看看晴空RZ', triggerType: 'topic', triggerValue: '晴空' });
+      assert.deepEqual(matched(), []);
+      assert.doesNotMatch(persona.buildPromptBlock({ queryText: '纸船' }), /校对纸船ZK/);
+      const focus = persona.decideAutonomousFocus({ nowMs: Date.now() + 4 * 3600000 });
+      assert.equal(focus.dueIntents[0]?.id, next.id);
+      assert.equal(persona.markIntentFired(queued), 0);
+      assert.equal(goals.pickDueGoals()[0]?.id, a.id);
+      await wake([tool('goal_manage', { action: 'complete', id: a.id })], a.id);
+      assert.equal(persona.load().prospectiveIntents.find(t => t.id === task.id).status, 'done');
+    }, 1));
+
+  await test('同轮重新打开刚结项的目标，按本轮最终状态保留原待办，下次真正结束才核销', async () => {
+    for (const together of [true, false]) await isolated(async ({ dataDir, goals, wake }) => {
+      const persona = createPersonaAutonomy({ dataDir });
+      const task = persona.addProspectiveIntent({ action: '留意晚霞', triggerType: 'any' });
+      const a = goals.createGoal({ title: '晚霞', intentId: task.id, checkpoint: { nextAction: '核对' } });
+      const actions = [tool('goal_manage', { action: 'complete', id: a.id }),
+        tool('goal_manage', { action: 'update', id: a.id, status: 'active' })];
+      const result = await wake([...(together ? [actions.join('\n')] : actions), '[[PENDING]]'], a.id);
+      assert.equal(goals.listGoals()[0].status, 'active');
+      assert.equal(result.toolUsage.explicitCompletions, 0);
+      assert.equal(persona.load().prospectiveIntents[0].status, 'pending');
+      await wake([tool('goal_manage', { action: 'complete', id: a.id }), '再看过了。'], a.id);
+      assert.equal(persona.load().prospectiveIntents[0].status, 'done');
+    });
+  });
+
+  await test('已到期的项目按自己的日程完成，重复任务保留下一次，聊天不代办', async () => {
+    for (const kind of ['one_shot', 'recurring']) await isolated(async ({ goals, wake, dataDir }) => {
+      const persona = createPersonaAutonomy({ dataDir });
+      const i = persona.addProspectiveIntent({ action: '查看晴雨', triggerType: 'any' });
+      const before = Date.now();
+      const a = goals.createGoal({ title: '窗外晴雨', kind, intentId: i.id, checkpoint: { nextAction: '看看天气' },
+        schedule: { intervalMinutes: 90, nextRunAt: new Date(before - 120000).toISOString() } });
+      assert.deepEqual(persona.matchTriggeredIntents({ markFired: true }), []);
+      assert.equal(persona.load().prospectiveIntents[0].status, 'pending');
+      const result = await wake([tool('desk_list', {}), '看完了。'], a.id);
+      assert.ok(result.taskCompleted);
+      const goal = goals.listGoals()[0];
+      assert.equal(goal.status, kind === 'one_shot' ? 'completed' : 'active');
+      if (kind === 'recurring') assert.ok(Date.parse(goal.schedule.nextRunAt) > before);
+      assert.deepEqual(goals.pickDueGoals(), []);
+      assert.equal(persona.load().prospectiveIntents[0].status, 'done');
+    });
+  });
 }

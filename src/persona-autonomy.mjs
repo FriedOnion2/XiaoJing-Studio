@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
 import { selectionFor } from './memory-selection.mjs';
+import { createLifeGoals } from './life-goals.mjs';
 import {
   PAD_BASELINE,
   DRIVES_BASELINE,
@@ -133,6 +134,18 @@ export function parseNextWakeDirective(text) {
 
 export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub = null } = {}) {
   const stateFile = path.join(dataDir, 'persona-state.json');
+  const { listGoals } = createLifeGoals({ dataDir });
+  // A project has its own schedule, pause and completion. Never let a second
+  // channel trigger or discharge its reminder, even during a delayed reply.
+  function projectIntents(state) {
+    const pending = state.prospectiveIntents.filter(it => it.status === 'pending');
+    if (!pending.length) return new Set();
+    try { return new Set(listGoals().map(g => g.intentId).filter(Boolean)); }
+    catch {
+      // Skip reminders if we cannot tell which ones belong to a project.
+      return new Set(pending.map(it => it.id));
+    }
+  }
 
   function load() {
     try {
@@ -245,9 +258,10 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     const st = load();
     const q = String(queryText || '').toLowerCase();
     const matched = [];
+    const reserved = projectIntents(st);
     let stateDirty = false;
     for (const it of st.prospectiveIntents) {
-      if (it.status !== 'pending') continue;
+      if (it.status !== 'pending' || reserved.has(it.id)) continue;
       let hit = false;
       if (it.triggerType === 'time' && it.dueAt) {
         const dueMs = Date.parse(it.dueAt);
@@ -534,13 +548,14 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     return save(st);
   }
 
-  function markIntentFired(ids = [], nowMs = Date.now()) {
+  function markIntentFired(ids = [], nowMs = Date.now(), { projectCompleted = false } = {}) {
     const idSet = new Set((Array.isArray(ids) ? ids : [ids]).map((x) => String(x || '').trim()).filter(Boolean));
     if (!idSet.size) return 0;
     const st = load();
+    const reserved = projectCompleted ? new Set() : projectIntents(st);
     let changed = 0;
     for (const it of st.prospectiveIntents) {
-      if (it.status === 'pending' && idSet.has(it.id)) {
+      if (it.status === 'pending' && idSet.has(it.id) && !reserved.has(it.id)) {
         it.status = 'done';
         it.firedAt = new Date(nowMs).toISOString();
         changed += 1;
@@ -559,8 +574,9 @@ export function createPersonaAutonomy({ dataDir, memoryEngine = null, traceHub =
     const idleHours = Number.isFinite(lastChatMs) && lastChatMs > 0 ? (nowMs - lastChatMs) / 3_600_000 : 99;
     const canProactivelyBringUp = idleHours >= minIdleHours || (st.drives?.social ?? 0) >= 0.6;
     if (!canProactivelyBringUp) return null;
+    const reserved = projectIntents(st);
     const candidates = (st.prospectiveIntents || [])
-      .filter((it) => it.status === 'pending' && it.triggerType === 'topic')
+      .filter((it) => it.status === 'pending' && it.triggerType === 'topic' && !reserved.has(it.id))
       .filter((it) => {
         const createdMs = Date.parse(it.createdAt || '');
         if (Number.isFinite(createdMs) && (nowMs - createdMs) < minAgeHours * 3_600_000) return false;

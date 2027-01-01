@@ -356,7 +356,7 @@ export function createAutonomousLoop({
     const defaults = { taskCompleted: false, artifactsCreated: false, wantsToShare: false, shareAllowed: false, shareSucceeded: false };
     let outcome = { ...defaults, mode: 'error' };
     wakeAbortController = new AbortController();
-    const wake = { epoch: wakeEpoch, signal: wakeAbortController.signal };
+    const wake = { epoch: wakeEpoch, signal: wakeAbortController.signal, closed: new Set() };
     inFlight = executeWakeOnce(opts, wake).catch(error => {
       if (!wake.signal.aborted) throw error;
       return { skipped: true, reason: 'stopped' };
@@ -366,6 +366,17 @@ export function createAutonomousLoop({
       lastResult = outcome;
       return outcome;
     }).finally(() => {
+      // Settle only the final state. A goal may be reopened in this very
+      // wake, and a later model failure does not undo a persisted completion.
+      if (wake.closed.size) {
+        try {
+          const ids = lifeGoals.listGoals().filter(g => wake.closed.has(g.id) && g.status === 'completed' && g.intentId)
+            .map(g => g.intentId);
+          if (ids.length) personaAutonomy?.markIntentFired?.(ids, +clock(), { projectCompleted: true });
+        } catch {
+          traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '已结项待办的状态未能同步' });
+        }
+      }
       try { recordWakeOutcome(wake, outcome); }
       catch (error) {
         traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '生活决策结果写入失败 ' + error.message });
@@ -1009,7 +1020,7 @@ export function createAutonomousLoop({
         outbound.attachment.projectId = taskLedger?.getTask(goal.id)?.creativeProjectId || goal.id;
     }
     const written = new Set();
-    const pausedSaves = new Set(), closed = new Set(), pausedBefore = new Map();
+    const pausedSaves = new Set(), closed = wake.closed, pausedBefore = new Map();
     let focus = chosen, countedSteps = false, detached = false;
     const segment = [];
     let llmRes;
@@ -1089,10 +1100,9 @@ export function createAutonomousLoop({
           // An explicit completion is already durable, even if a later segment
           // pauses, changes project, or loses its model connection.
           if (row.ok && row.name === 'goal_manage' && row.result?.id && ['create', 'update', 'complete', 'abandon'].includes(row.action)) {
-            const { id, status, intentId } = row.result;
+            const { id, status } = row.result;
             if (status === 'completed') {
               if (!completedBefore.has(id)) closed.add(id);
-              if (intentId) personaAutonomy?.markIntentFired?.([intentId], +clock());
             } else {
               closed.delete(id);
               completedBefore.delete(id);
@@ -1271,7 +1281,7 @@ export function createAutonomousLoop({
         reason: '模型未正常返回', entry: { pushSkipReason: '模型未正常返回' } };
     }
     if (taskCompleted && executedIntentId && current?.status !== 'completed')
-      personaAutonomy?.markIntentFired?.([executedIntentId], +clock());
+      personaAutonomy?.markIntentFired?.([executedIntentId], +clock(), { projectCompleted: current?.intentId === executedIntentId });
 
     if (!detached || target?.id !== focus?.id) bindSubmission(target);
     const submissionTask = outbound?.goalId && taskLedger?.getTask(outbound.goalId);
