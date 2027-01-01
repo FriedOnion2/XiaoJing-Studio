@@ -1249,7 +1249,8 @@ export function createAutonomousLoop({
       const round = { ...(!countedSteps && { rows, maxSteps, creativeProjectId: recordedProjectId }),
         outputs: artifacts, ...(activity && { activity }),
         ...((rows.length || llmRes.ok !== false) && { lastBatch: llmRes.lastBatch }) };
-      const interruptedWork = llmRes.ok === false && (artifacts.length || llmRes.reading?.length || target);
+      const interruptedWork = llmRes.ok === false &&
+        (artifacts.length || llmRes.reading?.length || llmRes.lastBatch?.pages?.length || target);
       if (budgetExhausted || llmRes.stalled || pending || !verified || interruptedWork || needsConfirmation || (linked && !taskCompleted)) {
         const cp = current?.checkpoint;
         const checkpoint = {

@@ -167,13 +167,18 @@ export function mergeBookmarks(...groups) {
 export function readingBrief(desk, items, unseen) {
   const confirmed = mergeBookmarks(items);
   const pending = mergeBookmarks(unseen).filter(b => b.stamp);
-  return [...confirmed, ...pending].map(({ path, version, next, startLine, startColumn }, index) => {
+  const versions = new Map();
+  const lines = [...confirmed, ...pending].map(({ path, version, next, startLine, startColumn }, index) => {
     const file = JSON.stringify(path);
-    try {
-      if (source(desk, path).version !== version) return file + ' 已变更，旧书签作废，请重新核对。';
-    } catch { return file + ' 当前无法核验，旧位置不可用。'; }
+    if (!versions.has(path)) {
+      try { versions.set(path, source(desk, path).version); }
+      catch { versions.set(path, null); }
+    }
+    if (!versions.get(path)) return file + ' 当前无法核验，旧位置不可用。';
+    if (versions.get(path) !== version) return file + ' 已变更，旧书签作废，请重新核对。';
     if (index >= confirmed.length) return file + ' 未变，正文未送达，从' + startLine + '行' + startColumn + '列开始，按需重读。';
     return file + ' 未变，上次返回从' + startLine + '行' + startColumn + '列开始的片段。'
       + (next ? '可续读 ' + JSON.stringify(next) : '片段到达文件末尾。');
-  }).join('\n');
+  });
+  return [...new Set(lines)].join('\n');
 }

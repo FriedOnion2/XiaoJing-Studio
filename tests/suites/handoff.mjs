@@ -905,6 +905,7 @@ export async function registerHandoffTests(test) {
       await wake(['[[REST]]'], g.id);
       assert.match(requests[0], /已变更/);
       assert.doesNotMatch(requests[0], /17行1列|"startLine":7/);
+      assert.equal(requests[0].match(/旧书签作废/g)?.length, 1);
       assert.equal(app.taskLedger.getTask(g.id).stepsDone, 2);
     }, 2));
 
@@ -1146,6 +1147,64 @@ export async function registerHandoffTests(test) {
       const r = await wake([read(6), ...replies, '[[PENDING]]'], a.id);
       assert.equal(r.toolUsage.toolFailures, 0);
       assert.equal(goals.listGoals()[0].checkpoint.reading[0].startLine, mode === 'side' ? 8 : 1, mode);
+    });
+  });
+
+  await test('未命名探索只读了第十七行就断线，也能找回没送达的页，空失败不新建', async () => {
+    for (const mode of ['empty', 'failure', 'throw', 'after', 'paused']) await isolated(async ({ goals, app, desk, wake, requests }) => {
+      const a = ['after','paused'].includes(mode) && goals.createGoal({ title: '甲', checkpoint: { nextAction: '确认' } });
+      desk.writeFile('alpha.md', '第几行\n'.repeat(22));
+      const read = tool('desk_read', { path: 'alpha.md', startLine: 17, endLine: 17 });
+      const calls = mode === 'empty' ? [] : a ? [tool('goal_manage', { action: 'update', id: a.id,
+        status: mode === 'after' ? 'completed' : 'paused' }), read] : [read];
+      app.autonomousLoop.decisions.decide = () => a ? { activity: 'continue_project', targetTaskId: a.id } : { activity: 'explore_interest' };
+      app.llmEngine.chat = async () => {
+        if (calls.length) return { ok: true, text: calls.shift() };
+        if (mode === 'throw') throw Error('离线');
+        return { ok: false };
+      };
+      const result = await app.autonomousLoop.runWakeOnce({ withLlm: true, fromTimer: true });
+      assert.equal(result.ok, false);
+      assert.equal(result.toolUsage.stopReason, 'model_error');
+      if (mode === 'empty') {
+        assert.equal(goals.listGoals().length, 0);
+        return;
+      }
+      assert.equal(result.checkpointSaved, true, mode);
+      assert.equal(result.toolUsage.undeliveredResults, 1);
+      const g = goals.listGoals().at(-1);
+      assert.notEqual(g.id, a?.id);
+      assert.equal(g.checkpoint.lastBatch.pages[0].startLine, 17);
+      assert.deepEqual(g.checkpoint.reading, []);
+      await wake(['[[REST]]'], g.id);
+      assert.match(requests[0], /未送达.*17行1列/);
+      assert.doesNotMatch(requests[0], /第几行/);
+    });
+  });
+
+  await test('延期的匿名项目不会因另一轮查看同一文件而被覆盖，到期且唯一的匹配仍可续接', async () => {
+    for (const mode of ['confirmed','unseen','output','due']) await isolated(async ({ goals, app, desk, wake, configStore }) => {
+      desk.writeFile('a.md', '雨\n'.repeat(18));
+      const work = n => mode === 'output' ? tool('desk_write', { path: 'draft.md', content: '稿件' + n })
+        : tool('desk_read', { path: 'a.md', startLine: n, endLine: n });
+      if (mode === 'unseen') configStore.save({ autonomous: { maxSteps: 1 } });
+      await wake([work(6), '[[PENDING]]']);
+      const old = goals.listGoals()[0];
+      const a = mode === 'due' ? old : goals.updateGoal(old.id, { schedule: { nextRunAt: new Date(Date.now()+86400000).toISOString() } });
+      const steps = app.taskLedger.getTask(a.id).stepsDone;
+      configStore.save({ autonomous: { maxSteps: 6 } });
+      await wake([work(13), '[[PENDING]]']);
+      const list = goals.listGoals();
+      if (mode === 'due') {
+        assert.equal(list.length, 1);
+        assert.equal(list[0].checkpoint.reading[0].startLine, 13);
+        return;
+      }
+      assert.equal(list.length, 2, mode);
+      assert.deepEqual(list[0], a);
+      assert.equal(app.taskLedger.getTask(a.id).stepsDone, steps);
+      if (mode !== 'output') assert.equal(list[1].checkpoint.reading[0].startLine, 13);
+      else assert.deepEqual(list[1].checkpoint.artifacts, ['draft.md']);
     });
   });
 }

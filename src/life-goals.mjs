@@ -178,7 +178,8 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
   }
   function upsertCheckpoint(input, round = {}) {
     const projectId = round.creativeProjectId;
-    const active = listGoals().filter(g => g.status === 'active' && g.checkpoint);
+    // File overlap is only a hint. It cannot override an explicit delay.
+    const active = pickDueGoals().filter(g => g.checkpoint);
     const candidates = active.filter(g => {
       if ((g.intentId || '') !== (input.intentId || '')) return false;
       const task = taskLedger?.getTask(g.id);
