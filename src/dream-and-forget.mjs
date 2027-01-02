@@ -61,6 +61,7 @@ export function createDreamDiary({ dataDir, memoryEngine = null, personaAutonomy
 
     const anchors = [];
     const highlights = [];
+    const spanTimes = [];
     for (const it of recentItems.slice(0, 5)) {
       const text = String(it.payload?.text || it.payload?.title || '').replace(/\s+/g, ' ').trim();
       if (!text) continue;
@@ -69,8 +70,16 @@ export function createDreamDiary({ dataDir, memoryEngine = null, personaAutonomy
         occurredAt: it.occurredAt || it.updatedAt, eventId: it.id,
       });
       if (anchor) anchors.push(anchor);
+      for (const rawTs of [it.payload?.eventSpan?.startAt, it.payload?.eventSpan?.endAt, it.occurredAt || it.updatedAt]) {
+        const ms = Date.parse(rawTs || '');
+        if (Number.isFinite(ms)) spanTimes.push(ms);
+      }
       highlights.push(text.slice(0, 72));
     }
+    spanTimes.sort((a, b) => a - b);
+    const eventSpan = spanTimes.length
+      ? { startAt: new Date(spanTimes[0]).toISOString(), endAt: new Date(spanTimes[spanTimes.length - 1]).toISOString() }
+      : null;
 
     const moodState = personaAutonomy?.load?.() || personaAutonomy?.getState?.() || {};
     const topThoughts = (innerThoughts?.listActive?.(nowMs) || []).slice(0, 2).map((t) => t.thought);
@@ -84,7 +93,9 @@ export function createDreamDiary({ dataDir, memoryEngine = null, personaAutonomy
     const entry = {
       id: `dream-${dayKey}-${crypto.randomBytes(3).toString('hex')}`,
       dayKey, createdAt: new Date(nowMs).toISOString(), mood,
-      summary: body.slice(0, 600), evidenceAnchors: anchors, sourceCount: recentItems.length,
+      summary: body.slice(0, 600), evidenceAnchors: anchors,
+      ...(eventSpan ? { eventSpan } : {}),
+      sourceCount: recentItems.length,
     };
     const next = [entry, ...existing.filter((e) => e.dayKey !== dayKey)].slice(0, 30);
     atomicWriteFile(file, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
@@ -231,9 +242,23 @@ export function executeTargetedForget({ topic = '', dataDir, memoryEngine = null
   if (fs.existsSync(diaryFile)) {
     const arr = readJsonSafe(diaryFile, []);
     if (Array.isArray(arr)) {
-      const next = arr.filter((d) => !`${d?.summary || ''} ${JSON.stringify(d?.evidenceAnchors || [])}`.toLowerCase().includes(kw));
-      purgedDiaries = arr.length - next.length;
-      if (!dryRun && purgedDiaries > 0) atomicWriteFile(diaryFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+      const evidenceIdSet = new Set(Array.isArray(evidenceIds) ? evidenceIds : [...(evidenceIds || [])]);
+      let dirty = false;
+      const next = [];
+      for (const d of arr) {
+        const hitText = `${d?.summary || ''} ${JSON.stringify(d?.evidenceAnchors || [])}`.toLowerCase().includes(kw);
+        const hitEvidence = Array.isArray(d?.evidenceAnchors) && d.evidenceAnchors.some((a) => evidenceIdSet.has(a?.eventId));
+        if (hitText) { purgedDiaries += 1; dirty = true; continue; }
+        if (hitEvidence) {
+          const cleanedAnchors = (d.evidenceAnchors || []).filter((a) => !evidenceIdSet.has(a?.eventId));
+          next.push({ ...d, evidenceAnchors: cleanedAnchors, eventSpan: null });
+          purgedDiaries += 1;
+          dirty = true;
+        } else {
+          next.push(d);
+        }
+      }
+      if (!dryRun && dirty) atomicWriteFile(diaryFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
     }
   }
 

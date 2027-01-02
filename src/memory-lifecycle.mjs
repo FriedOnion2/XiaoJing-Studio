@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
-import { formatProvenanceStamp } from './memory-v2.mjs';
+import { formatProvenanceStamp, normalizeTemporalAnchors } from './memory-v2.mjs';
 import { resolveRoleTarget } from './capability-router.mjs';
 import { resolveMemoryTrust } from './memory.mjs';
 
@@ -457,6 +457,12 @@ export function createMemoryLifecycle({
           const liveIds = new Set(loadStaging().items.map(item => item.id));
           if (!group.every(item => item.id && liveIds.has(item.id))) continue;
           const utterances = group.flatMap(item => item.utterances || []).slice(0, 12);
+          const { temporalAnchors, eventSpan } = normalizeTemporalAnchors(
+            group.map((g) => ({
+              at: g.at || g.createdAt,
+              cue: g.quote || g.title || g.text,
+            })),
+          );
           const groupTrust = sample.trustLevel === 'high' && sample.visibility !== 'group' ? 'high' : 'low';
           const mergedGroupTags = [...new Set(group.flatMap((g) => (Array.isArray(g.tags) ? g.tags : [])))].slice(0, 8);
           memoryEngine.addMemory({
@@ -473,6 +479,7 @@ export function createMemoryLifecycle({
             sourceKind: groupTrust === 'high' ? 'consolidation_trusted' : 'consolidation_untrusted',
             sourceChannel: sample.sourceChannel || sample.sourceKind || 'consolidation',
             tags: mergedGroupTags,
+            ...(temporalAnchors.length ? { temporalAnchors, eventSpan, occurredAt: eventSpan?.startAt } : {}),
           });
           for (const g of group) {
             if (g.id) consumedIds.add(g.id);

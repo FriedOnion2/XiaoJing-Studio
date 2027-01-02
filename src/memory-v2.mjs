@@ -15,6 +15,83 @@ function shanghaiDayStr(ms) {
   return new Date(ms).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
 }
 
+const TEMPORAL_QUERY_RE = /先后|先发生|后发生|哪个先|谁先|哪天|几号|什么时候|何时|上次|昨天|前天|前几天|之前|最早|最近|那天|时间线|顺序|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}月\d{1,2}[日号]/i;
+
+/** 判定是否为时间先后/日期类查询 */
+export function isTemporalQuery(query) {
+  return TEMPORAL_QUERY_RE.test(String(query || '').trim());
+}
+
+/** 规范化轻量时间索引（最多 4 条，每条 cue <= 24 字，优先保留首条、末条与跨日转折点） */
+export function normalizeTemporalAnchors(rawAnchors, { maxItems = 4, maxCueChars = 24 } = {}) {
+  if (!Array.isArray(rawAnchors) || !rawAnchors.length) {
+    return { temporalAnchors: [], eventSpan: null };
+  }
+  const parsed = [];
+  const seen = new Set();
+  for (const item of rawAnchors) {
+    if (!item || typeof item !== 'object') continue;
+    const ms = Date.parse(item.at || item.occurredAt || item.createdAt || '');
+    if (!Number.isFinite(ms)) continue;
+    const at = new Date(ms).toISOString();
+    const day = shanghaiDayStr(ms);
+    const cue = String(item.cue || item.title || item.text || '').replace(/\s+/g, ' ').trim().slice(0, maxCueChars);
+    const dedupKey = `${day}|${cue}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    parsed.push({ ms, at, day, cue });
+  }
+  if (!parsed.length) return { temporalAnchors: [], eventSpan: null };
+  parsed.sort((a, b) => a.ms - b.ms);
+
+  const eventSpan = { startAt: parsed[0].at, endAt: parsed[parsed.length - 1].at };
+  let picked = parsed;
+  if (parsed.length > maxItems) {
+    const keepIdx = new Set([0, parsed.length - 1]);
+    for (let i = 1; i < parsed.length - 1 && keepIdx.size < maxItems; i += 1) {
+      if (parsed[i].day !== parsed[i - 1].day) keepIdx.add(i);
+    }
+    for (let i = 1; i < parsed.length - 1 && keepIdx.size < maxItems; i += 1) {
+      keepIdx.add(i);
+    }
+    picked = [...keepIdx].sort((a, b) => a - b).map((i) => parsed[i]);
+  }
+  return {
+    temporalAnchors: picked.map(({ at, day, cue }) => ({ at, day, cue })),
+    eventSpan,
+  };
+}
+
+/** 紧凑格式化事件时间跨度（按上海时区） */
+export function formatTemporalSpan(eventSpan) {
+  if (!eventSpan || typeof eventSpan !== 'object') return '';
+  const sMs = Date.parse(eventSpan.startAt || '');
+  const eMs = Date.parse(eventSpan.endAt || eventSpan.startAt || '');
+  if (!Number.isFinite(sMs)) return '';
+  const sDay = shanghaiDayStr(sMs);
+  const eDay = Number.isFinite(eMs) ? shanghaiDayStr(eMs) : sDay;
+  return sDay === eDay ? sDay : `${sDay}~${eDay}`;
+}
+
+/** 提取结构化日期词项（YYYY-MM-DD / YYYY-MM / MM-DD），用于轻量 terms 索引 */
+export function extractTemporalTerms(temporalAnchors = [], eventSpan = null) {
+  const days = new Set();
+  for (const a of (Array.isArray(temporalAnchors) ? temporalAnchors : [])) {
+    if (a?.day && /^\d{4}-\d{2}-\d{2}$/.test(a.day)) days.add(a.day);
+  }
+  for (const raw of [eventSpan?.startAt, eventSpan?.endAt]) {
+    const ms = Date.parse(raw || '');
+    if (Number.isFinite(ms)) days.add(shanghaiDayStr(ms));
+  }
+  const tokens = new Set();
+  for (const d of days) {
+    tokens.add(d);
+    tokens.add(d.slice(0, 7));
+    tokens.add(d.slice(5, 10));
+  }
+  return [...tokens];
+}
+
 /** 1. SimpleMem：将相对时间词标注出北京时间绝对日期，防止跨天失真 */
 export function disambiguateTemporalText(text, refMs = Date.now()) {
   const raw = String(text ?? '');

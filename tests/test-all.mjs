@@ -6,6 +6,7 @@ import { registerExplorationControls } from './suites/exploration-controls.mjs';
 import { registerInterestTests } from './suites/interests.mjs';
 import { registerAgencyTests } from './suites/agency.mjs';
 import { registerGrowthTests } from './suites/growth.mjs';
+import { registerV311TemporalAnchorsTests } from './suites/v311-temporal-anchors.mjs';
 import { registerContinuityTests } from './suites/continuity.mjs';
 import { cleanupTempDirs } from './helpers/isolated-env.mjs';
 import { registerAuditFixTests } from './suites/audit-regressions.mjs';
@@ -78,6 +79,7 @@ try {
   await registerV301Tests(test);
   await registerV302Tests(test);
   await registerGrowthTests(test);
+  await registerV311TemporalAnchorsTests(test);
   await registerAgencyTests(test);
   await registerSelectionTests(test);
   await registerInterestTests(test);

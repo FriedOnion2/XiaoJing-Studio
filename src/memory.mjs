@@ -31,7 +31,11 @@ import { createMemorySnapshotCache, matchesViewerScope } from './memory-cache.mj
 import {
   disambiguateTemporalText,
   evolveLinkedMemoriesOnDb,
+  extractTemporalTerms,
   formatProvenanceStamp,
+  formatTemporalSpan,
+  isTemporalQuery,
+  normalizeTemporalAnchors,
   planMemoryRecallBudget,
   searchVideoResources, canRecallOwnerVideo,
 } from './memory-v2.mjs';
@@ -392,7 +396,10 @@ function scopeWhereClause(viewer = {}) {
 
 function itemText(item) {
   const p = item.payload || {};
-  return [p.title, p.text, p.detail, p.claim, p.quote, Array.isArray(p.tags) ? p.tags.join(' ') : '']
+  const dayTerms = (Array.isArray(p.temporalAnchors) && p.temporalAnchors.length) || p.eventSpan
+    ? extractTemporalTerms(p.temporalAnchors, p.eventSpan).join(' ')
+    : '';
+  return [p.title, p.text, p.detail, p.claim, p.quote, Array.isArray(p.tags) ? p.tags.join(' ') : '', dayTerms]
     .filter(Boolean)
     .join(' ');
 }
@@ -780,6 +787,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     const directScores = new Map();
     const activeById = new Map();
     const qLower = q.toLowerCase();
+    const temporalQ = isTemporalQuery(q);
     for (const it of candidatePool) {
       if (it.status === 'active') activeById.set(it.id, it);
       const prep = snap.preparedDocs.get(it.id);
@@ -797,7 +805,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       }
 
       const exactBonus = q.length >= 3 && bodyLower.includes(qLower) ? 0.35 : 0;
-      const relevance = kwScore * 0.55 + vecScore * 0.85 + exactBonus;
+      const hasAnchors = Array.isArray(it.payload?.temporalAnchors) && it.payload.temporalAnchors.length > 0;
+      const temporalBonus = temporalQ && hasAnchors ? 0.08 : 0;
+      const relevance = kwScore * 0.55 + vecScore * 0.85 + exactBonus + temporalBonus;
       if (relevance <= MIN_RECALL_RELEVANCE) continue;
 
       const totalScore = computeActrScore(it, relevance);
@@ -905,7 +915,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         const body = isLow ? sanitizeLowTrustText(rawBody) : rawBody;
         const quote = isLow ? sanitizeLowTrustText(rawQuote) : rawQuote;
         if (!title && !body) continue;
-        const date = formatProvenanceStamp(it.occurredAt, nowMs) || String(it.occurredAt || '').slice(0, 10);
+        const spanTag = formatTemporalSpan(p.eventSpan);
+        const baseDate = formatProvenanceStamp(it.occurredAt, nowMs) || String(it.occurredAt || '').slice(0, 10);
+        const date = spanTag && spanTag.includes('~') ? spanTag : baseDate;
         const src = it.sourceChannel || it.source?.kind || it.scope?.platform || 'memory';
         const trustTag = isLow ? '低信任只读' : '高信任';
         const ev = inferEvidenceLevel(it.source?.kind || src, p.evidence);
@@ -915,9 +927,12 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           : p.speaker === 'assistant' || p.evidenceType === 'assistant_reply' ? '我曾回复' : '';
         const metaTag = [it.id.slice(0, 10), trustTag, ev || src, role, p.temporary ? `临时状态，始于${String(p.validFrom || it.occurredAt).slice(0, 10)}` : date].filter(Boolean).join('|');
         const quotePart = quote ? `「原话：${quote}」` : '';
+        const anchorPart = temporalQ && Array.isArray(p.temporalAnchors) && p.temporalAnchors.length
+          ? `｜时间锚点：${p.temporalAnchors.slice(0, 3).map((a) => `${a.day}${a.cue ? `「${isLow ? sanitizeLowTrustText(a.cue) : a.cue}」` : ''}`).join('→')}`
+          : '';
         // 关联注释来自另一条记忆，不能借当前条目的权限和裁决注入。
         const ctxNotes = !deferHeatRecord && Array.isArray(p.contextNotes) && p.contextNotes.length ? `（${String(p.contextNotes[p.contextNotes.length - 1]).slice(0, 70)}）` : '';
-        const line = `- [${metaTag}] ${title ? `${title}：` : ''}${body}${quotePart}${ctxNotes}`;
+        const line = `- [${metaTag}] ${title ? `${title}：` : ''}${body}${quotePart}${anchorPart}${ctxNotes}`;
         const addLen = line.length + (sectionAdded ? 1 : headerText.length + footerReserve + 3);
         if (used + addLen > effectiveMaxChars) continue;
         if (capChars && sectionUsed + addLen > capChars) continue;
@@ -1331,6 +1346,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     importance = 50,
     tags = [],
     evidenceAnchors = [],
+    temporalAnchors = [],
+    eventSpan = null,
+    occurredAt = '',
     temporary = false, validFrom = '',
     supersedes = [],
     sourceKind = 'manual',
@@ -1347,6 +1365,12 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     const aggregateId = `mem-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
     const eventId = `evt-${crypto.randomUUID()}`;
     const nowIso = new Date().toISOString();
+    const normTemp = normalizeTemporalAnchors(temporalAnchors);
+    const finalEventSpan = normTemp.eventSpan || (eventSpan && Number.isFinite(Date.parse(eventSpan.startAt || ''))
+      ? { startAt: new Date(Date.parse(eventSpan.startAt)).toISOString(), endAt: new Date(Date.parse(eventSpan.endAt || eventSpan.startAt)).toISOString() }
+      : null);
+    const parsedOccurred = Date.parse(occurredAt || '');
+    const effectiveOccurredAt = Number.isFinite(parsedOccurred) ? new Date(parsedOccurred).toISOString() : (finalEventSpan?.startAt || nowIso);
     const normImp = Number(importance);
     const scaledImp = Number.isFinite(normImp)
       ? (normImp > 0 && normImp <= 1 ? Math.round(normImp * 100) : Math.max(0, Math.min(100, Math.round(normImp))))
@@ -1369,6 +1393,8 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       importance: scaledImp,
       tags: Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 8) : [],
       ...(Array.isArray(evidenceAnchors) && evidenceAnchors.length ? { evidenceAnchors: evidenceAnchors.slice(0, 4) } : {}),
+      ...(normTemp.temporalAnchors.length ? { temporalAnchors: normTemp.temporalAnchors } : {}),
+      ...(finalEventSpan ? { eventSpan: finalEventSpan } : {}),
     };
     const safeSupersedes = !temporary && Array.isArray(supersedes)
       ? [...new Set(supersedes.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 12)
@@ -1379,7 +1405,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       trustLevel: trust.trustLevel,
       ref: 'xiaojing-client',
       attribution: 'studio',
-      occurredAt: nowIso,
+      occurredAt: effectiveOccurredAt,
     };
 
     const out = withDb((db) => {
@@ -1394,7 +1420,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           eventId, null, aggregateId, 'memory', 'memory.recorded',
-          visibility, safePlatform, scopeKey, nowIso, nowIso,
+          visibility, safePlatform, scopeKey, nowIso, effectiveOccurredAt,
           JSON.stringify(source), Math.max(0, Math.min(1, Number(confidence) || 0.85)),
           JSON.stringify(payload), JSON.stringify(safeSupersedes), null,
           trust.trustLevel, trust.sourceChannel,
@@ -1402,6 +1428,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
         const insertTerm = db.prepare('INSERT OR IGNORE INTO terms(event_id, term) VALUES (?, ?)');
         for (const term of tokenize(`${payload.title} ${payload.text} ${payload.quote || ''}`)) {
           insertTerm.run(eventId, term);
+        }
+        for (const tTerm of extractTemporalTerms(normTemp.temporalAnchors, finalEventSpan)) {
+          insertTerm.run(eventId, tTerm);
         }
         try {
           const graphData = extractHeuristicGraph(payload);
@@ -1618,24 +1647,27 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       };
       return {
         summary,
-        items: filtered.slice(0, Math.max(1, Math.min(200, Number(limit) || 80))).map((it) => ({
-          id: it.id,
-          title: String(it.payload?.title || it.payload?.subject || ''),
-          text: String(it.payload?.text || it.payload?.summary || it.payload?.content || ''),
-          ...((it.status === 'forgotten' || it.tombstone || it.payload?.tombstone) && {
-            title: '（已遗忘）', text: '（已遗忘）', summary: '（已遗忘）',
-          }),
-          status: it.status,
-          pinned: Boolean(it.payload?.pinned),
-          trustLevel: it.trustLevel,
-          sourceChannel: it.sourceChannel,
-          visibility: it.scope?.visibility || 'unknown',
-          scopeKey: String(it.scope?.key || ''),
-          supersedes: Array.isArray(it.supersedes) ? [...it.supersedes] : [],
-          supersededBy: it.supersededBy || '',
-          occurredAt: it.occurredAt,
-          updatedAt: it.updatedAt,
-        })),
+        items: filtered.slice(0, Math.max(1, Math.min(200, Number(limit) || 80))).map((it) => {
+          const isForgotten = it.status === 'forgotten' || it.tombstone || it.payload?.tombstone;
+          return {
+            id: it.id,
+            title: isForgotten ? '（已遗忘）' : String(it.payload?.title || it.payload?.subject || ''),
+            text: isForgotten ? '（已遗忘）' : String(it.payload?.text || it.payload?.summary || it.payload?.content || ''),
+            ...(isForgotten ? { summary: '（已遗忘）' } : {}),
+            temporalAnchors: isForgotten ? [] : (Array.isArray(it.payload?.temporalAnchors) ? it.payload.temporalAnchors : []),
+            eventSpan: isForgotten ? null : (it.payload?.eventSpan || null),
+            status: it.status,
+            pinned: Boolean(it.payload?.pinned),
+            trustLevel: it.trustLevel,
+            sourceChannel: it.sourceChannel,
+            visibility: it.scope?.visibility || 'unknown',
+            scopeKey: String(it.scope?.key || ''),
+            supersedes: Array.isArray(it.supersedes) ? [...it.supersedes] : [],
+            supersededBy: it.supersededBy || '',
+            occurredAt: it.occurredAt,
+            updatedAt: it.updatedAt,
+          };
+        }),
       };
     }, { readonly: true });
   }

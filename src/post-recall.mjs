@@ -2,7 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { gateChatMemory, reconsiderMemoryItems } from './companion-cognition.mjs';
 import { stripBubbleMarkers } from './conversation-turn.mjs';
 
-const uncertainty = /没记着|没记住|记不清|不记得|(?<!别|没|别给|不要|别把|可别|你)忘了|记不得|想不起来|哪个城市|差几个小时|你在哪(?!里都|儿都|都)|之前说过啥来着/;
+const uncertainty = /没记着|没记住|记不清|不记得|(?<!别|没|别给|不要|别把|可别|你)忘了|记不得|想不起来|哪个城市|差几个小时|你在哪(?!里都|儿都|都)|之前说过啥来着|哪天来着|哪个先|先发生还是后发生/;
 const assumption = /零点|半夜|凌晨|大早上|深夜|午夜|这么晚|这么早|还没睡|还不睡|又熬夜|你那边.{0,5}(?:晚上|早上|白天|夜里)|你在国内|你那边.{0,4}北京时间/;
 const conflict = /时差|时区|海外|国外|出国|留学|异国|夜班|倒班|昼夜颠倒/;
 
@@ -20,7 +20,7 @@ function ownerScope({ gateContext: ctx, viewer, convKey }) {
 
 function supplementalQuery(user, draft) {
   const source = [draft, user].join(' ');
-  const terms = source.match(/时差|时区|城市|留学|海外|出国|住在|所在|住|学校|工作|生日|名字|喜欢|偏好|家乡/g) || [];
+  const terms = source.match(/时差|时区|城市|留学|海外|出国|住在|所在|住|学校|工作|生日|名字|喜欢|偏好|家乡|先后|哪天|什么时候|昨天|前几天/g) || [];
   if (/在哪|城市|住|时差|差几|留学|国外/.test(source)) terms.push('城市', '留学', '时差', '住在', '海外');
   return terms.length ? [...new Set(terms)].slice(0, 6).join(' ') :
     source.replace(new RegExp(uncertainty, 'g'), ' ').replace(/我|你|老爹|来着|之前|说过/g, ' ').trim().slice(0, 48);
