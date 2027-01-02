@@ -11,6 +11,7 @@ import { matchesViewerScope } from './memory-cache.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './config.mjs';
+import { evidenceKeys } from './context-budget.mjs';
 
 const CASUAL_RE = /^(?:早安|早啊|早上好|午安|晚安|哈哈+|笑死|摸摸|抱抱|在吗|干嘛呢|吃了吗|下班了|周末快乐|圣诞快乐)/i;
 const TECH_LOOP_RE = /核查|排查|报错|retcode|熔断|退避|机制|源码|归档|模板噪声|token|脚本|日志|bug/i;
@@ -82,7 +83,8 @@ export function reconsiderMemoryItems(items = [], context = {}) {
         || (!context.changedSubject && /今天|暂时|这会/.test(queryText) && /不想|不要/.test(queryText) && /喜欢|偏好/.test(body)))) {
       return decide('background', '尊重当下意愿，不追问、不提及过往细节，不改变长期偏好。');
     }
-    return decide('mention', it.line || body);
+    const evidenceRefs = evidenceKeys(it).filter(key => key !== it.id);
+    return { ...decide('mention', it.line || body), ...(evidenceRefs.length && { evidenceRefs }) };
   });
 }
 

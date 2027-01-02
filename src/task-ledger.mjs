@@ -39,12 +39,14 @@ export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onSt
     tasks = next;
   }
   const getTask = id => structuredClone(tasks.find(t => t.id === id) || null);
+  const getProjectTask = projectId => structuredClone(tasks.find(t =>
+    t.kind === 'autonomous_project' && (t.projectId || t.id) === projectId) || null);
   function listTasks({ recheck = false } = {}) {
     const rows = structuredClone(tasks);
     if (recheck) for (const t of rows) t.artifactChecks = t.artifacts.map(verify);
     return rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
-  function save(task, old) {
+  function validate(task, old) {
     if (!Object.hasOwn(transitions, task.status) || !deliveries.includes(task.deliveryStatus)
       || !['owner_task', 'autonomous_project'].includes(task.kind)) throw Error('无效的任务状态或类型');
     if (task.kind === 'autonomous_project' && !task.projectPaused && !['completed', 'cancelled'].includes(task.status)
@@ -53,6 +55,9 @@ export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onSt
     if (old && old.status !== task.status && !transitions[old.status].includes(task.status)
       && !(task.kind === 'autonomous_project' && ['queued', 'completed', 'cancelled', 'checkpointed'].includes(task.status)))
       throw Error('无法从 ' + old.status + ' 转为 ' + task.status);
+  }
+  function save(task, old) {
+    validate(task, old);
     task.updatedAt = now();
     task.artifacts = paths(task.artifacts);
     if (!old || task.status === 'verifying' || task.status === 'completed' || JSON.stringify(old.artifacts) !== JSON.stringify(task.artifacts))
@@ -74,6 +79,18 @@ export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onSt
     const old = tasks.find(t => t.id === id);
     if (!old) throw Error('任务不存在');
     return save({ ...old, ...structuredClone(patch), id, kind: old.kind, createdAt: old.createdAt }, old);
+  }
+  function projectMirror(projectId, patch, syncId, { checkOnly = false } = {}) {
+    const old = getProjectTask(projectId);
+    if (syncId && old?.goalSyncId === syncId) return old;
+    const fields = { ...patch, projectId, ...(syncId && { goalSyncId: syncId }) };
+    if (checkOnly) {
+      validate({ ...old, ...fields, id: old?.id || projectId,
+        kind: 'autonomous_project', deliveryStatus: old?.deliveryStatus || 'not_required' }, old);
+      return;
+    }
+    return old ? updateTask(old.id, fields) : createTask({ ...fields, id: getTask(projectId) ? undefined : projectId,
+      kind: 'autonomous_project' });
   }
   function recordStep(id, row = {}) {
     const t = getTask(id);
@@ -112,5 +129,5 @@ export function createTaskLedger({ dataDir, desk, clock = () => new Date(), onSt
     commit(tasks.filter(t => t.id !== id));
     return true;
   }
-  return { createTask, updateTask, recordStep, recordArtifact, markDelivery, listTasks, getTask, recoverInterruptedTasks, deleteTask, verify };
+  return { createTask, updateTask, recordStep, recordArtifact, markDelivery, listTasks, getTask, getProjectTask, projectMirror, recoverInterruptedTasks, deleteTask, verify };
 }

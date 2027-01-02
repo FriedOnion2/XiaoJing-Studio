@@ -793,10 +793,12 @@ export function createQqOneBotService({
         ...contextBlocks({
           critical: { taskContext },
           high: { drafts: drafts?.hint, relationshipBlock },
-          medium: { cognition: isOwnerPrivate && cognitiveWorld?.buildCognitionBrief({ query: plainText, context: gate.context }), skill: skillCtx.text, memberCtx },
+          medium: { skill: skillCtx.text, memberCtx },
           low: { ambientCtx, stickerHint },
         }),
         ...gatedMemoryBlocks(gate),
+        { id: 'cognition', priority: 'medium', text: excludeEvidence =>
+          isOwnerPrivate && cognitiveWorld?.buildCognitionBrief({ query: plainText, context: gate.context, excludeEvidence }) },
       ], { maxChars: 8000 - initialOnlineMerged.text.length - (initialOnlineMerged.text ? 2 : 0) });
       const combinedMemoryBlock = budget.text;
 
@@ -836,6 +838,7 @@ export function createQqOneBotService({
         traceHub,
         channel: 'qq',
         personaChannel: isGroup ? 'qq_group' : 'qq_private',
+        isOwner: isOwnerPrivate,
         role: cfg.thinking?.applyToQq ? 'thinking' : 'chat',
         proactiveRole: cfg.thinking?.applyToProactiveSearch ? 'thinking' : '',
         allowMcp: allowThisMcp,

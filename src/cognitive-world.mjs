@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { atomicWriteFile } from './config.mjs';
 import { reconsiderMemoryItems, sharedTopic } from './companion-cognition.mjs';
 import { selectionFor } from './memory-selection.mjs';
+import { evidenceKeys } from './context-budget.mjs';
 
 const kinds = ['episodic', 'verified_fact', 'self_belief', 'procedural_skill', 'hypothesis'];
 const clean = value => typeof value === 'string' ? value.trim() : '';
@@ -112,13 +113,14 @@ export function createCognitiveWorld({ dataDir }) {
     return { beliefs: confirmed('self_belief'), skills: confirmed('procedural_skill') };
   }
 
-  function buildCognitionBrief({ query = '', maxChars = 480, context = {} } = {}) {
+  function buildCognitionBrief({ query = '', maxChars = 480, context = {}, excludeEvidence = [] } = {}) {
     if (context.viewer?.groupId || context.channel === 'qq_group' || context.isOwnerPrivate === false) return '';
     const q = clean(query).toLowerCase();
     const open = !q || context.channel === 'autonomous' || /(?:今天|最近|这阵子|你)(?:都|又|自己)?在(?:看|做|学|忙|想)(?:些)?什么|说说你自己/.test(q);
     const wantsSelf = /你(?:自己|本人)?(?:更|最)?(?:喜欢|偏好|偏爱|爱好|擅长|会什么|学会|拿手)|你的(?:喜好|兴趣|画风|偏好|技能)/.test(q);
     const wantsOwner = /我的|我(?:以前|原来|更|最)?(?:偏好|偏爱|喜欢)/.test(q);
     const labels = { tried: '我试过', proven_by_artifact: '我做出过成果的技能有', mastered: '我熟练掌握了' };
+    const shownEvidence = new Set(excludeEvidence);
     let output = '';
     for (const kind of ['self_belief', 'verified_fact', 'procedural_skill']) {
       const candidates = nodes.filter(n => n.status === 'confirmed' && n.kind === kind &&
@@ -141,14 +143,17 @@ export function createCognitiveWorld({ dataDir }) {
         if (!related && !open && !broad) continue;
         const label = other ? '对方说过' : kind === 'self_belief' ? '我的过往倾向' : kind === 'verified_fact' ? '已有记录' : '';
         const text = (label ? label + '「' + item.text + '」' : item.text).replace(/\s+/g, ' ');
-        available.push({ text, related, updatedAt: n.updatedAt });
+        available.push({ text, related, updatedAt: n.updatedAt,
+          refs: evidenceKeys({ id: n.id, evidenceRefs: n.evidence.map(e => e.evidenceRef) }) });
       }
       available.sort((a,b) => Number(b.related) - Number(a.related) || b.updatedAt - a.updatedAt);
       let count = 0;
-      for (const { text } of available) {
+      for (const { text, refs } of available) {
+        if (refs.some(key => shownEvidence.has(key))) continue;
         const next = (output || '【自我认知】') + text + '。';
         if (next.length > maxChars) continue;
         output = next;
+        for (const key of refs) shownEvidence.add(key);
         if (++count === (kind === 'procedural_skill' ? 4 : 2)) break;
       }
     }

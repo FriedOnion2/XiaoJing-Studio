@@ -134,9 +134,10 @@ export async function gradeAgent({ kind }, dataDir) {
     const goal = '给星图补上北极星';
     queue.push(call('schedule_wake', { delayMinutes: 17, goal }));
     await loop().runWakeOnce(wake);
-    const file = path.join(dataDir, 'autonomous-plan.json');
     const at = new Date(now + 17 * 60000).toISOString();
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { at, goal });
+    const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'life-goals.json'), 'utf8')).goals;
+    assert.ok(saved.some(g => g.title === goal && g.schedule.nextRunAt === at && g.status === 'active'));
+    assert.equal(fs.existsSync(path.join(dataDir, 'autonomous-plan.json')), false);
     const restarted = loop();
     try {
       assert.equal(restarted.start().nextWakeAt, at);

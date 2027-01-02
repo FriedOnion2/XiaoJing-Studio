@@ -23,6 +23,7 @@ const DEFAULT_GRAPH = {
     'jingyan.baidu.com', 'baike.baidu.com',
   ],
   topics: [],
+  removedTopics: [],
 };
 
 function sourceMatches(url, rule) {
@@ -66,7 +67,9 @@ export function createInterestLoop({
   const { histories, interestPage, interestHint, visibleRows, interestHistory, reflectInterest } = createInterestHistory({ configStore, desk, clock });
 
   function automaticTopics(graph = loadGraph()) {
-    return automaticFilter({ config: configStore.load(), records: histories(), topics: graph.topics, now: +clock() });
+    const eligible = automaticFilter({ config: configStore.load(), records: histories(), topics: graph.topics, now: +clock() });
+    const removed = new Set(graph.removedTopics);
+    return topic => !removed.has(topicKey(topic)) && eligible(topic);
   }
 
   function canExploreAutomatically(topic) {
@@ -103,8 +106,10 @@ export function createInterestLoop({
     }
   }
 
-  function syncDaemonTopics(graph) {
-    const daemonTopics = readDaemonTopics();
+  function syncExternalState() {
+    const graph = loadGraph();
+    const removed = new Set(graph.removedTopics);
+    const daemonTopics = readDaemonTopics().filter(t => !removed.has(topicKey(t.topic)));
     if (!daemonTopics.length) return graph;
     const SEED_IDS = new Set(['t-ocean', 't-ai-mem', 't-anime']);
     const byName = new Map();
@@ -132,27 +137,23 @@ export function createInterestLoop({
       }
     }
     if (!changed) return graph;
-    const synced = { ...graph, topics: nextTopics.sort((a, b) => (b.priority || 0) - (a.priority || 0)) };
-    atomicWriteFile(graphFile, `${JSON.stringify(synced, null, 2)}\n`, { mode: 0o600 });
-    return synced;
+    return saveGraph({ ...graph, topics: nextTopics.sort((a, b) => (b.priority || 0) - (a.priority || 0)) });
   }
 
   function loadGraph() {
-    let base;
     try {
       const raw = JSON.parse(fs.readFileSync(graphFile, 'utf8').replace(/^\uFEFF/, ''));
       if (!Array.isArray(raw?.topics) || raw.topics.some(t => !topicKey(t?.topic))) throw Error('主题格式异常');
-      base = {
+      return {
         qualityAllowlist: Array.isArray(raw.qualityAllowlist) ? raw.qualityAllowlist : DEFAULT_GRAPH.qualityAllowlist,
         lowQualityDenylist: Array.isArray(raw.lowQualityDenylist) ? raw.lowQualityDenylist : DEFAULT_GRAPH.lowQualityDenylist,
         topics: raw.topics,
+        removedTopics: Array.isArray(raw.removedTopics) ? raw.removedTopics.map(topicKey).filter(Boolean) : [],
       };
     } catch (error) {
       if (error.code !== 'ENOENT') throw Error('兴趣图谱读取失败，已保留原文件', { cause: error });
-      base = structuredClone(DEFAULT_GRAPH);
-      atomicWriteFile(graphFile, `${JSON.stringify(base, null, 2)}\n`, { mode: 0o600 });
+      return structuredClone(DEFAULT_GRAPH);
     }
-    return syncDaemonTopics(base);
   }
 
   function saveGraph(next) {
@@ -187,12 +188,17 @@ export function createInterestLoop({
       cardSummary: '',
     };
     g.topics.unshift(item);
+    g.removedTopics = g.removedTopics.filter(key => key !== topicKey(clean));
     saveGraph(g);
     return item;
   }
 
   function removeTopic(id) {
     const g = loadGraph();
+    const removed = g.topics.find(t => t.id === id);
+    if (!removed) return g;
+    const key = topicKey(removed.topic);
+    if (!g.removedTopics.includes(key)) g.removedTopics.push(key);
     g.topics = g.topics.filter((t) => t.id !== id);
     return saveGraph(g);
   }
@@ -294,6 +300,8 @@ export function createInterestLoop({
   }
 
   async function replenishCuriosityQueue(options) {
+    if (!options?.signal?.aborted && configStore.load().explore?.enabled !== false
+      && configStore.load().autonomous?.autoBrowseOnWake !== false) syncExternalState();
     return (await replenish(options)).added;
   }
 
@@ -314,6 +322,7 @@ export function createInterestLoop({
     const requested = String(options.topic || '').trim();
     const automatic = !requested || options.automatic === true;
     if (automatic && configStore.load().autonomous?.autoBrowseOnWake === false) return skip('disabled');
+    if (!requested) syncExternalState();
     let chosen = requested ? { topic: requested } : nextTopic();
     if (!chosen && options.autoReplenish !== false) {
       if (curiosityInFlight.has(emptyQueue)) throw Error('正在探索队列，请勿重复并发触发');
@@ -692,5 +701,5 @@ export function createInterestLoop({
   function recentInterests() {
     return interestPage().items;
   }
-  return { automaticTopics, canExploreAutomatically, interestHint, interestPage, recentInterests, reflectInterest, interestHistory, loadGraph, addTopic, removeTopic, updateFilters, replenishCuriosityQueue, runCuriosityCycle, getInterestSummaryText, cardsFile };
+  return { automaticTopics, canExploreAutomatically, interestHint, interestPage, recentInterests, reflectInterest, interestHistory, loadGraph, syncExternalState, addTopic, removeTopic, updateFilters, replenishCuriosityQueue, runCuriosityCycle, getInterestSummaryText, cardsFile };
 }

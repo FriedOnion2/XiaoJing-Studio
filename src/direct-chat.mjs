@@ -206,10 +206,12 @@ export function createDirectChatService({
       ...contextBlocks({
         critical: { versionBlock },
         high: { drafts: drafts?.hint, relationship: relationship.buildRelationshipPromptBlock({ ...gate.context, channel: 'direct' }) },
-        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: userText, context: gate.context }), skill: skillCtx.text },
+        medium: { skill: skillCtx.text },
         low: { nowPlayingBlock, stickerHint },
       }),
       ...gatedMemoryBlocks(gate),
+      { id: 'cognition', priority: 'medium', text: excludeEvidence =>
+        cognitiveWorld?.buildCognitionBrief({ query: userText, context: gate.context, excludeEvidence }) },
     ], { maxChars: 8000 - webContext.length - (webContext ? 2 : 0) });
     const combinedMemory = budget.text;
     const promptPack = personaEngine.buildSystemPrompt({

@@ -503,6 +503,7 @@ export async function runChatWithProactiveSearch({
   traceHub = null,
   channel = 'direct',
   personaChannel = 'direct',
+  isOwner,
   role = 'chat',
   proactiveRole = '',
   providerId = '',
@@ -523,7 +524,7 @@ export async function runChatWithProactiveSearch({
   onProgressText = null, signal,
 }) {
   const isGroupCtx = personaChannel === 'qq_group' || channel === 'qq_group';
-  const privateAgent = channel === 'direct' || (channel === 'qq' && personaChannel === 'qq_private');
+  const privateAgent = isOwner !== false && (channel === 'direct' || (channel === 'qq' && personaChannel === 'qq_private'));
   const legacyOnlyIntent = /(?:发到群|群里发|群里说|转达给群|自修|自我修复|回滚快照|审批提案|查.*冷档案|看.*本地视频)/i.test(String(userText || ''));
   const isExplicitWork = Boolean(agentToolbox && !isGroupCtx && privateAgent && (
     wantsAgentTask(userText)
@@ -541,7 +542,9 @@ export async function runChatWithProactiveSearch({
     let toolCallRound = 0;
     // Buffer intermediate calls, including on the direct SSE route.
     const result = await agentToolbox.runToolLoop({
-      messages, compactToolPrompt, allowBrowser, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext, recallUsage,
+      messages, intentText: wantsAgentFollowup(userText, messages)
+        ? [userText, ...messages.slice(-5, -1).filter(m => m.role === 'user').map(m => m.content)].join('\n') : userText,
+      compactToolPrompt, allowBrowser, isOwner, scope: channel === 'direct' ? 'direct' : 'qq_owner_private', memoryGateContext, recallUsage,
       systemPrompt: promptPack.prompt,
       onProgressText, ...(channel === 'qq' ? { turnSignal: signal } : { signal }),
       llmChat: opts => {

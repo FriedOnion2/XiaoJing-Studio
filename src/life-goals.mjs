@@ -68,33 +68,51 @@ const isProject = g => g.kind !== 'one_shot' || g.checkpoint || needsArtifact(g.
 export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => new Date(), onChange, taskLedger } = {}) {
   const file = path.join(dataDir, 'life-goals.json');
   const time = () => +clock();
-  function listGoals() {
-    try { return JSON.parse(fs.readFileSync(file, 'utf8')).goals; }
-    catch (err) { if (err.code === 'ENOENT') return []; throw err; }
+  function readState() {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch (err) { if (err.code === 'ENOENT') return { goals: [] }; throw err; }
   }
-  function linkProject(goal, round) {
+  const listGoals = () => readState().goals;
+  const projectTask = id => taskLedger?.getProjectTask(id);
+  function projectPatch(goal, round) {
     if (!taskLedger) return;
-    const task = taskLedger.getTask(goal.id);
+    const task = projectTask(goal.id);
     if (!task && !isProject(goal) && !round?.asProject) return;
     const status = { paused: 'checkpointed', completed: 'completed', abandoned: 'cancelled' }[goal.status]
       || (task?.status === 'running' ? 'running' : goal.checkpoint || task?.projectPaused ? 'checkpointed' : 'queued');
     const stage = { paused: '手动暂停', completed: '已完成', abandoned: '已取消' }[goal.status]
       || (status === 'running' ? '自主创作' : goal.checkpoint ? '保留断点' : '等待计划');
-    const patch = {
+    return {
       ...(round?.rows && roundProgress(task, round)),
       stage, status, projectPaused: goal.status === 'paused',
       lastError: status === 'completed' ? '' : task?.lastError || '',
       title: goal.title, goal: [goal.title, goal.description].filter(Boolean).join(' '),
       nextStep: goal.checkpoint?.nextAction || (goal.status === 'active' ? goal.schedule.nextRunAt : ''),
       artifacts: [...new Set([...(task?.artifacts || []), ...(goal.checkpoint?.artifacts || [])])] };
-    if (task) return taskLedger.updateTask(task.id, patch);
-    return taskLedger.createTask({ ...patch, id: goal.id, kind: 'autonomous_project', projectId: goal.id });
   }
-  function persist(goals, goal, round) {
-    linkProject(goal, round);
+  // Keep the last mirror operation in the authoritative file. Replaying it
+  // after interruption is safe even if the ledger write already succeeded.
+  function replayMirror({ goals, projectMirror }, { recovering = false } = {}) {
+    if (!projectMirror || !taskLedger || !goals.some(goal => goal.id === projectMirror.projectId)) return;
+    const { projectId, patch, syncId } = projectMirror;
+    const interrupted = recovering && patch.status === 'running';
+    taskLedger.projectMirror(projectId, interrupted ? { ...patch, status: 'checkpointed', stage: '保留断点',
+      lastError: '服务重启已保留断点，可一键继续' } : patch, syncId);
+  }
+  function writeState(state) {
     fs.mkdirSync(dataDir, { recursive: true });
-    atomicWriteFile(file, JSON.stringify({ goals }, null, 2), { mode: 0o600 });
-    onChange?.();
+    atomicWriteFile(file, JSON.stringify(state, null, 2), { mode: 0o600 });
+  }
+  function persist(state, goal, round) {
+    replayMirror(state);
+    const patch = projectPatch(goal, round);
+    if (patch) {
+      taskLedger.projectMirror(goal.id, patch, undefined, { checkOnly: true });
+      state.projectMirror = { projectId: goal.id, patch, syncId: randomUUID() };
+    }
+    writeState(state);
+    try { if (patch) replayMirror(state); }
+    finally { onChange?.(); }
     return goal;
   }
   function normalize(input, old = {}, round) {
@@ -149,32 +167,54 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
   }
   function restoreProjects() {
     if (!taskLedger) return;
-    const goals = listGoals();
-    let active = 0, changed = false;
+    const state = readState(), { goals } = state;
+    replayMirror(state, { recovering: true });
+    let active = 0;
     for (const g of goals) {
-      const linked = taskLedger.getTask(g.id);
+      const linked = projectTask(g.id);
       if (g.status !== 'active' || (!isProject(g) && !linked)) continue;
       if (++active > 3) {
         g.status = 'paused';
-        changed = true;
-        linkProject(g);
-      } else if (!linked) linkProject(g);
+        persist(state, g);
+      } else if (!linked) taskLedger.projectMirror(g.id, projectPatch(g));
     }
-    if (changed) atomicWriteFile(file, JSON.stringify({ goals }, null, 2), { mode: 0o600 });
+  }
+  function migrateLegacyPlan(onReadError) {
+    const state = readState();
+    if (state.legacyPlanMigrated) return;
+    let plan;
+    try { plan = JSON.parse(fs.readFileSync(path.join(dataDir, 'autonomous-plan.json'), 'utf8')); }
+    catch (err) {
+      if (err.code !== 'ENOENT') onReadError?.(err);
+      return;
+    }
+    state.legacyPlanMigrated = true;
+    if (state.goals.length || typeof plan?.goal !== 'string' || !plan.goal.trim() || !Number.isFinite(Date.parse(plan.at))) {
+      writeState(state);
+      return;
+    }
+    const goal = normalize({ title: plan.goal, schedule: { nextRunAt: plan.at } });
+    state.goals.push(goal);
+    try { persist(state, goal); }
+    catch (error) {
+      if (error.code !== 'PROJECT_LIMIT') throw error;
+      goal.status = 'paused';
+      persist(state, goal);
+    }
   }
   function createGoal(input, round) {
-    const goals = listGoals(), goal = normalize(input, {}, round);
+    const state = readState(), goal = normalize(input, {}, round);
     if (goal.status === 'completed' && !verified(goal)) throw Error('请先提交可验收的书桌作品');
-    goals.push(goal);
-    return persist(goals, goal, round);
+    state.goals.push(goal);
+    return persist(state, goal, round);
   }
   function updateGoal(id, input, round) {
-    const goals = listGoals(), index = goals.findIndex(g => g.id === id);
+    const state = readState(), { goals } = state, index = goals.findIndex(g => g.id === id);
     if (index < 0) throw Error('找不到目标');
     const old = goals[index];
     if (input.status === 'completed' && !verified(old)) throw Error('请先提交可验收的书桌作品');
     goals[index] = normalize(input, old, round);
-    return persist(goals, goals[index], round);
+    return persist(state, goals[index], round);
   }
   function upsertCheckpoint(input, round = {}) {
     const projectId = round.creativeProjectId;
@@ -182,7 +222,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     const active = pickDueGoals().filter(g => g.checkpoint);
     const candidates = active.filter(g => {
       if ((g.intentId || '') !== (input.intentId || '')) return false;
-      const task = taskLedger?.getTask(g.id);
+      const task = projectTask(g.id);
       if (projectId) return g.id === projectId || task?.projectId === projectId || task?.creativeProjectId === projectId;
       if (input.intentId) return true;
       // An anonymous wake can only extend another anonymous checkpoint.
@@ -213,7 +253,7 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
     return updateGoal(id, { checkpoint }, round);
   }
   function verified(goal) {
-    const files = [...(taskLedger?.getTask(goal.id)?.artifacts || []), ...(goal.checkpoint?.artifacts || [])];
+    const files = [...(projectTask(goal.id)?.artifacts || []), ...(goal.checkpoint?.artifacts || [])];
     return acceptsGoalWork(goal, files, taskLedger);
   }
   function completeRun(id, now = time()) {
@@ -245,5 +285,5 @@ export function createLifeGoals({ dataDir = path.resolve('data'), clock = () => 
   function displayGoal(goal) {
     return projectView(goal, taskLedger);
   }
-  return { displayGoal, restoreProjects, listGoals, createGoal, updateGoal, saveCheckpoint, upsertCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun, settleCompletions };
+  return { displayGoal, restoreProjects, migrateLegacyPlan, listGoals, createGoal, updateGoal, saveCheckpoint, upsertCheckpoint, pickDueGoals, buildGoalsPromptBlock, completeRun, settleCompletions };
 }

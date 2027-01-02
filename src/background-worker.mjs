@@ -107,6 +107,7 @@ export function createBackgroundTaskManager({ agentToolbox, llmEngine, personaEn
         signal.throwIfAborted();
         const result = await agentToolbox.runToolLoop({
           scope: 'qq_owner_private', creativeProjectId: prior?.projectId || t.id, creativeTitle: userText, isOwner: true, allowBrowser: true, memoryGateContext, recallUsage, maxSteps, signal,
+          intentText: userText,
           messages: messages || [{ role: 'user', content: userText }],
           systemPrompt: systemPrompt ?? personaEngine?.buildSystemPrompt({ channel: 'qq_private', useAgentTools: true, queryText: userText }).prompt ?? '',
           llmChat: opts => llmEngine.chat({ ...opts, channel: 'qq', role, correlationId: t.id, signal }),

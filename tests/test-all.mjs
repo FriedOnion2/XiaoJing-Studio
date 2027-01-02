@@ -8,6 +8,7 @@ import { registerAgencyTests } from './suites/agency.mjs';
 import { registerGrowthTests } from './suites/growth.mjs';
 import { registerV311TemporalAnchorsTests } from './suites/v311-temporal-anchors.mjs';
 import { registerContinuityTests } from './suites/continuity.mjs';
+import { registerV370Tests } from './suites/v370-slim-disclosure.mjs';
 import { cleanupTempDirs } from './helpers/isolated-env.mjs';
 import { registerAuditFixTests } from './suites/audit-regressions.mjs';
 import { registerCompanionAuditTests } from './suites/companion-audit-fixes.mjs';
@@ -88,6 +89,7 @@ try {
   await registerDraftRoutingTests(test);
   await registerScheduleTests(test);
   await registerContinuityTests(test);
+  await registerV370Tests(test);
 } finally {
   cleanupTempDirs();
 }

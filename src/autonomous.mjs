@@ -132,39 +132,18 @@ export function createAutonomousLoop({
   const schedule = createWakeSchedule(configStore.dataDir, traceHub);
   let projectNotBefore = new Map();
   let lastResult = null;
-  const planFile = path.join(configStore.dataDir, 'autonomous-plan.json');
-  let nextWakePlan = null;
-  try {
-    const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
-    if (plan?.goal && Number.isFinite(Date.parse(plan.at))) nextWakePlan = plan;
-  } catch (err) {
-    if (err.code !== 'ENOENT') traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '自定唤醒计划读取失败' });
-  }
-
-  function savePlan(plan) {
-    atomicWriteFile(planFile, JSON.stringify(plan), { mode: 0o600 });
-    nextWakePlan = plan;
-  }
-
   let activeProject = null;
   const lifeGoals = createLifeGoals({ dataDir: configStore.dataDir, clock, taskLedger });
   lifeGoals.restoreProjects();
-  if (nextWakePlan && !lifeGoals.listGoals().some(g => g.title === nextWakePlan.goal && g.schedule.nextRunAt === nextWakePlan.at)) {
-    try { lifeGoals.createGoal({ title: nextWakePlan.goal, schedule: { nextRunAt: nextWakePlan.at } }); }
-    catch (error) {
-      if (error.code !== 'PROJECT_LIMIT') throw error;
-      lifeGoals.createGoal({ title: nextWakePlan.goal, status: 'paused', schedule: { nextRunAt: nextWakePlan.at } });
-    }
-  }
-  function syncPlan() {
-    const active = lifeGoals.listGoals().filter(g => g.status === 'active')
+  lifeGoals.migrateLegacyPlan(() => traceHub?.record({ channel: 'autonomous', stage: 'info', level: 'warn', summary: '自定唤醒计划读取失败' }));
+  function scheduledGoals() {
+    return lifeGoals.listGoals().filter(g => g.status === 'active')
       .sort((a, b) => a.schedule.nextRunAt.localeCompare(b.schedule.nextRunAt));
-    const first = active[0];
-    const plan = first ? { at: first.schedule.nextRunAt, goal: first.title } : null;
-    if (JSON.stringify(nextWakePlan) !== JSON.stringify(plan)) savePlan(plan);
-    return active;
   }
-  syncPlan();
+  function nextPlan() {
+    const first = scheduledGoals()[0];
+    return first ? { at: first.schedule.nextRunAt, goal: first.title } : null;
+  }
 
   function scheduleWake({ delayMinutes, goal }) {
     const minutes = Number(delayMinutes);
@@ -173,7 +152,6 @@ export function createAutonomousLoop({
     }
     const at = new Date(clock().getTime() + minutes * 60000).toISOString();
     const created = lifeGoals.createGoal({ title: goal, schedule: { nextRunAt: at } });
-    syncPlan();
     if (running) scheduleNextWake();
     return { at, goal: created.title };
   }
@@ -942,12 +920,13 @@ export function createAutonomousLoop({
     const skillCtx = selfSkills?.buildSkillContextForText?.(skillSeed) || { text: '' };
     const aux = gateChatMemory({ forbiddenTopics: recalled.forbiddenTopics }, { autonomyBlock, thoughtsBlock, openLoopsBlock }, gateContext);
     const memoryBudget = assembleContextBlocks([
+      ...gatedMemoryBlocks(gate, 'high'),
       ...contextBlocks({
         high: { memory: aux.text },
-        medium: { cognition: cognitiveWorld?.buildCognitionBrief({ query: [chosen?.title, skillSeed].filter(Boolean).join(' '),
-          context: { ...gate.context, channel: 'autonomous' } }), skill: skillCtx.text },
+        medium: { cognition: excludeEvidence => cognitiveWorld?.buildCognitionBrief({
+          query: [chosen?.title, skillSeed].filter(Boolean).join(' '),
+          context: { ...gate.context, channel: 'autonomous' }, excludeEvidence }), skill: skillCtx.text },
       }),
-      ...gatedMemoryBlocks(gate, 'high'),
     ]);
     const promptPack = personaEngine.buildSystemPrompt({
       channel: 'autonomous',
@@ -1008,7 +987,7 @@ export function createAutonomousLoop({
       outbound.goalId = goal.id;
       outbound.topic = goal.title;
       if (outbound.attachment?.projectId === corrId)
-        outbound.attachment.projectId = taskLedger?.getTask(goal.id)?.creativeProjectId || goal.id;
+        outbound.attachment.projectId = taskLedger?.getProjectTask(goal.id)?.creativeProjectId || goal.id;
     }
     const written = new Set();
     const pausedSaves = new Set(), closed = wake.closed, pausedBefore = new Map();
@@ -1029,7 +1008,7 @@ export function createAutonomousLoop({
       }
       const previous = chosen;
       const completedBefore = new Set(lifeGoals.listGoals().filter(g => g.status === 'completed').map(g => g.id));
-      let project = chosen && taskLedger?.getTask(chosen.id);
+      let project = chosen && taskLedger?.getProjectTask(chosen.id);
       const creativeProjectId = project?.creativeProjectId || chosen?.id;
       function startProject() {
         activeProject = wake.project = project.id;
@@ -1119,7 +1098,7 @@ export function createAutonomousLoop({
             detached = false;
             focus = currentGoal;
             expectedGoal = focus;
-            project = taskLedger?.getTask(focus.id);
+            project = taskLedger?.getProjectTask(focus.id);
             if (project) {
               startProject();
               const earlierId = segment.findLast(r => r.ok && r.creativeProjectId)?.creativeProjectId;
@@ -1225,7 +1204,7 @@ export function createAutonomousLoop({
     const executedIntentId = target?.intentId || followup?.id || '';
     const goalText = [target?.title, target?.description, target?.checkpoint?.nextAction, intent].filter(Boolean).join(' ');
     const needsTools = /书桌|blender|godot|zotero|代码|作品|创作|画图|绘制|建模|渲染|脚本|编程|文件|调用工具|使用工具|用工具|画画|插画|写程序/i.test(goalText);
-    const linked = target && taskLedger?.getTask(target.id);
+    const linked = target && taskLedger?.getProjectTask(target.id);
     const recordedProjectId = rows.findLast(row => row.ok && row.creativeProjectId)?.creativeProjectId;
     const evidence = [...new Set([...(linked?.artifacts || []), ...(current?.checkpoint?.artifacts || []), ...artifacts])];
     if (linked && linked.status === 'running') taskLedger.updateTask(linked.id, { artifacts: evidence });
@@ -1278,11 +1257,11 @@ export function createAutonomousLoop({
       } else if (current?.status === 'active' && taskCompleted) {
         lifeGoals.completeRun(target.id, clock());
       }
-      if (target && taskLedger?.getTask(target.id)?.status === 'running') {
-        taskLedger.updateTask(target.id, { status: taskCompleted ? 'queued' : budgetExhausted ? 'paused_budget' : 'checkpointed',
+      const currentTask = target && taskLedger?.getProjectTask(target.id);
+      if (currentTask?.status === 'running') {
+        taskLedger.updateTask(currentTask.id, { status: taskCompleted ? 'queued' : budgetExhausted ? 'paused_budget' : 'checkpointed',
           stage: taskCompleted ? '等待下次计划' : '保留断点', lastError: verified ? '' : '缺少有效的书桌作品' });
       }
-      syncPlan();
     }
     if (target) wake.targetTaskId = target.id;
     if (planning && (llmRes.ok === false || changedElsewhere)) {
@@ -1297,7 +1276,7 @@ export function createAutonomousLoop({
       personaAutonomy?.markIntentFired?.([executedIntentId], +clock(), { projectCompleted: current?.intentId === executedIntentId });
 
     if (!detached || target?.id !== focus?.id) bindSubmission(target);
-    const submissionTask = outbound?.goalId && taskLedger?.getTask(outbound.goalId);
+    const submissionTask = outbound?.goalId && taskLedger?.getProjectTask(outbound.goalId);
     const selected = outbound?.attachment;
     const check = selected && taskLedger.verify(selected.artifactPath, { fingerprint: true });
     const attachmentChanged = selected && (!check.ok || !reviewAllowsAttachment(creativeReview, selected) || selected.artifactDigest !== check.digest ||
@@ -1490,6 +1469,7 @@ export function createAutonomousLoop({
                 importance: 65,
                 speaker: 'assistant', evidenceType: 'assistant_reply', sourceKind: 'autonomous_owner_push',
                 tags: ['autonomous'],
+                ...(artifactDelivered && artifact.projectId && { evidenceRefs: ['project:' + artifact.projectId] }),
               });
             } catch {}
           }
@@ -1569,7 +1549,7 @@ export function createAutonomousLoop({
       wantsToShare: planning ? Boolean(outbound) : Boolean(templateDriftBlocked || !wantsSilence),
       shareAllowed, shareSucceeded: artifact ? artifactDelivered : biliDmPushed || qqPushed,
       chosenGoal: target?.title || intent,
-      toolsUsed: allRows.map(r => r.name), nextPlan: nextWakePlan?.goal || '',
+      toolsUsed: allRows.map(r => r.name), nextPlan: nextPlan()?.goal || '',
     };
     const entry = {
       ...outcome,
@@ -1742,7 +1722,7 @@ export function createAutonomousLoop({
         requestedReason,
       })
       : { minutes: requestedMinutes ?? baseMins, reason: requestedReason || '默认定时节律', selfChosen: requestedMinutes != null };
-    const active = syncPlan();
+    const active = scheduledGoals();
     const choice = schedule.select({ now, cfg, quietNow, plan,
       active: agentToolbox && cfg.autonomous?.useLlmOnWake ? active : [],
       outcomes: decisions.list().filter(row => row.outcome), resuming: !deferOverdue && requestedMinutes == null, deferOverdue });
@@ -1826,7 +1806,7 @@ export function createAutonomousLoop({
       lastWakeAt,
       nextWakeAt,
       nextWakeReason,
-      nextWakePlan: nextWakePlan && { ...nextWakePlan },
+      nextWakePlan: nextPlan(),
       lastResult,
       innerThoughts: innerThoughts.listActive().slice(0, 6),
       hasWakeCard: Boolean(local.wakeCard),
@@ -1835,14 +1815,14 @@ export function createAutonomousLoop({
     };
   }
 
-  function refreshSchedule() { syncPlan(); if (running) scheduleNextWake(); }
+  function refreshSchedule() { if (running) scheduleNextWake(); }
 
   function controlProject(task, action) {
     const goal = lifeGoals.listGoals().find(g => g.id === task.projectId);
     if (!goal || !['active', 'paused'].includes(goal.status)) return { ok: false, error: '项目已结束或不存在' };
     if (action === 'pause') {
       lifeGoals.updateGoal(goal.id, { status: 'paused' });
-      if (activeProject === goal.id) wakeAbortController?.abort();
+      if (activeProject === task.id) wakeAbortController?.abort();
     } else {
       if (!['checkpointed', 'paused_budget', 'failed'].includes(task.status)) return { ok: false, error: '当前任务不可续做' };
       if (inFlight || isOwnerBusy?.()) return { ok: false, error: '当前正在忙，请稍后继续' };

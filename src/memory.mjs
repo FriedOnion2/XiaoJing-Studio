@@ -960,6 +960,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
           status: it.status,
           trustLevel: it.trustLevel,
           speaker: p.speaker, evidenceType: p.evidenceType, utterances: p.utterances,
+          ...(p.evidenceRefs?.length && { evidenceRefs: p.evidenceRefs }),
           sourceChannel: it.sourceChannel || src,
           isAnchor: Boolean(!isLow && (p.pinned || p.firstMet || p.anchor)),
           fromAnchorSection: headerText.includes('锚点'),
@@ -1346,6 +1347,7 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
     importance = 50,
     tags = [],
     evidenceAnchors = [],
+    evidenceRefs = [],
     temporalAnchors = [],
     eventSpan = null,
     occurredAt = '',
@@ -1393,6 +1395,9 @@ export function createMemoryEngine(configStore, { fetchImpl = globalThis.fetch }
       importance: scaledImp,
       tags: Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 8) : [],
       ...(Array.isArray(evidenceAnchors) && evidenceAnchors.length ? { evidenceAnchors: evidenceAnchors.slice(0, 4) } : {}),
+      ...(Array.isArray(evidenceRefs) && evidenceRefs.length && {
+        evidenceRefs: evidenceRefs.filter(ref => typeof ref === 'string').slice(0, 8).map(ref => ref.trim().slice(0, 160)),
+      }),
       ...(normTemp.temporalAnchors.length ? { temporalAnchors: normTemp.temporalAnchors } : {}),
       ...(finalEventSpan ? { eventSpan: finalEventSpan } : {}),
     };

@@ -321,7 +321,8 @@ await test('interest-verify-self-awareness: 同步真实兴趣权重、验证完
     const mem = createMemoryEngine(cfg, { fetchImpl: async () => { throw new Error('offline'); } });
     const cache = createExploreCache(tmp);
     const loop = createInterestLoop({ configStore: cfg, webExplorer: null, authorityExplorer: null, egoExplorer: null, exploreCache: cache, memoryEngine: mem, llmEngine: null, traceHub });
-    const g = loop.loadGraph();
+    assert.ok(!loop.loadGraph().topics.some((t) => t.topic === 'ado'));
+    const g = loop.syncExternalState();
     assert.ok(g.topics.some((t) => t.topic === 'ado'));
     assert.ok(!g.topics.some((t) => t.id === 't-ocean'));
     const summary = loop.getInterestSummaryText();
