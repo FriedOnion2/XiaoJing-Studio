@@ -460,6 +460,10 @@ await test('interest-verify-self-awareness: 同步真实兴趣权重、验证完
         userContent: '等下帮我盯着那个测试结果，晚点告诉我',
         assistantContent: '好，我晚点查完跟你说',
       });
+      lifecycle.appendConversationTurn('direct', {
+        ownerChannel: 'web',
+        userContent: '老爹最近改喝热乌龙茶了',
+      });
       assert.ok(lifecycle.listOpenLoops({ status: 'open' }).length >= 1);
       assert.ok(lifecycle.buildOpenLoopsBlock().includes('未完待续'));
 

@@ -164,7 +164,8 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
       fs.writeFileSync(path.join(snapDir, backupName), f.beforeContent, 'utf8');
       const sha256 = hash(f.beforeContent);
       if (hash(fs.readFileSync(path.join(snapDir, backupName), 'utf8')) !== sha256) throw new Error('备份摘要不匹配');
-      manifest.push({ relPath: f.relPath, absPath: f.absPath, backupName, sha256 });
+      const appliedSha256 = hash(fs.readFileSync(f.absPath));
+      manifest.push({ relPath: f.relPath, absPath: f.absPath, backupName, sha256, appliedSha256 });
     }
     const snaps = readJsonArray(snapshotsFile);
     const entry = { id: snapId, proposalId, kind, title, createdAt: new Date().toISOString(), files: manifest, rolledBackAt: '' };
@@ -174,13 +175,13 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
   }
 
   const approving = new Set();
-  async function approveProposal(id, { runSandboxTests = true, sandboxTimeoutMs = 45000 } = {}) {
+  async function approveProposal(id, { runSandboxTests = true, sandboxTimeoutMs = 45000, priorVerification } = {}) {
     if (approving.has(id)) throw new Error('该提案正在后台验收批准中，请勿重复并发操作');
     approving.add(id);
-    try { return await approveProposalUnlocked(id, { runSandboxTests, sandboxTimeoutMs }); } finally { approving.delete(id); }
+    try { return await approveProposalUnlocked(id, { runSandboxTests, sandboxTimeoutMs, priorVerification }); } finally { approving.delete(id); }
   }
 
-  async function approveProposalUnlocked(id, { runSandboxTests = true, sandboxTimeoutMs = 45000 } = {}) {
+  async function approveProposalUnlocked(id, { runSandboxTests, sandboxTimeoutMs, priorVerification }) {
     recover();
     const snapId = 'snap-' + crypto.randomUUID();
     const prop = listProposals().find((p) => p.id === id);
@@ -198,6 +199,7 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
       const nextText = raw.content.replace(target, replacement);
       const files = [{ relPath: 'IDENTITY.md', absPath: raw.path, beforeContent: fs.readFileSync(raw.path, 'utf8') }];
       return transaction('persona', files, snapId, () => {
+        const saved = personaEngine.saveIdentityRaw(nextText);
         const snap = saveSnapshot({
           snapId,
           proposalId: id,
@@ -205,7 +207,6 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
           title: prop.title || '人格成长提案',
           files,
         });
-        const saved = personaEngine.saveIdentityRaw(nextText);
         const updated = updateProposal(id, { status: 'applied', snapshotId: snap.id, appliedAt: new Date().toISOString() });
         traceHub?.record({ channel: 'system', stage: 'info', summary: `已批准并合入人格成长提案「${prop.title}」（可随时回滚）` });
         return { ok: true, proposal: updated, snapshot: snap, saved, needsRestart: false };
@@ -242,12 +243,24 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
       }
       const staged = [...stagedByFile.values()];
       for (const item of staged) if (baseline.get(assertAllowedCodeTarget(appRoot, item.relPath).cmpKey) !== item.beforeContent) throw new Error(`${item.relPath} 在沙盒验收期间被外部修改，请重新生成提案`);
+      let verification = check;
+      const previousCheck = priorVerification ?? prop.verification;
+      if (!check.testsExecuted && previousCheck?.testsExecuted === true && previousCheck.testsOk === true) {
+        let unchanged = true;
+        for (const [key, content] of baseline) {
+          if (previousCheck.inputSha256?.[key] === hash(content)) continue;
+          if (priorVerification) throw new Error(`${key} 自愈全测后已发生变化，请重新验收提案`);
+          unchanged = false;
+          break;
+        }
+        if (unchanged) verification = previousCheck;
+      }
       const latest = listProposals().find((p) => p.id === id);
       if (!latest || latest.status !== 'pending') throw new Error('提案状态已变更，不能重复批准合入');
       return transaction('code', staged, snapId, () => {
-        const snap = saveSnapshot({ snapId, proposalId: id, kind: 'code', title: prop.title || '代码自我升级', files: staged });
         for (const s of staged) atomicWriteFile(s.absPath, s.afterContent, { mode: 0o644 });
-        const updated = updateProposal(id, { status: 'applied', snapshotId: snap.id, verification: check, appliedAt: new Date().toISOString() });
+        const snap = saveSnapshot({ snapId, proposalId: id, kind: 'code', title: prop.title || '代码自我升级', files: staged });
+        const updated = updateProposal(id, { status: 'applied', snapshotId: snap.id, verification, appliedAt: new Date().toISOString() });
         traceHub?.record({ channel: 'system', stage: 'info', summary: `已批准并应用代码升级包「${prop.title}」（快照 ${snap.id}，需重启本地服务生效）` });
         return { ok: true, proposal: updated, snapshot: snap, needsRestart: true };
       });
@@ -263,13 +276,17 @@ export function createEvolutionStore({ appRoot, dataDir, configStore, personaEng
     return updated;
   }
 
-  function rollbackSnapshot(snapId = '') {
+  function rollbackSnapshot(snapId = '', { force = false } = {}) {
     recover();
     const snaps = readJsonArray(snapshotsFile);
     const target = snapId ? snaps.find((s) => s.id === snapId) : snaps.find((s) => !s.rolledBackAt);
     if (!target) throw new Error('没有可回滚的升级快照');
     const snapDir = path.join(evoDir, 'snapshots', target.id);
     const files = target.files.map((f) => {
+      const file = targetPath(target.kind, f);
+      if (force !== true && f.appliedSha256 && (!fs.existsSync(file) || hash(fs.readFileSync(file)) !== f.appliedSha256)) {
+        throw new Error(`${f.relPath} 与快照合入后的版本不一致（文件已修改或缺失），已阻止回滚。确认覆盖后可传 force: true 强制回滚`);
+      }
       if (path.basename(f.backupName) !== f.backupName) throw new Error('备份路径错误');
       const bakPath = path.join(snapDir, f.backupName);
       if (!fs.existsSync(bakPath)) throw new Error(`备份文件缺失：${f.backupName}`);

@@ -67,6 +67,14 @@ export function createCompanionRoutes({
       ok: true, failures: evolutionLab.listFailures(), experiments: evolutionLab.listExperiments(),
       failureClusters: evolutionLab.clusterFailures(), memoryPerf: memoryEngine.getPerfMetrics(),
     })],
+    ['POST /api/evolution/lab/auto-draft', async (req, res) => {
+      const { minOccurrences } = await readJsonBody(req);
+      sendJson(res, 200, { ok: true, experiments: evolutionLab.autoDraftExperimentFromClusters({ minOccurrences }) });
+    }],
+    ['POST /api/evolution/lab/:id/evaluate', async (req, res, id) => {
+      const metrics = await readJsonBody(req);
+      sendJson(res, 200, { ok: true, experiment: evolutionLab.evaluateExperiment(id, metrics) });
+    }],
     ['POST /api/evolution/lab/:id/propose', async (_req, res, id) => {
       try {
         const experiment = await evolutionLab.stageProposalFromExperiment(id, { selfEvolution });

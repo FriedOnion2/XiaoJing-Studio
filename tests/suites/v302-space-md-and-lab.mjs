@@ -79,7 +79,8 @@ export async function registerV302Tests(test) {
       memoryPerf: { incrementalUpdates: 12, cacheHits: 23, lastProjectionMs: 4.5 },
     });
     assert.match(lab.textContent, /planner 7 次.*增量更新 12 次.*缓存命中 23 次.*最近投影 4\.5 ms/);
-    const buttons = find(lab, 'button');
+    const approvalButtons = () => find(lab, 'button').filter(button => button.textContent === '转为待审批提案');
+    const buttons = approvalButtons();
     assert.equal(buttons.length, 2);
     assert.equal(buttons[0].textContent, '转为待审批提案');
     await Promise.all([buttons[0].onclick(), buttons[0].onclick()]);
@@ -90,6 +91,6 @@ export async function registerV302Tests(test) {
     assert.equal(calls.at(-1).url, '/api/evolution/lab');
     assert.match(lab.textContent, /patch_staged/);
     assert.match(toast.textContent, /待审批/);
-    assert.equal(find(lab, 'button').length, 1);
+    assert.equal(approvalButtons().length, 1);
   });
 }

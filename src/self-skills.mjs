@@ -26,16 +26,18 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
     try {
       if (!fs.existsSync(indexFile)) return [];
       const raw = JSON.parse(fs.readFileSync(indexFile, 'utf8').replace(/^\uFEFF/, ''));
-      return Array.isArray(raw) ? raw.map(s => ({ useCount: 0, lastUsedAt: null, lastVerifiedAt: null, ...s })) : [];
+      return Array.isArray(raw) ? raw.map(s => ({
+        useCount: 0, lastUsedAt: null, lastVerifiedAt: null, hitCount: 0, lastHitAt: null, ...s,
+      })) : [];
     } catch {
       return [];
     }
   }
 
-  function saveAll(list) {
+  function saveAll(list, { notify = true } = {}) {
     fs.mkdirSync(skillsDir, { recursive: true });
     atomicWriteFile(indexFile, JSON.stringify(list, null, 2), { mode: 0o644 });
-    onChange?.();
+    if (notify) onChange?.();
   }
 
   function listSkills() {
@@ -57,8 +59,8 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
       const score = scoreField(s.name, 10) + scoreField(s.description, 4)
         + Math.max(0, ...(s.triggerKeywords || []).map(k => scoreField(k, 7)))
         + scoreField(s.instructions, 2) + scoreField(s.searchTemplate, 1);
-      const { id, name, kind, status, description, triggerKeywords, useCount, lastUsedAt, lastVerifiedAt } = s;
-      return { id, name, kind, status, description, triggerKeywords, useCount, lastUsedAt, lastVerifiedAt, score };
+      const { id, name, kind, status, description, triggerKeywords, useCount, lastUsedAt, lastVerifiedAt, hitCount, lastHitAt } = s;
+      return { id, name, kind, status, description, triggerKeywords, useCount, lastUsedAt, lastVerifiedAt, hitCount, lastHitAt, score };
     }).filter(s => !q || s.score).sort((a, b) => b.score - a.score || b.useCount - a.useCount)
       .slice(0, Math.max(0, Math.min(100, Number(limit) || 0)));
   }
@@ -118,6 +120,8 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
       ...(kind === 'executable' ? { scriptLang, scriptCode, inputDescription } : {}),
       useCount: existing?.useCount || 0,
       lastUsedAt: existing?.lastUsedAt || null,
+      hitCount: existing?.hitCount || 0,
+      lastHitAt: existing?.lastHitAt || null,
       lastVerifiedAt: existing?.scriptCode === scriptCode && existing?.scriptLang === scriptLang ? existing.lastVerifiedAt : null,
       description: cleanDesc,
       triggerKeywords: keywords,
@@ -205,7 +209,8 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
 
   function buildSkillContextForText(userText, { maxChars = 900, includeExecutable = true } = {}) {
     const raw = String(userText || '').toLowerCase();
-    if (!raw) return { text: '', matched: [] };
+    const budget = Math.max(0, Math.trunc(Number(maxChars) || 0));
+    if (!raw || !budget) return { text: '', matched: [] };
     const skills = readAll();
     const needsApproval = includeExecutable && skills.some(s => s.kind === 'executable' && s.status === 'enabled')
       && configStore?.load()?.autonomous?.scriptAutoApproved === false;
@@ -215,15 +220,35 @@ export function createSelfSkillsStore({ dataDir, configStore, traceHub = null, x
        (s.kind === 'executable' && raw.includes(s.name.toLowerCase()))))
       .sort((a, b) => Number(b.kind === 'executable') - Number(a.kind === 'executable')).slice(0, 2);
     if (!matched.length) return { text: '', matched: [] };
-    const parts = matched.map((s) => {
-      if (s.kind === 'executable') return s.lastVerifiedAt
-        ? '• 你有一个已验证的可执行技能 `' + s.name + '`，可直接用 `skill_run` 调用它。'
-        : '• 已启用可执行技能「' + s.name + '」，先用 skill_inspect 查看输入，再用 skill_test 验证。';
-      const tpl = s.searchTemplate ? `\n参考检索词模板：${s.searchTemplate}` : '';
-      return `• 技能「${s.name}」：${s.instructions}${tpl}`;
-    });
-    const text = `【本轮命中的小鲸自建技能】\n${parts.join('\n')}`.slice(0, maxChars);
-    return { text, matched: matched.map((s) => ({ id: s.id, name: s.name, kind: s.kind })) };
+    let text = '【本轮命中的小鲸自建技能】';
+    const injected = [];
+    const now = new Date().toISOString();
+    let hasPromptHit = false;
+    for (const skill of matched) {
+      if (skill.kind === 'executable') {
+        if (text.length + 1 >= budget) break;
+        const line = skill.lastVerifiedAt
+          ? '• 你有一个已验证的可执行技能 `' + skill.name + '`，可直接用 `skill_run` 调用它。'
+          : '• 已启用可执行技能「' + skill.name + '」，先用 skill_inspect 查看输入，再用 skill_test 验证。';
+        text += '\n' + line;
+      } else {
+        const prefix = `\n• 技能「${skill.name}」：`;
+        if (!skill.instructions || text.length + prefix.length >= budget) continue;
+        const template = skill.searchTemplate ? `\n参考检索词模板：${skill.searchTemplate}` : '';
+        text += prefix + skill.instructions + template;
+        skill.hitCount += 1;
+        skill.lastHitAt = now;
+        hasPromptHit = true;
+      }
+      injected.push({ id: skill.id, name: skill.name, kind: skill.kind });
+    }
+    if (hasPromptHit) {
+      try { saveAll(skills, { notify: false }); }
+      catch (error) {
+        traceHub?.record({ channel: 'system', stage: 'info', level: 'warn', summary: '技能命中计数写入失败', meta: { error: error.code } });
+      }
+    }
+    return { text: injected.length ? text.slice(0, budget) : '', matched: injected };
   }
 
   return {

@@ -526,12 +526,31 @@
     list('cognitivePortrait', cards, '还在积累跨事件证据，暂无稳定偏好。', item => item);
   }
   function renderLab({ failures = [], experiments = [], failureClusters = [], memoryPerf }) {
-    const states = { repro_defined: '待复现', sandbox_tested: '已测试', baseline_compared: '已对比',
+    const states = { hypothesis: '待离线评估', repro_defined: '待复现', sandbox_tested: '已测试', baseline_compared: '已对比',
       canary_active: '灰度中', promoted: '已晋升', rolled_back: '已回滚' };
     const summary = node('div');
     summary.className = 'lab-metrics';
-    const top = failureClusters.slice(0, 3).map(c => [c.source, c.category].filter(Boolean).join('/') + ' ' + c.count + ' 次');
-    summary.append(node('p', '高频失败 · ' + (top.join('、') || '暂无')));
+    const labels = { policy_blocked: '策略拦截', rate_limit_429: '限流', forbidden_403: '权限拒绝', tool_error: '工具故障' };
+    const top = failureClusters.filter(c => c.category !== 'policy_blocked').slice(0, 3)
+      .map(c => [c.source, labels[c.category] || c.category].filter(Boolean).join('/') + ' ' + c.count + ' 次');
+    const blocked = failureClusters.filter(c => c.category === 'policy_blocked').reduce((total, c) => total + c.count, 0);
+    summary.append(node('p', '高频失败 · ' + (top.join('、') || '暂无') + ' · 策略拦截 ' + blocked + ' 次'));
+    const draftButton = node('button', '从高频故障生成实验');
+    draftButton.type = 'button';
+    draftButton.className = 'btn btn-ghost';
+    draftButton.onclick = async () => {
+      if (draftButton.disabled) return;
+      draftButton.disabled = true;
+      try {
+        const { experiments } = await api('/api/evolution/lab/auto-draft', { method: 'POST', body: {} });
+        toast(experiments.length ? `已生成 ${experiments.length} 个待评估实验` : '暂无符合条件的新实验');
+        await refresh('lab');
+      } catch (error) {
+        draftButton.disabled = false;
+        toast(error.message, true);
+      }
+    };
+    summary.append(draftButton);
     if (memoryPerf) {
       const { incrementalUpdates, cacheHits, lastProjectionMs } = memoryPerf;
       const duration = Number.isFinite(lastProjectionMs) ? Number(lastProjectionMs.toFixed(2)) : '—';

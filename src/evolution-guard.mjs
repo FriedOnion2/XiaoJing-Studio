@@ -8,6 +8,7 @@
  *   4. 所有代码升级提案必须在隔离临时副本中通过 `node --check` 与全套自动化测试。
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,6 +18,11 @@ const FORBIDDEN_CODE_FILES = new Set([
   'src/evolution-guard.mjs',
   'src/self-heal.mjs',
   'src/self-heal-rollback.mjs',
+  'src/server.mjs',
+  'src/self-evolution.mjs',
+  'src/evolution-store.mjs',
+  'src/autonomous.mjs',
+  'src/routes/evolution-routes.mjs',
   'data/secrets.local.json',
   'data/console-token',
 ]);
@@ -51,6 +57,12 @@ export function assertAllowedCodeTarget(appRoot, relPath) {
   const rootResolved = path.resolve(appRoot);
   if (!abs.startsWith(rootResolved + path.sep)) {
     throw new Error(`路径越界：${norm}`);
+  }
+  // 拒绝经过符号链接、目录联接或系统路径别名访问的写入目标。
+  if (fs.existsSync(abs)) {
+    const realRelative = normalizeRelPath(path.relative(fs.realpathSync(rootResolved), fs.realpathSync(abs)));
+    const realKey = process.platform === 'win32' ? realRelative.toLowerCase() : realRelative;
+    if (realKey !== cmpKey) throw new Error(`禁止通过路径别名修改代码文件：${norm}`);
   }
   return { norm, cmpKey, abs };
 }
@@ -135,8 +147,9 @@ export async function verifyCodeProposalInSandbox({
   timeoutMs = 45000,
 }) {
   const startedAt = Date.now();
+  const skippedTests = { testsExecuted: false, testsSkipped: true, testsOk: null };
   if (!Array.isArray(edits) || !edits.length) {
-    return { ok: false, error: '升级提案未包含任何文件改动', durationMs: 0 };
+    return { ok: false, ...skippedTests, error: '升级提案未包含任何文件改动', durationMs: 0 };
   }
 
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaojing-evo-sbx-'));
@@ -144,14 +157,18 @@ export async function verifyCodeProposalInSandbox({
     copyDirShallow(path.join(appRoot, 'src'), path.join(sandbox, 'src'));
     copyDirShallow(path.join(appRoot, 'ui'), path.join(sandbox, 'ui'));
     copyDirShallow(path.join(appRoot, 'tests'), path.join(sandbox, 'tests'));
+    const packageFile = path.join(appRoot, 'package.json');
+    if (fs.existsSync(packageFile)) fs.copyFileSync(packageFile, path.join(sandbox, 'package.json'));
 
     const diffs = [];
-    const touchedMjsMap = new Map();
+    const touchedScripts = new Map();
+    const inputHashes = new Map();
     for (const edit of edits) {
       const { norm, cmpKey } = assertAllowedCodeTarget(appRoot, edit.file);
       const sbxFile = path.join(sandbox, norm);
       if (!fs.existsSync(sbxFile)) throw new Error(`目标文件不存在：${norm}`);
       const before = fs.readFileSync(sbxFile, 'utf8');
+      if (!inputHashes.has(cmpKey)) inputHashes.set(cmpKey, createHash('sha256').update(before).digest('hex'));
       const target = String(edit.target ?? '');
       const replacement = String(edit.replacement ?? '');
       if (!target || !before.includes(target)) {
@@ -162,17 +179,16 @@ export async function verifyCodeProposalInSandbox({
       const after = before.replace(target, replacement);
       fs.writeFileSync(sbxFile, after, 'utf8');
       diffs.push(buildSimpleDiff(before, after, norm).text);
-      if (norm.toLowerCase().endsWith('.mjs')) touchedMjsMap.set(cmpKey, { norm, sbxFile });
+      if (/\.m?js$/i.test(norm)) touchedScripts.set(cmpKey, { norm, sbxFile });
     }
-    const touchedMjs = [...touchedMjsMap.values()];
 
-    for (const f of touchedMjs) {
+    for (const f of touchedScripts.values()) {
       const chk = await runNodeWithTimeout(nodeBin, ['--check', f.sbxFile], {}, 15000);
       if (chk.status !== 0) {
         return {
           ok: false,
           syntaxOk: false,
-          testsOk: false,
+          ...skippedTests,
           diffText: diffs.join('\n\n'),
           error: `语法检查失败（${f.norm}）：${(chk.stderr || chk.stdout || '').trim().slice(0, 400)}`,
           durationMs: Date.now() - startedAt,
@@ -180,9 +196,9 @@ export async function verifyCodeProposalInSandbox({
       }
     }
 
-    let testOutput = '已通过静态安全与语法校验；动态测试将在人工点击批准后执行';
-    let testsOk = true;
-    let testsExecuted = false;
+    let testOutput = runTests ? '已通过静态检查，缺少全量测试入口' : '已通过静态检查，未跑全测';
+    const testResult = { ...skippedTests };
+    let testError = '';
     if (runTests && fs.existsSync(path.join(sandbox, 'tests', 'test-all.mjs'))) {
       const sbxTmp = path.join(sandbox, '.tmp');
       fs.mkdirSync(sbxTmp, { recursive: true });
@@ -203,26 +219,32 @@ export async function verifyCodeProposalInSandbox({
         timeout: effectiveTimeout,
       }, effectiveTimeout);
       testOutput = `${tr.stdout || ''}\n${tr.stderr || ''}`.trim().slice(-800);
-      testsOk = tr.status === 0 && !tr.timedOut;
+      if (tr.error) {
+        testError = `无法启动沙盒自动化测试：${tr.error.message}`;
+      } else {
+        testResult.testsExecuted = true;
+        testResult.testsSkipped = false;
+        testResult.testsOk = tr.status === 0 && !tr.timedOut;
+        testResult.inputSha256 = Object.fromEntries(inputHashes);
+        if (!testResult.testsOk) testError = '沙盒自动化测试未通过，已拦截该升级包';
+      }
       if (tr.timedOut) testOutput = `沙盒自动化测试超时（已超过 ${effectiveTimeout}ms 强制终止）`;
-      testsExecuted = true;
     }
 
     return {
-      ok: testsOk,
+      ok: !testError,
       syntaxOk: true,
-      testsOk,
-      testsExecuted,
+      ...testResult,
       diffText: diffs.join('\n\n').slice(0, 6000),
       testSummary: testOutput,
-      error: testsOk ? '' : '沙盒自动化测试未通过，已拦截该升级包',
+      error: testError,
       durationMs: Date.now() - startedAt,
     };
   } catch (err) {
     return {
       ok: false,
       syntaxOk: false,
-      testsOk: false,
+      ...skippedTests,
       error: String(err?.message || err),
       durationMs: Date.now() - startedAt,
     };

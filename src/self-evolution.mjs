@@ -8,12 +8,13 @@
 import { classifyFactConflict } from './fact-conflict.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { assertAllowedCodeTarget, verifyCodeProposalInSandbox } from './evolution-guard.mjs';
+import { verifyCodeProposalInSandbox } from './evolution-guard.mjs';
 import { createEvolutionStore } from './evolution-store.mjs';
 import {
   AUTO_HEAL_ALLOWLIST,
   AUTO_HEAL_DAILY_LIMIT,
   evaluateAutoHealEligibility,
+  evaluateAutoHealPreflight,
   locateRelevantSourceSnippets,
   readSelfHealState,
   recordAutoHealApplied,
@@ -110,7 +111,7 @@ export function createSelfEvolutionEngine({
       summary: [event.summary, event.meta.skillName, event.meta.error,
         event.meta.stderr !== event.meta.error && event.meta.stderr,
         event.meta.exitCode != null && 'exitCode=' + event.meta.exitCode, event.meta.timedOut && 'timedOut=true']
-        .filter(Boolean).join(' '), evidence: event.id, targetScope: event.meta.tool });
+        .filter(Boolean).join(' '), evidence: event.id, targetScope: event.meta.tool, httpStatus: event.meta.httpStatus });
     if (event.meta.rolledBackSnapshot) evolutionLab.captureFailure({ source: 'self_evolution',
       category: 'rollback', summary: event.summary, evidence: event.meta.rolledBackSnapshot, targetScope: 'snapshot' });
   });
@@ -122,14 +123,21 @@ export function createSelfEvolutionEngine({
 
   function collectRecentDiagnostics(limit = 25) {
     const events = typeof traceHub?.list === 'function' ? traceHub.list({ limit: 120 }) : [];
-    const errors = events.filter((e) => e.level === 'error' || e.level === 'warn').slice(-limit);
+    const errors = events.filter((e) => e.level === 'error' || e.level === 'warn').slice(0, limit);
     const recentChats = [];
+    const ownerStatements = new Set();
+    function addPrivateChat(label, message) {
+      if (!['user', 'assistant'].includes(message.role)) return;
+      const content = String(message.content || '').trim();
+      if (message.role === 'user' && content && content.length <= 140) ownerStatements.add(content);
+      recentChats.push(`[${label}] ${message.role === 'assistant' ? '小鲸' : '老爹'}: ${content.slice(0, 140)}`);
+    }
     try {
       const chatFile = path.join(dataDir, 'direct-chat-history.json');
       if (fs.existsSync(chatFile)) {
         const arr = JSON.parse(fs.readFileSync(chatFile, 'utf8'));
         if (Array.isArray(arr)) {
-          for (const m of arr.slice(-8)) recentChats.push(`[桌面] ${m.role === 'assistant' ? '小鲸' : '老爹'}: ${String(m.content || '').slice(0, 140)}`);
+          for (const m of arr.slice(-8)) addPrivateChat('桌面', m);
         }
       }
     } catch {}
@@ -144,7 +152,7 @@ export function createSelfEvolutionEngine({
           if (k !== 'direct' && (!ownerConvKey || k !== ownerConvKey)) continue;
           const label = k === 'direct' ? '桌面/私域' : '主人QQ私聊';
           for (const m of (conv?.messages || []).slice(-6)) {
-            recentChats.push(`[${label}] ${m.role === 'assistant' ? '小鲸' : '老爹'}: ${String(m.content || '').slice(0, 140)}`);
+            addPrivateChat(label, m);
           }
         }
         for (const d of (stm?.crossChannelDigest || []).slice(-4)) {
@@ -191,6 +199,8 @@ export function createSelfEvolutionEngine({
     return {
       errorLines: errors.map((e) => `[${e.channel}/${e.stage}] ${e.summary}`),
       recentChats: dedupedChats.slice(-18),
+      ownerStatements,
+      hasExternalSummaries: outboxTexts.length > 0,
       styleAudit: auditRecentStyleSlop(outboxTexts),
     };
   }
@@ -200,6 +210,7 @@ export function createSelfEvolutionEngine({
     const graph = interestLoop?.loadGraph?.() || { topics: [], lowQualityDenylist: [] };
     const existingSkills = selfSkills?.listSkills?.() || [];
     const openLoops = memoryLifecycle?.listOpenLoops?.({ status: 'open' }) || [];
+    const interestSummary = useLlm ? interestLoop?.getInterestSummaryText?.() || '' : '';
     const { providerId: _ignore } = resolveEvolutionProviderId();
 
     let parsed;
@@ -209,7 +220,7 @@ export function createSelfEvolutionEngine({
         '{',
         '  "summary": "本次复盘一句话总结",',
         '  "learnings": ["沉淀的经验/新认知/老爹偏好/表达避坑（1~4条，简短具体）"],',
-        '  "supersededFacts": [0~2个对象，更新事实、工具、偏好或记录短期状态时，保留原话中的时间和情境限定，不将暂时状态改写为长期变化：{ "oldQuery": "旧事实检索词", "title": "新事实标题", "newFact": "最新准确事实" }],',
+        '  "supersededFacts": [0~2个对象，每条新事实必须完整引用近期桌面或主人QQ私聊中的主人原话，保留时间和情境限定：{ "oldQuery": "旧事实检索词", "title": "新事实标题", "newFact": "完整原话" }],',
         '  "resolvedLoops": ["已完成的未完待续关键词或id（0~3个）"],',
         '  "newLoops": ["需要继续记着跟进的新事项（0~2个）"],',
         '  "interestAddTopics": ["仅供本地参考的公开选题（可空，勿含对话原文、隐私或个人偏好）"],',
@@ -224,7 +235,7 @@ export function createSelfEvolutionEngine({
         `当前未完待续(${openLoops.length}条)：${openLoops.map((l) => `${l.id}:${l.text}`).join('；') || '无'}`,
         `近期告警与报错(${diag.errorLines.length}条)：\n${diag.errorLines.join('\n') || '无'}`,
         `近期对话与主动浏览摘要(${diag.recentChats.length}条)：\n${diag.recentChats.join('\n') || '无'}`,
-        `浏览候选不代表喜好。${interestLoop?.getInterestSummaryText?.() || ''}`,
+        `浏览候选不代表喜好。${interestSummary}`,
         `已有自建技能：${existingSkills.map((s) => `${s.name}(${s.status})`).slice(0, 16).join('、') || '暂无'}`,
       ].filter(Boolean).join('\n\n');
 
@@ -251,22 +262,22 @@ export function createSelfEvolutionEngine({
 
     // Locally Verified Memory（arXiv:2611.10382）：复盘落盘前先过一遍本机只读核验，防止错误归因进库并自动核销已修好的待办
     const selfCheckSnap = runReadOnlySelfCheck({ appRoot, dataDir, configStore, traceHub, memoryLifecycle, query: '零结果 冷却 未回复 退避' });
-    const zeroCooldownDone = (selfCheckSnap.mechanisms || []).some((m) => /零结果冷却/.test(m) && /已检测到/.test(m));
-    const backoffDone = (selfCheckSnap.mechanisms || []).some((m) => /未回复退避/.test(m) && /已检测到/.test(m));
-    const verifiedResolvedLoops = [];
+    const zeroCooldownDone = (selfCheckSnap.mechanisms || []).some((m) => /零结果冷却/.test(m) && /已检测到|已核验/.test(m));
+    const backoffDone = (selfCheckSnap.mechanisms || []).some((m) => /未回复退避/.test(m) && /已检测到|已核验/.test(m));
     if (memoryLifecycle?.listOpenLoops) {
       for (const lp of memoryLifecycle.listOpenLoops({ status: 'open' })) {
         const txt = String(lp.text || '');
         if ((zeroCooldownDone && /零结果.*(?:冷却|熔断)|连续.*零结果/.test(txt))
           || (backoffDone && /未回复退避|主动外发.*退避/.test(txt))) {
           memoryLifecycle.resolveOpenLoop?.(lp.id);
-          verifiedResolvedLoops.push(lp.id);
         }
       }
     }
 
     // 1) 低风险自动生效：写 learnings.md + 共享记忆库（DualMem 双轨）+ 双时间线替代 + 未完待续 + 兴趣图谱微调
-    const baseLearnings = [...(Array.isArray(parsed.learnings) ? parsed.learnings : [])];
+    const baseLearnings = Array.isArray(parsed.learnings)
+      ? parsed.learnings.filter(x => typeof x === 'string').map(x => x.trim()).filter(Boolean)
+      : [];
     if (diag.styleAudit?.issues?.length && !baseLearnings.some((x) => /套话|流水账|重复|风格/.test(x))) {
       baseLearnings.push(diag.styleAudit.summary);
     }
@@ -274,6 +285,7 @@ export function createSelfEvolutionEngine({
     let memorySaved = null;
     if (baseLearnings.length && memoryEngine) {
       try {
+        const sourceKind = diag.hasExternalSummaries || interestSummary ? 'self_reflection_unverified' : 'self_reflection';
         memorySaved = memoryEngine.addMemory({
           title: '小鲸自我复盘沉淀',
           text: attachPersonaInsight({
@@ -284,7 +296,7 @@ export function createSelfEvolutionEngine({
           scopeKey: 'pet',
           importance: 72,
           evidence: '提炼',
-          sourceKind: 'self_reflection',
+          sourceKind,
           visibility: 'private',
           tags: ['self-evolution', 'reflection', 'dualmem'],
         });
@@ -296,7 +308,7 @@ export function createSelfEvolutionEngine({
       for (const sf of parsed.supersededFacts.slice(0, 3)) {
         const oldQ = String(sf?.oldQuery || '').trim();
         const newFact = String(sf?.newFact || '').trim();
-        if (!oldQ || !newFact) continue;
+        if (!oldQ || !diag.ownerStatements.has(newFact)) continue;
         try {
           const hits = await memoryEngine.recall({
             query: oldQ,
@@ -402,6 +414,7 @@ export function createSelfEvolutionEngine({
     return {
       ok: true,
       summary: parsed.summary || '复盘完成',
+      learnings: baseLearnings,
       learningsAdded: learningsRes.added,
       supersededCount,
       styleAudit: diag.styleAudit,
@@ -482,15 +495,17 @@ export function createSelfEvolutionEngine({
       channel: 'system',
       stage: verification.ok ? 'info' : 'filtered',
       level: verification.ok ? 'info' : 'warn',
-      summary: `代码升级提案「${title}」沙盒验证${verification.ok ? '全绿通过（待老爹批准）' : `未通过：${verification.error}`}`,
+      summary: `代码升级提案「${title}」${verification.ok ? (verification.testsOk === true ? '沙盒全测通过（待老爹批准）' : '仅通过静态检查（未跑全测，待老爹批准）') : `验证未通过：${verification.error}`}`,
     });
 
     return { ok: verification.ok, proposal, verification };
   }
 
+  let autoHealInFlight = 0;
+
   /**
    * 方案 B 受控自我修复闭环：
-   *   - 低风险纯解析白名单（≤2文件、≤60行、每日≤1次、全量沙盒测试 100% 通过）自动快照合入并触发安全重启；
+   *   - 符合白名单、改动量和每日配额，且全量沙盒测试通过后自动快照合入并触发重启；
    *   - 其余情况自动降级为 pending 提案，发给老爹人工审批。
    */
   async function runSelfHeal({
@@ -535,22 +550,30 @@ export function createSelfEvolutionEngine({
       edits = Array.isArray(parsed.edits) ? parsed.edits : [];
     }
 
-    const allInAllowlist = edits.length > 0 && edits.every((e) => {
-      try { return AUTO_HEAL_ALLOWLIST.has(assertAllowedCodeTarget(appRoot, e.file).norm); } catch { return false; }
+    const preflight = evaluateAutoHealPreflight({
+      appRoot, edits, autoHealCountToday: readSelfHealState(dataDir).autoAppliedCount + autoHealInFlight,
     });
-    const shouldRunTestsNow = Boolean(autoApply && runSandboxTests && allInAllowlist);
+    const shouldRunTestsNow = Boolean(autoApply && runSandboxTests && preflight.eligible);
+    if (shouldRunTestsNow) autoHealInFlight += 1;
+    try {
+      return await verifyAndApplySelfHeal({ title, reason, edits, shouldRunTestsNow, sandboxTimeoutMs, trigger, onNotifyOwner });
+    } finally {
+      if (shouldRunTestsNow) autoHealInFlight -= 1;
+    }
+  }
+
+  async function verifyAndApplySelfHeal({ title, reason, edits, shouldRunTestsNow, sandboxTimeoutMs, trigger, onNotifyOwner }) {
     const verification = await verifyCodeProposalInSandbox({
       appRoot,
       edits,
       runTests: shouldRunTestsNow,
       timeoutMs: sandboxTimeoutMs,
     });
-    const healState = readSelfHealState(dataDir);
     const eligibility = evaluateAutoHealEligibility({
       appRoot,
       edits,
       verification,
-      autoHealCountToday: healState.autoAppliedCount,
+      autoHealCountToday: readSelfHealState(dataDir).autoAppliedCount,
     });
 
     const proposal = store.addProposal({
@@ -567,8 +590,8 @@ export function createSelfEvolutionEngine({
     let autoApplied = false;
     let appliedResult = null;
     let restartSignal = null;
-    if (autoApply && verification.ok && eligibility.eligible) {
-      appliedResult = await store.approveProposal(proposal.id, { runSandboxTests: false });
+    if (eligibility.eligible) {
+      appliedResult = await store.approveProposal(proposal.id, { runSandboxTests: false, priorVerification: verification });
       autoApplied = true;
       recordAutoHealApplied(dataDir, {
         proposalId: proposal.id,
@@ -630,8 +653,8 @@ export function createSelfEvolutionEngine({
     return res;
   }
 
-  function rollbackSnapshotWithRestart(snapId = '', { autoRestart = true } = {}) {
-    const res = store.rollbackSnapshot(snapId);
+  function rollbackSnapshotWithRestart(snapId = '', { autoRestart = true, force = false } = {}) {
+    const res = store.rollbackSnapshot(snapId, { force });
     if (res.ok) evolutionLab?.syncProposal(res.snapshot.proposalId, 'rolled_back');
     if (res?.ok && res?.needsRestart && autoRestart) {
       res.restartSignal = requestBackendRestart(dataDir, {

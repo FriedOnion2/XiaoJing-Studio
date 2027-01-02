@@ -469,8 +469,8 @@ export function createXiaoJingApp({
         return;
       }
 
-      const propose = req.method === 'POST' && /^\/api\/evolution\/lab\/([\w-]+)\/propose$/.exec(pathname);
-      if (propose) return await routes.get('POST /api/evolution/lab/:id/propose')(req, res, propose[1]);
+      const experimentAction = req.method === 'POST' && /^\/api\/evolution\/lab\/([\w-]+)\/(propose|evaluate)$/.exec(pathname);
+      if (experimentAction) return await routes.get('POST /api/evolution/lab/:id/' + experimentAction[2])(req, res, experimentAction[1]);
       const selection = req.method === 'POST' && /^\/api\/creative\/projects\/([^/]+)\/select-best$/.exec(pathname);
       if (selection) return await routes.get('POST /api/creative/projects/:id/select-best')(req, res, decodeURIComponent(selection[1]));
       const action = req.method === 'POST' && /^\/api\/tasks\/([\w-]+)\/(resume|pause)$/.exec(pathname);
@@ -564,6 +564,9 @@ export function createXiaoJingApp({
     reminderService.stop();
     watchTogether.stop();
     systemAudio.shutdown();
+    try { evolutionLab.flush(); } catch (error) {
+      traceHub.record({ channel: 'system', stage: 'info', level: 'warn', summary: 'Evolution Lab 失败计数写入失败', meta: { error: error.code } });
+    }
     return new Promise((resolve) => server.close(() => resolve()));
   }
 

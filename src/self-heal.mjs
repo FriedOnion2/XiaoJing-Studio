@@ -2,8 +2,8 @@
  * 小鲸受控自我修复模块（方案 B：低风险解析白名单限额全自动 + 其余走人工审批）。
  *
  * 硬性安全约束（本文件本身亦在 evolution-guard.mjs 禁止修改红线内）：
- *   1. 仅极窄非安全解析白名单允许自动合入，核心安全/鉴权/外发/记忆模块永远走审批；
- *   2. 自动合入必须同时满足：≤2 文件、累计改动 ≤60 行、零危险静态扫描、每日最多 1 次、
+ *   1. 仅白名单允许自动合入，核心控制链由硬红线保护；
+ *   2. 自动合入必须同时满足文件数、累计改动量、静态扫描与每日配额限制，
  *      且在隔离沙盒中 100% 通过语法与全量离线测试；
  *   3. 每次落地必留 SHA-256 快照，并通过 restart-request.json 通知启动器带看门狗热重启。
  */
@@ -23,8 +23,6 @@ export const AUTO_HEAL_ALLOWLIST = new Set([
   'src/emotion-core.mjs',
   'src/persona-autonomy.mjs',
   'src/companion-cognition.mjs',
-  'src/autonomous.mjs',
-  'src/self-evolution.mjs',
   'src/screen-watch.mjs',
   'src/watch-together.mjs',
 ]);
@@ -159,8 +157,8 @@ export function locateRelevantSourceSnippets(appRoot, { goal = '', errorLines = 
   });
 }
 
-/** 严格评估提案是否满足方案 B 白名单全自动合入资格 */
-export function evaluateAutoHealEligibility({ appRoot, edits = [], verification = null, autoHealCountToday = 0 } = {}) {
+/** 在启动沙盒动态测试前检查自动合入的文件、改动量和当日配额。 */
+export function evaluateAutoHealPreflight({ appRoot, edits = [], autoHealCountToday = 0 } = {}) {
   const reasons = [];
   if (!Array.isArray(edits) || !edits.length) return { eligible: false, changedLines: 0, files: [], reasons: ['无有效改动'] };
   if (autoHealCountToday >= AUTO_HEAL_DAILY_LIMIT) {
@@ -170,7 +168,7 @@ export function evaluateAutoHealEligibility({ appRoot, edits = [], verification 
   let changedLines = 0;
   for (const e of edits) {
     let norm = '';
-    try { norm = assertAllowedCodeTarget(appRoot, e.file).norm; } catch (err) {
+    try { norm = assertAllowedCodeTarget(appRoot, e?.file).norm; } catch (err) {
       reasons.push(String(err?.message || err));
       continue;
     }
@@ -183,8 +181,13 @@ export function evaluateAutoHealEligibility({ appRoot, edits = [], verification 
   }
   if (files.length > AUTO_HEAL_MAX_FILES) reasons.push(`单次改动文件数(${files.length})超出自动合入上限(${AUTO_HEAL_MAX_FILES})`);
   if (changedLines > AUTO_HEAL_MAX_CHANGED_LINES) reasons.push(`累计改动行数(${changedLines})超出自动合入上限(${AUTO_HEAL_MAX_CHANGED_LINES})`);
-  if (!verification?.ok || !verification?.testsExecuted || !verification?.testsOk) {
-    reasons.push('尚未通过隔离沙盒全量离线测试');
-  }
   return { eligible: reasons.length === 0, changedLines, files, reasons: [...new Set(reasons)] };
+}
+
+export function evaluateAutoHealEligibility({ verification, ...options } = {}) {
+  const result = evaluateAutoHealPreflight(options);
+  if (!verification?.ok || verification.testsExecuted !== true || verification.testsOk !== true) {
+    return { ...result, eligible: false, reasons: [...result.reasons, '尚未通过隔离沙盒全量离线测试'] };
+  }
+  return result;
 }

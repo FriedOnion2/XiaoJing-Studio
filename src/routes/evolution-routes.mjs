@@ -42,7 +42,7 @@ export function createEvolutionRoutes({
     }],
     ['POST /api/evolution/rollback', async (req, res) => {
       const body = await readJsonBody(req);
-      sendJson(res, 200, selfEvolution.rollbackSnapshot(body.snapshotId || ''));
+      sendJson(res, 200, selfEvolution.rollbackSnapshot(body.snapshotId || '', { force: body.force === true }));
     }],
     ['POST /api/skills/propose', async (req, res) => {
       const body = await readJsonBody(req);

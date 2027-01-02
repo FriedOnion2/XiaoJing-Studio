@@ -78,6 +78,8 @@ export async function registerSelfHealTests(test) {
       });
       assert.equal(r1.ok, true);
       assert.equal(r1.autoApplied, true);
+      assert.equal(r1.proposal.verification.testsExecuted, true);
+      assert.equal(r1.proposal.verification.testsOk, true);
       assert.ok(r1.snapshot?.id);
       assert.ok(fs.readFileSync(path.join(tmpRoot, 'src', 'auto-grounding.mjs'), 'utf8').includes('fixed_v2'));
       const sigFile = path.join(dataDir, 'evolution', 'restart-request.json');
@@ -106,6 +108,7 @@ export async function registerSelfHealTests(test) {
       assert.equal(r2.ok, true);
       assert.equal(r2.autoApplied, false);
       assert.equal(r2.proposal.status, 'pending');
+      assert.equal(r2.verification.testsExecuted, false);
       assert.ok(fs.readFileSync(path.join(tmpRoot, 'src', 'auto-grounding.mjs'), 'utf8').includes(version));
 
       // 3) 非白名单文件：无论限额如何一律降级为 pending
@@ -118,8 +121,9 @@ export async function registerSelfHealTests(test) {
       assert.equal(r3.autoApplied, false);
       assert.equal(r3.proposal.status, 'pending');
 
-      // 4) 回滚快照：文件恢复为 old_v1 且生成回滚重启信号
-      const rb = evo.rollbackSnapshot(r1.snapshot.id);
+      // 4) 旧快照默认受保护；确认覆盖后回到 old_v1，并生成回滚重启信号
+      assert.throws(() => evo.rollbackSnapshot(r1.snapshot.id), /版本不一致/);
+      const rb = evo.rollbackSnapshot(r1.snapshot.id, { force: true });
       assert.equal(rb.ok, true);
       assert.ok(fs.readFileSync(path.join(tmpRoot, 'src', 'auto-grounding.mjs'), 'utf8').includes('old_v1'));
       assert.ok(rb.restartSignal?.ok);

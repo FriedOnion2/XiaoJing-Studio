@@ -100,6 +100,7 @@ async function gradePhase3(s, dataDir) {
   if (s.kind === '临时状态') {
     await gradePhase2(s, dataDir);
     const ids = [add(s.context).id, add('上次一起喝咖啡').id];
+    fs.writeFileSync(path.join(dataDir, 'direct-chat-history.json'), JSON.stringify([{ role: 'user', content: s.text }]));
     const evolution = createSelfEvolutionEngine({ appRoot: dataDir, dataDir, configStore, memoryEngine,
       traceHub: { record() {} }, llmEngine: { chat: async () => ({ text: JSON.stringify({
         summary: '状态', learnings: [], supersededFacts: [{ oldQuery: '咖啡', newFact: s.text }],

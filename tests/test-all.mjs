@@ -9,6 +9,7 @@ import { registerGrowthTests } from './suites/growth.mjs';
 import { registerV311TemporalAnchorsTests } from './suites/v311-temporal-anchors.mjs';
 import { registerContinuityTests } from './suites/continuity.mjs';
 import { registerV370Tests } from './suites/v370-slim-disclosure.mjs';
+import { registerV371Tests } from './suites/v371-evo-hardening.mjs';
 import { cleanupTempDirs } from './helpers/isolated-env.mjs';
 import { registerAuditFixTests } from './suites/audit-regressions.mjs';
 import { registerCompanionAuditTests } from './suites/companion-audit-fixes.mjs';
@@ -90,6 +91,7 @@ try {
   await registerScheduleTests(test);
   await registerContinuityTests(test);
   await registerV370Tests(test);
+  await registerV371Tests(test);
 } finally {
   cleanupTempDirs();
 }

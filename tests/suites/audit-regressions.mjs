@@ -220,7 +220,10 @@ export async function registerAuditFixTests(test) {
       const oldFact = mem.addMemory({ title: '旧工具习惯', text: '以前我总是用旧搜索工具A', scopeKey: 'pet', importance: 60, visibility: 'private' });
       fs.writeFileSync(path.join(tmp, 'short-term-memory.json'), JSON.stringify({
         conversations: {
-          'qq:private:10001': { messages: [{ role: 'user', content: '主人自己说喜欢深海鱼' }] },
+          'qq:private:10001': { messages: [
+            { role: 'user', content: '主人自己说喜欢深海鱼' },
+            { role: 'user', content: '现在改用新搜索工具B' },
+          ] },
           'qq:private:88888': { messages: [{ role: 'user', content: '陌生人秘密不该进老爹复盘' }] },
         },
         crossChannelDigest: [],

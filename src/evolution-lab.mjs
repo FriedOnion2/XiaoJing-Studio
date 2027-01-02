@@ -16,6 +16,32 @@ const directions = new Map([
   ['failureRate', -1], ['promptLength', -1], ['promptTokens', -1], ['latencyMs', -1],
 ]);
 const required = s => typeof s === 'string' && s.trim().length > 0;
+const MAX_FAILURES = 200;
+const DEDUP_WINDOW_MS = 60_000;
+const DUPLICATE_FLUSH_MS = 1_000;
+const draftTemplates = {
+  rate_limit_429: {
+    name: '工具限流反馈',
+    triggerKeywords: ['限流', '429', '配额', 'RESOURCE_EXHAUSTED'],
+    instructions: '遇到工具限流时说明本轮调用受限和仍待完成的工作。有明确等待时长就如实告知，避免在同轮反复调用。',
+    reproTest: '回放记录中的限流情景，对比限制说明准确率和同轮重复调用次数。',
+  },
+  tool_error: {
+    name: '工具故障反馈',
+    triggerKeywords: ['工具故障', '工具出错', '工具失败'],
+    instructions: '工具报错时按已知证据说明失败环节，保留已经查证的结果。没有成功结果时明确指出仍缺少什么信息。',
+    reproTest: '回放记录中的工具失败情景，对比故障说明准确率和错误宣称完成的比例。',
+  },
+};
+
+function classifyFailure(category, summary, httpStatus) {
+  if (['policy_blocked', 'rate_limit_429', 'forbidden_403'].includes(category)) return category;
+  if (category !== 'tool_error') return category;
+  if (/\b(?:SSRF|policy[_ -]blocked)\b|内网|登录墙|人机校验|策略(?:拦截|拒绝|禁止)|(?:未授权|未经授权).{0,8}(?:策略|拒绝|禁止|拦截)|(?:blocked|denied) by (?:the )?(?:security )?policy|(?:login|authentication) required/i.test(summary)) return 'policy_blocked';
+  if (Number(httpStatus) === 429 || /\b(?:429|quota|RESOURCE_EXHAUSTED|too many requests|rate[ _-]?limit(?:ed|ing)?)\b|限流|配额耗尽/i.test(summary)) return 'rate_limit_429';
+  if (Number(httpStatus) === 403 || /\b(?:403|forbidden)\b/i.test(summary)) return 'forbidden_403';
+  return 'tool_error';
+}
 
 function validatePatch(type, patch, scope) {
   if (!Object.hasOwn(fields, type)) throw Error('禁止修改此类目标');
@@ -74,23 +100,51 @@ export function createEvolutionLab({ dataDir }) {
   const file = path.join(dataDir, 'evolution-lab.json');
   let state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { failures: [], experiments: [] };
 
-  for (const row of state.experiments) row.deploymentState ??= 'experiment_only';
+  state.failures = state.failures.map(row => ({ occurrences: 1, lastSeenAt: row.createdAt, ...row,
+    category: classifyFailure(row.category, row.summary) }));
+  for (const row of state.experiments) {
+    row.deploymentState ??= 'experiment_only';
+    row.failureEvidence ??= state.failures.find(f => f.id === row.failureId);
+  }
+  state.failures = state.failures.slice(0, MAX_FAILURES);
   const staging = new Set();
+  let duplicateFlush;
 
   function commit(next, row) {
+    next = { ...next, failures: next.failures.slice(0, MAX_FAILURES) };
     fs.mkdirSync(dataDir, { recursive: true });
     atomicWriteFile(file, JSON.stringify(next));
     state = next;
+    clearTimeout(duplicateFlush);
+    duplicateFlush = undefined;
     return structuredClone(row);
   }
 
-  function failure({ source, category, summary, evidence, targetScope = '' }) {
+  function flush() {
+    if (duplicateFlush) commit(state);
+  }
+
+  function failure({ source, category, summary, evidence, targetScope = '', httpStatus }) {
     if (![source, category, summary].every(required) || !evidence) throw Error('失败记录缺少来源或证据');
-    return structuredClone({ id: randomUUID(), source, category, summary: redactSensitiveText(summary),
-      evidence, targetScope, status: 'captured_failure', createdAt: Date.now() });
+    const now = Date.now();
+    return structuredClone({ id: randomUUID(), source, category: classifyFailure(category, summary, httpStatus),
+      summary: redactSensitiveText(summary), evidence, targetScope, status: 'captured_failure',
+      createdAt: now, lastSeenAt: now, occurrences: 1 });
   }
   function captureFailure(input) {
     const row = failure(input);
+    const same = state.failures.find(f => f.source === row.source && f.category === row.category &&
+      f.targetScope === row.targetScope && f.evidence?.replyKind === row.evidence?.replyKind &&
+      row.lastSeenAt - f.lastSeenAt <= DEDUP_WINDOW_MS &&
+      (['policy_blocked', 'rate_limit_429', 'forbidden_403'].includes(row.category) || f.summary === row.summary));
+    if (same) {
+      const merged = { ...row, id: same.id, createdAt: same.createdAt, occurrences: same.occurrences + 1 };
+      state = { ...state, failures: [merged, ...state.failures.filter(f => f.id !== same.id)].slice(0, MAX_FAILURES) };
+      duplicateFlush ??= setTimeout(() => {
+        try { flush(); } catch { duplicateFlush = undefined; }
+      }, DUPLICATE_FLUSH_MS).unref();
+      return structuredClone(merged);
+    }
     return commit({ ...state, failures: [row, ...state.failures] }, row);
   }
   function step(row, status, at = Date.now()) {
@@ -104,11 +158,39 @@ export function createEvolutionLab({ dataDir }) {
     validatePatch(targetType, patch, origin.targetScope);
     if (!required(hypothesis) || !(required(reproTest) || required(reproTest?.description)))
       throw Error('必须提供假设与复现用例');
-    const row = structuredClone({ id: randomUUID(), failureId, hypothesis, targetType, patch, reproTest, deploymentState: 'experiment_only', history: [] });
+    const row = structuredClone({ id: randomUUID(), failureId, failureEvidence: origin,
+      hypothesis, targetType, patch, reproTest, deploymentState: 'experiment_only', history: [] });
     step(row, 'captured_failure', origin.createdAt);
     step(row, 'hypothesis');
     step(row, 'repro_defined');
     return commit({ ...state, experiments: [row, ...state.experiments] }, row);
+  }
+
+  function autoDraftExperimentFromClusters({ minOccurrences = 3 } = {}) {
+    if (!Number.isSafeInteger(minOccurrences) || minOccurrences < 1) throw Error('故障次数阈值必须为正整数');
+    const groups = new Map();
+    for (const origin of state.failures) {
+      if (!Object.hasOwn(draftTemplates, origin.category)) continue;
+      const key = JSON.stringify([origin.source, origin.category, origin.targetScope,
+        origin.category === 'tool_error' ? origin.summary : '']);
+      if (!groups.has(key)) groups.set(key, { origin, count: 0 });
+      groups.get(key).count += origin.occurrences;
+    }
+    const drafts = [];
+    for (const [clusterKey, { origin, count }] of groups) {
+      if (count < minOccurrences || state.experiments.some(e => e.clusterKey === clusterKey &&
+        (e.status !== 'rolled_back' || e.failureEvidence?.lastSeenAt >= origin.lastSeenAt))) continue;
+      const { name, triggerKeywords, instructions, reproTest } = draftTemplates[origin.category];
+      const patch = { name, triggerKeywords, instructions };
+      try { validatePatch('skill', patch, origin.targetScope); } catch { continue; }
+      const row = { id: randomUUID(), failureId: origin.id, failureEvidence: origin, clusterKey, occurrences: count,
+        hypothesis: `${name}能提高故障反馈的准确性`, targetType: 'skill', patch, reproTest,
+        deploymentState: 'experiment_only', history: [] };
+      step(row, 'captured_failure', origin.createdAt);
+      step(row, 'hypothesis');
+      drafts.push(row);
+    }
+    return drafts.length ? commit({ ...state, experiments: [...drafts, ...state.experiments] }, drafts) : [];
   }
 
   function change(id, allowed, update) {
@@ -131,7 +213,11 @@ export function createEvolutionLab({ dataDir }) {
   }
   // Replay ranked retrieval fixtures on isolated data. Neither patches nor tests are executable code.
   function evaluateExperiment(id, metrics) {
-    return change(id, ['repro_defined'], row => {
+    return change(id, ['hypothesis', 'repro_defined'], row => {
+      if (row.status === 'hypothesis') {
+        if (!metrics?.baselineMetrics || !metrics?.candidateMetrics) throw Error('请提供实际离线回放的基线与候选指标');
+        step(row, 'repro_defined');
+      }
       const { cases, baselineTopK } = row.reproTest;
       if (cases !== undefined) {
         if (row.targetType !== 'retrieval_param' || !row.patch.topK || Object.keys(row.patch).length !== 1 ||
@@ -158,13 +244,13 @@ export function createEvolutionLab({ dataDir }) {
   }
   function clusterFailures() {
     const groups = new Map();
-    for (const { source, category, id, summary, createdAt } of state.failures) {
+    for (const { source, category, id, summary, lastSeenAt, occurrences } of state.failures) {
       const key = JSON.stringify([source, category]);
       if (!groups.has(key)) groups.set(key, { source, category, count: 0, failureIds: [],
-        latestSummary: summary, lastSeenAt: createdAt });
+        latestSummary: summary, lastSeenAt });
       const group = groups.get(key);
       group.failureIds.push(id);
-      group.count++;
+      group.count += occurrences;
     }
     return [...groups.values()].sort((a, b) => b.count - a.count || b.lastSeenAt - a.lastSeenAt);
   }
@@ -209,7 +295,7 @@ export function createEvolutionLab({ dataDir }) {
     if (row.deploymentState === 'patch_staged' && row.proposalId) return structuredClone(row);
     if (row.deploymentState !== 'experiment_only') throw Error('实验已经应用');
     if (staging.has(id)) throw Error('实验正在提交审批');
-    const origin = state.failures.find(f => f.id === row.failureId);
+    const origin = row.failureEvidence ?? state.failures.find(f => f.id === row.failureId);
     if (!origin?.evidence) throw Error('缺少关联失败证据');
     const { patch, hypothesis, targetType, reproTest } = row;
     validatePatch(targetType, patch, [origin.targetScope, hypothesis]);
@@ -249,10 +335,10 @@ export function createEvolutionLab({ dataDir }) {
     } finally { staging.delete(id); }
   }
 
-  return { captureFailure, createExperiment, evaluateExperiment,
+  return { captureFailure, flush, createExperiment, autoDraftExperimentFromClusters, evaluateExperiment,
     clusterFailures, stageProposalFromExperiment, markDeploymentState, syncProposal,
     promoteExperiment: id => change(id, ['canary_active'], row => step(row, 'promoted')),
-    rollbackExperiment: (id, reason) => change(id, ['repro_defined', 'canary_active', 'promoted'], row => rollback(row, reason)),
+    rollbackExperiment: (id, reason) => change(id, ['hypothesis', 'repro_defined', 'canary_active', 'promoted'], row => rollback(row, reason)),
     listExperiments: () => structuredClone(state.experiments),
     listFailures: () => structuredClone(state.failures) };
 }

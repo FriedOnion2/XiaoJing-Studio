@@ -39,6 +39,8 @@
     box.innerHTML = skills.map((s) => {
       const badge = s.status === 'enabled' ? 'pill-ok' : s.status === 'pending' ? 'pill-warn' : 'pill-muted';
       const label = s.status === 'enabled' ? '已启用' : s.status === 'pending' ? '待批准' : s.status === 'disabled' ? '已停用' : '已驳回';
+      const usage = s.kind === 'executable' ? `执行 ${s.useCount || 0} 次` : `命中注入 ${s.hitCount || 0} 次`;
+      const lastUsage = s.kind === 'executable' ? s.lastUsedAt : s.lastHitAt;
       const toggleBtn = s.status === 'enabled'
         ? `<button class="btn btn-ghost btn-sm" data-sk-act="disabled" data-sk-id="${esc(s.id)}">停用</button>`
         : `<button class="btn btn-primary btn-sm" data-sk-act="enabled" data-sk-id="${esc(s.id)}">✅ 批准启用</button>`;
@@ -52,9 +54,17 @@
           </div>
         </div>
         <div class="muted mt-4">${esc(s.description || '')} · 触发词：${esc((s.triggerKeywords || []).join(' / ') || '无')}</div>
+        <div class="muted mt-4">${esc(usage)}${lastUsage ? ` · 最近 ${esc(new Date(lastUsage).toLocaleString('zh-CN'))}` : ''}</div>
         <div class="mt-4" style="font-size:12px;opacity:.9;white-space:pre-wrap;">${esc(s.instructions || '')}</div>
       </div>`;
     }).join('');
+  }
+
+  function verificationLabel(check) {
+    if (!check?.ok) return `❌ ${check?.error || '验证失败'}`;
+    return check.testsExecuted === true && check.testsOk === true
+      ? '✅ 语法与全套测试全绿'
+      : '仅静态检查（未跑全测）';
   }
 
   function renderProposals(proposals = []) {
@@ -73,7 +83,7 @@
            <button class="btn btn-danger-ghost btn-sm" data-prop-no="${esc(p.id)}">驳回</button>`
         : '';
       const testLine = p.verification
-        ? `<div class="muted mt-4">沙盒验证：${p.verification.ok ? '✅ 语法与全套测试全绿' : `❌ ${esc(p.verification.error || '失败')}`}（${p.verification.durationMs || 0}ms）</div>`
+        ? `<div class="muted mt-4">沙盒验证：${esc(verificationLabel(p.verification))}（${p.verification.durationMs || 0}ms）</div>`
         : '';
       const diffHtml = p.diffText
         ? `<pre class="code-box mt-4" style="max-height:180px;overflow:auto;white-space:pre-wrap;font-size:12px;">${esc(p.diffText)}</pre>`
@@ -330,7 +340,7 @@
       showMsg('小鲸正在编写补丁并在隔离沙盒中跑全套测试…');
       try {
         const res = await api('/api/evolution/propose-code', { method: 'POST', body: JSON.stringify({ goal, targetFiles: rawFiles }) });
-        showMsg(res.ok ? '沙盒测试全绿！升级包已进入待审批列表' : `沙盒未通过：${res.verification?.error || ''}`, !res.ok);
+        showMsg(res.ok ? `${verificationLabel(res.verification)}，升级包已进入待审批列表` : verificationLabel(res.verification), !res.ok);
         await refreshEvolution();
       } catch (err) { showMsg(`代码提案失败：${err.message}`, true); }
       finally { t.removeAttribute('disabled'); }
