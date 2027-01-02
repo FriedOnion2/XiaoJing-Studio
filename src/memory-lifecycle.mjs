@@ -435,13 +435,14 @@ export function createMemoryLifecycle({
           if (useLlm && llmEngine && group.length >= 1) {
             try {
               const prompt = [
-                '把下面同一聊天作用域的暂存对话压缩为 1~3 句简洁准确的长期记忆摘要（保留具体事实、偏好、约定，去掉寒暄，不编造）：',
+                '把下面同一聊天作用域的暂存对话压缩为 1~3 句简洁准确的长期记忆摘要（保留具体事实、偏好、约定，去掉寒暄，不编造）。',
+                '主语规则：对话中「老爹说」代表老爹，「我回」代表小鲸本人；摘要里必须明确写「老爹」和「小鲸」，严禁用「用户」指代小鲸：',
                 group.map((g, idx) => `${idx + 1}. ${g.text}`).join('\n'),
               ].join('\n');
               const res = await llmEngine.chat({
                 channel: 'autonomous',
                 role: 'memory_llm',
-                system: '你是严谨的记忆整合器，只输出精炼中文事实摘要，不加标题和多余说明。',
+                system: '你是严谨的记忆整合器，只输出精炼中文事实摘要，不加标题和多余说明。必须严格区分「老爹」与「小鲸」主语，禁止把小鲸写成「用户」。',
                 messages: [{ role: 'user', content: prompt }],
                 stream: false,
               });
