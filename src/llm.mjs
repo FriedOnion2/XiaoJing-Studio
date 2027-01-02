@@ -195,6 +195,20 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     return now < pExp || now < fExp;
   }
 
+  function parseQuotaResetCooldownMs(msg) {
+    const raw = String(msg || '');
+    const resetMatch = raw.match(/Resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i);
+    if (resetMatch && (resetMatch[1] || resetMatch[2] || resetMatch[3])) {
+      const totalSec = (Number(resetMatch[1] || 0) * 3600) + (Number(resetMatch[2] || 0) * 60) + Number(resetMatch[3] || 0);
+      if (totalSec > 0) return Math.min(12 * 3600_000, Math.max(COOLDOWN_MS, totalSec * 1000));
+    }
+    const retryAfter = raw.match(/retry[- ]?after[:\s]+(\d+)\s*(?:s|sec|seconds)?/i);
+    if (retryAfter && Number(retryAfter[1]) > 0) {
+      return Math.min(12 * 3600_000, Math.max(COOLDOWN_MS, Number(retryAfter[1]) * 1000));
+    }
+    return 0;
+  }
+
   function markCooldown(provider, err) {
     const msg = String(err?.message || '');
     if (isAgyAuthError(err)) {
@@ -207,9 +221,10 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
     }
     const isQuota = err?.diagnostics?.httpStatus === 429 || /429|RESOURCE_EXHAUSTED|quota\s*reached|rate[\s_-]*limit|Too Many Requests/i.test(msg);
     if (!isQuota) return; // 单次超时不拉黑整条通道或家族，仅本次请求切备选重试
-    const until = Date.now() + COOLDOWN_MS;
+    const cooldownMs = parseQuotaResetCooldownMs(msg) || COOLDOWN_MS;
+    const until = Date.now() + cooldownMs;
     if (provider?.id) cooldownUntil.set(provider.id, until);
-    if (/Individual quota reached|RESOURCE_EXHAUSTED/i.test(msg)) {
+    if (/Individual quota reached|RESOURCE_EXHAUSTED|Resets?\s+in/i.test(msg)) {
       cooldownUntil.set(modelFamilyKey(provider), until);
     }
   }
@@ -378,6 +393,11 @@ export function createLlmEngine(configStore, traceHub, budgetLedger, { fetchImpl
         if (authErr) {
           const rest = queue.splice(idx + 1);
           queue.push(...rest.filter(q => !isAgyCliProvider(q.provider)));
+        } else if (isInCooldown(target.provider)) {
+          // 刚因 429/限额拉黑同家族通道时，立即跳过队列里同家族待试通道（如 claude-medium -> claude-low）
+          const rest = queue.splice(idx + 1);
+          const healthy = rest.filter(q => !isInCooldown(q.provider));
+          queue.push(...(healthy.length ? healthy : rest));
         }
         const hasMore = idx + 1 < Math.min(limit, queue.length);
         if (textOnly && !emitted) continue;

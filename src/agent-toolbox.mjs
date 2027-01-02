@@ -3,7 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { imageStamp } from './background-worker.mjs';
 import { verifyArtifact } from './creative-studio.mjs';
 import { createPersonalSpace, accents } from './personal-space.mjs';
+import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { canCallAutonomously } from './mcp-client.mjs';
 import { createCapabilityRequests } from './capability-requests.mjs';
 import { loadDeskImage } from './outbound-image.mjs';
@@ -42,7 +44,7 @@ const PRIVATE = 'private_or_autonomous';
 const SAFE = 'all_safe';
 const budgets = new Map([['free', 10], ['balanced', 6], ['conservative', 3]]);
 const toolGroups = {
-  core: ['desk_list', 'desk_read', 'desk_write', 'desk_inspect_image', 'goal_manage', 'schedule_wake', 'send_owner_message'],
+  core: ['desk_list', 'desk_read', 'desk_write', 'desk_inspect_image', 'goal_manage', 'schedule_wake', 'send_owner_message', 'self_inspect'],
   explore: ['web_search', 'web_fetch', 'browser_explore', 'bili_explore', 'memory_recall'],
   creative: ['desk_edit', 'desk_run', 'creative_review', 'blender_run', 'godot_run', 'zotero_manage', 'project_manage',
     'skill_create', 'skill_list', 'skill_search', 'skill_inspect', 'skill_test', 'skill_run'],
@@ -58,7 +60,7 @@ const intentPatterns = {
   space: /个人空间|表情包|签名|博客|随笔|主题色|立绘/,
   mcp: /\bmcp\b|插件|申请.{0,8}能力/i,
 };
-const spentReads = new Set(['desk_read', 'desk_list', 'web_fetch', 'web_search', 'bili_explore', 'memory_recall']);
+const spentReads = new Set(['desk_read', 'desk_list', 'web_fetch', 'web_search', 'bili_explore', 'memory_recall', 'self_inspect']);
 
 function spentReceipt(row, args, latestPage) {
   const { result, page } = row;
@@ -178,6 +180,45 @@ export function createAgentToolbox({
     return { statusLine, themeAccent, pinnedArtifacts, postCount: blogPosts.length };
   });
   register('desk_list', 'path?', a => desk.listFiles(a.path));
+  const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  register('self_inspect', '只读自查自身版本与源码 action:version(默认,含最近改动文件)|read(path仅限src/ui/package.json,startLine?,endLine?)', a => {
+    const action = String(a?.action || 'version').toLowerCase();
+    if (action === 'version') {
+      const pkg = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
+      const recentFiles = [];
+      const walk = (dir) => {
+        if (!fs.existsSync(dir)) return;
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, ent.name);
+          if (ent.isDirectory()) walk(full);
+          else if (/\.(?:mjs|js|css|py)$/i.test(ent.name)) {
+            const st = fs.statSync(full);
+            recentFiles.push({ path: path.relative(appRoot, full).replaceAll('\\', '/'), updatedAt: st.mtime.toISOString(), mtimeMs: st.mtimeMs });
+          }
+        }
+      };
+      walk(path.join(appRoot, 'src'));
+      walk(path.join(appRoot, 'ui'));
+      recentFiles.sort((x, y) => y.mtimeMs - x.mtimeMs);
+      return { app: 'xiaojing-studio', version: pkg.version, recentFiles: recentFiles.slice(0, 12).map(({ path: p, updatedAt }) => ({ path: p, updatedAt })) };
+    }
+    if (action === 'read') {
+      const rel = String(a?.path || '').replaceAll('\\', '/').replace(/^\/+/, '');
+      if (!rel || rel.includes('..') || !(rel === 'package.json' || rel.startsWith('src/') || rel.startsWith('ui/'))) {
+        throw Error('只读自查仅允许读取 package.json、src/ 或 ui/ 下的源码文件');
+      }
+      const abs = path.resolve(appRoot, rel);
+      const realRoot = fs.realpathSync(appRoot);
+      const realTarget = fs.realpathSync(abs);
+      if (!realTarget.startsWith(realRoot + path.sep)) throw Error('路径越界');
+      const lines = fs.readFileSync(realTarget, 'utf8').split(/\r?\n/);
+      const start = Math.max(1, Math.min(lines.length, Number(a?.startLine) || 1));
+      const end = Math.max(start, Math.min(lines.length, Number(a?.endLine) || (start + 119), start + 119));
+      const slice = lines.slice(start - 1, end).map((l, i) => `${start + i}: ${l}`).join('\n');
+      return { path: rel, totalLines: lines.length, startLine: start, endLine: end, content: redactSensitiveText(slice).slice(0, 6000) };
+    }
+    throw Error('未知自查操作，支持 version 或 read');
+  });
   register('desk_read', 'path,startLine?,endLine?,startColumn?,reread?(从1开始，续读可传page.next，含阅读每批最多5次调用)', (a, ctx) =>
     ctx.reading.read(a, ctx.pageLimit, { autoContinue: ctx.autonomous === true }));
   register('desk_edit', 'path,target,replacement,replaceAll?(局部改代码优先用它,别重写全文)', a => desk.editFile(a.path, a));
